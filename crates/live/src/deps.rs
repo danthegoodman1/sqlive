@@ -103,8 +103,9 @@ pub(crate) fn resolve(
     let mut shadows = conn.prepare_cached(
         "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
     )?;
-    let mut declared =
-        conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+    let mut declared = conn.prepare_cached(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+    )?;
     let mut every_commit = false;
     let names: Vec<String> = reads.values().map(|t| t.name().to_owned()).collect();
     for name in names {
@@ -129,13 +130,21 @@ pub(crate) fn resolve(
                             .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&name))
                     })
                     .collect();
-                let definition: String = declared.query_row([&name], |r| r.get(0))?;
-                if let Some(content) = content_table(&definition) {
-                    let content_kind = kind
-                        .query_row([&content], |r| r.get::<_, String>(0))
-                        .optional()?;
-                    every_commit |= !matches!(content_kind.as_deref(), Some("table" | "shadow"));
-                    tables.push(content);
+                let definition: Option<String> =
+                    declared.query_row([&name], |r| r.get(0)).optional()?;
+                match definition.as_deref().map(content_table) {
+                    Some(ContentTable::None) => {}
+                    Some(ContentTable::Named(content)) => {
+                        let content_kind = kind
+                            .query_row([&content], |r| r.get::<_, String>(0))
+                            .optional()?;
+                        every_commit |=
+                            !matches!(content_kind.as_deref(), Some("table" | "shadow"));
+                        tables.push(content);
+                    }
+                    Some(ContentTable::Unknown) | None => {
+                        every_commit = true;
+                    }
                 }
                 every_commit |= tables.is_empty();
                 for table in tables {
@@ -259,29 +268,68 @@ fn add_opened(conn: &Connection, sql: &str, reads: &mut Reads) -> rusqlite::Resu
     Ok(named)
 }
 
+enum ContentTable {
+    /// No external content table (or explicitly contentless `content = ''`).
+    None,
+    /// `content = name`.
+    Named(String),
+    /// A `content = ...` option whose target could not be parsed cleanly.
+    Unknown,
+}
+
 /// The external content table a `CREATE VIRTUAL TABLE` statement names with
 /// a `content = name` option, as FTS4 and FTS5 tables do.
-fn content_table(declared: &str) -> Option<String> {
+fn content_table(declared: &str) -> ContentTable {
     let mut scanner = Scanner::new(Tokenizer::new());
     let input = declared.as_bytes();
     let mut tokens = Vec::new();
-    while let Ok((_, Some((token, kind)), _)) = scanner.scan(input) {
-        tokens.push((token, kind));
-    }
-    tokens.windows(3).find_map(|window| match window {
-        [
-            (option, TokenType::TK_ID),
-            (_, TokenType::TK_EQ),
-            (value, kind),
-        ] if option.eq_ignore_ascii_case(b"content")
-            && matches!(kind, TokenType::TK_ID | TokenType::TK_STRING) =>
-        {
-            let value = std::str::from_utf8(value).ok()?;
-            let name = unquote(value);
-            (!name.is_empty()).then_some(name)
+    loop {
+        match scanner.scan(input) {
+            Ok((_, None, _)) => break,
+            Ok((_, Some((token, kind)), _)) => tokens.push((token, kind)),
+            Err(_) => return ContentTable::Unknown,
         }
-        _ => None,
-    })
+    }
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let (option, _) = tokens[i];
+        let is_content = std::str::from_utf8(option)
+            .ok()
+            .is_some_and(|text| unquote(text).eq_ignore_ascii_case("content"));
+        if is_content && tokens[i + 1].1 == TokenType::TK_EQ {
+            let Some((value, kind)) = tokens.get(i + 2) else {
+                return ContentTable::Unknown;
+            };
+            // A clean option ends at `,` or `)` in the virtual table's
+            // argument list.
+            let ended = tokens
+                .get(i + 3)
+                .is_some_and(|(_, next)| matches!(next, TokenType::TK_COMMA | TokenType::TK_RP));
+            let valid_value = !matches!(
+                kind,
+                TokenType::TK_COMMA
+                    | TokenType::TK_LP
+                    | TokenType::TK_RP
+                    | TokenType::TK_SEMI
+                    | TokenType::TK_EQ
+                    | TokenType::TK_DOT
+            );
+            if !ended || !valid_value {
+                return ContentTable::Unknown;
+            }
+            let Ok(value) = std::str::from_utf8(value) else {
+                return ContentTable::Unknown;
+            };
+            let name = unquote(value);
+            return if name.is_empty() {
+                ContentTable::None
+            } else {
+                ContentTable::Named(name)
+            };
+        }
+        i += 1;
+    }
+    ContentTable::None
 }
 
 /// A name or string without its quotes.

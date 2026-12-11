@@ -34,7 +34,7 @@ impl CommitEvent {
             + self
                 .changes
                 .iter()
-                .map(|change| change.table.capacity() + rows(&change.old) + rows(&change.new))
+                .map(|change| rows(&change.old) + rows(&change.new))
                 .sum::<usize>()
             + self.whole_tables.capacity() * size_of::<String>()
             + self
@@ -48,7 +48,7 @@ impl CommitEvent {
 /// One row's net change within a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowChange {
-    pub table: String,
+    pub table: Arc<str>,
     pub op: Op,
     /// The row's rowid; `None` for a `WITHOUT ROWID` table, whose primary
     /// key identifies the row.

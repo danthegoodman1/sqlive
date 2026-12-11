@@ -17,7 +17,7 @@ use crate::schema::{META_TABLE, Schema, Table};
 use rusqlite::hooks::{PreUpdateCase, PreUpdateNewValueAccessor, PreUpdateOldValueAccessor};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, ToSql};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// A value exactly as SQLite stores it.
@@ -112,21 +112,39 @@ pub(crate) struct Touch {
     pub first_old: Option<Vec<Raw>>,
 }
 
+/// Per-table seen-rowid tracker: handles single-row commits and contiguous
+/// ascending or descending bulk writes in O(1) with zero heap allocations,
+/// spilling into `Capture::seen_rowids` only when a non-contiguous rowid
+/// appears.
+#[derive(Clone, Copy, Debug, Default)]
+enum SeenRowids {
+    #[default]
+    Empty,
+    Range(i64, i64),
+    Set,
+}
+
 #[derive(Default)]
 pub(crate) struct Capture {
     schema: Option<Arc<Schema>>,
     touched: Vec<Touch>,
-    /// Each touched row of a rowid table, by the table's index in `schema`.
+    /// Each touched row of a rowid table that spilled past a single
+    /// contiguous range, by the table's index in `schema`.
     seen_rowids: BTreeSet<(usize, i64)>,
+    /// Fast per-table seen-rowid state indexed by `table.index`.
+    rowid_state: Vec<SeenRowids>,
     /// Each touched row of a `WITHOUT ROWID` table, by the table's index in
     /// `schema` and the primary key's equality keys.
     seen_keys: BTreeSet<(usize, Vec<EqKey>)>,
     /// The most rows of one table a transaction records.
     limit: usize,
-    /// Each touched table with the rows the transaction has touched in it,
-    /// by the table's index in `schema`. A table with more rows than
-    /// `limit` is whole: its rows are released and no longer recorded.
-    counts: BTreeMap<usize, (Arc<Table>, usize)>,
+    /// Number of distinct touched rows per table index in `schema`. A table
+    /// with more rows than `limit` is whole: its rows are released and no
+    /// longer recorded.
+    counts: Vec<usize>,
+    /// Last table resolved by `on_change`, avoiding repeated map lookups on
+    /// bulk statements.
+    last_table: Option<Arc<Table>>,
     /// Touches of whole tables that `touched` still holds.
     released: usize,
     /// A change the schema could not account for, such as one to a table
@@ -145,25 +163,32 @@ impl Capture {
     /// Starts recording a transaction's changes against `schema`, up to
     /// `limit` rows of each table.
     pub fn begin(&mut self, schema: Arc<Schema>, limit: usize) {
+        let tables = schema.table_count();
         self.schema = Some(schema);
         self.limit = limit;
         self.clear();
+        self.counts.resize(tables, 0);
+        self.rowid_state.resize(tables, SeenRowids::Empty);
         self.touched.clear();
         self.unaccounted = false;
     }
 
     /// Stops recording and hands over what was recorded.
     pub fn finish(&mut self) -> Captured {
-        self.schema = None;
+        let schema = self.schema.take();
         if self.released > 0 {
             self.compact();
         }
-        let whole_tables = self
-            .counts
-            .values()
-            .filter(|(_, rows)| *rows > self.limit)
-            .map(|(table, _)| table.name.clone())
-            .collect();
+        let whole_tables = schema
+            .map(|schema| {
+                self.counts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &rows)| rows > self.limit)
+                    .map(|(index, _)| schema.table_by_index(index).name.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.clear();
         Captured {
             touched: std::mem::take(&mut self.touched),
@@ -175,8 +200,10 @@ impl Capture {
     /// Forgets which rows and tables the transaction touched.
     fn clear(&mut self) {
         self.seen_rowids.clear();
+        self.rowid_state.clear();
         self.seen_keys.clear();
         self.counts.clear();
+        self.last_table = None;
         self.released = 0;
     }
 
@@ -187,14 +214,21 @@ impl Capture {
         if db != "main" || table.eq_ignore_ascii_case(META_TABLE) {
             return;
         }
-        let Some(info) = schema.table(table).cloned() else {
-            self.unaccounted = true;
-            return;
+        let info = match &self.last_table {
+            Some(last) if last.name.eq_ignore_ascii_case(table) => last,
+            _ => {
+                let Some(found) = schema.table(table) else {
+                    self.unaccounted = true;
+                    return;
+                };
+                self.last_table = Some(found.clone());
+                self.last_table.as_ref().expect("just set")
+            }
         };
-        let whole = |(_, rows): &(Arc<Table>, usize)| *rows > self.limit;
-        if self.counts.get(&info.index).is_some_and(whole) {
+        if self.counts[info.index] > self.limit {
             return;
         }
+        let info = info.clone();
         let recorded = match case {
             PreUpdateCase::Insert(new) => self.written(&info, new),
             PreUpdateCase::Delete(old) => self.removed(&info, old),
@@ -241,12 +275,11 @@ impl Capture {
             old.get_old_column_value(cid)
         })?;
         self.touch(table, key, || {
-            table
-                .stored_cids
-                .iter()
-                .map(|&cid| old.get_old_column_value(cid as i32).ok().map(Raw::from_ref))
-                .collect::<Option<Vec<Raw>>>()
-                .map(Some)
+            let mut values = Vec::with_capacity(table.stored_cids.len());
+            for &cid in &table.stored_cids {
+                values.push(Raw::from_ref(old.get_old_column_value(cid as i32).ok()?));
+            }
+            Some(Some(values))
         })
     }
 
@@ -261,21 +294,46 @@ impl Capture {
         first_old: impl FnOnce() -> Option<Option<Vec<Raw>>>,
     ) -> Option<()> {
         let first_touch = match &key {
-            Key::Rowid(rowid) => self.seen_rowids.insert((table.index, *rowid)),
+            Key::Rowid(rowid) => {
+                let idx = table.index;
+                let r = *rowid;
+                match self.rowid_state[idx] {
+                    SeenRowids::Empty => {
+                        self.rowid_state[idx] = SeenRowids::Range(r, r);
+                        true
+                    }
+                    SeenRowids::Range(first, last) => {
+                        if first <= r && r <= last {
+                            false
+                        } else if last.checked_add(1) == Some(r) {
+                            self.rowid_state[idx] = SeenRowids::Range(first, r);
+                            true
+                        } else if r.checked_add(1) == Some(first) {
+                            self.rowid_state[idx] = SeenRowids::Range(r, last);
+                            true
+                        } else {
+                            for seen in first..=last {
+                                self.seen_rowids.insert((idx, seen));
+                            }
+                            self.seen_rowids.insert((idx, r));
+                            self.rowid_state[idx] = SeenRowids::Set;
+                            true
+                        }
+                    }
+                    SeenRowids::Set => self.seen_rowids.insert((idx, r)),
+                }
+            }
             Key::PrimaryKey(values) => self.seen_keys.insert((
                 table.index,
                 values
                     .iter()
                     .zip(&table.pk_collations)
-                    .map(|(value, collation)| eq_key(value.as_ref(), collation))
+                    .map(|(value, collation)| eq_key(value.as_ref(), collation.builtin))
                     .collect(),
             )),
         };
         if first_touch {
-            let (_, rows) = self
-                .counts
-                .entry(table.index)
-                .or_insert_with(|| (table.clone(), 0));
+            let rows = &mut self.counts[table.index];
             *rows += 1;
             if *rows > self.limit {
                 // The table is whole from here on, and the rows recorded
@@ -299,11 +357,8 @@ impl Capture {
     /// `touched`, so its passes cost in proportion to the touches recorded.
     fn compact(&mut self) {
         let (counts, limit) = (&self.counts, self.limit);
-        self.touched.retain(|touch| {
-            counts
-                .get(&touch.table.index)
-                .is_none_or(|(_, rows)| *rows <= limit)
-        });
+        self.touched
+            .retain(|touch| counts[touch.table.index] <= limit);
         self.released = 0;
     }
 }

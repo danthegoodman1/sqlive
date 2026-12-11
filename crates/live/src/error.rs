@@ -4,6 +4,7 @@ use crate::event::Version;
 use std::fmt;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Sqlite(rusqlite::Error),
     /// A change stream fell behind the retained log, or the log lost track

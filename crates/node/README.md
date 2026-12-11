@@ -69,7 +69,8 @@ behind it. `writeSync` commits on the calling thread, for scripts and migrations
 
 ### `new LiveDb(path, options?)`
 
-Opens or creates a database in WAL mode with `synchronous = FULL`.
+Opens or creates a database in WAL mode with `synchronous = FULL` and
+`PRAGMA foreign_keys = ON` on the writer connection.
 
 | Option | Default | |
 | --- | ---: | --- |
@@ -102,8 +103,9 @@ in the order they were called.
 
 `db.writeSync(fn)` returns `{ value, version }` after the commit's fsync, and throws
 `ERR_SQLIVE_WRITE_PENDING` while an asynchronous write is queued. `await db.vacuum()`
-runs `VACUUM` on the writer thread. A write may not touch `_sqlive_meta`, attach
-databases, or change `journal_mode`, `synchronous`, `locking_mode` or `query_only`.
+runs `VACUUM` on the writer thread. A write may not touch `_sqlive_meta`, shadow it with
+a temp table or view, attach databases, or change `journal_mode`, `synchronous`,
+`locking_mode`, `query_only` or `writable_schema`.
 
 ### Queries
 

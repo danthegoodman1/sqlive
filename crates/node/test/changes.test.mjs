@@ -133,6 +133,65 @@ test('a waiting stream ends when the database closes', async (t) => {
   assert.deepEqual(await pending, { value: undefined, done: true })
 })
 
+test('closing while writes are queued delivers their events before ending streams', async (t) => {
+  const { db } = await todos(t)
+  const stream = db.changes()
+  const collected = (async () => {
+    const versions = []
+    for await (const event of stream) versions.push(event.version)
+    return versions
+  })()
+  const w1 = db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (1, ?)', ['a']))
+  const w2 = db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (1, ?)', ['b']))
+  db.close()
+  const [r1, r2] = await Promise.all([w1, w2])
+  const versions = await collected
+  assert.deepEqual(versions, [r1.version, r2.version])
+})
+
+test('a subscription snapshots byte-array parameters and omits readSet from results', async (t) => {
+  const { db } = await todos(t)
+  await db.write((tx) => tx.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, b BLOB)'))
+  const buf = Buffer.from([1, 2, 3])
+  const sub = db.subscribe('SELECT id FROM blobs WHERE b = ?', [buf])
+  const first = (await sub.next()).value
+  assert.equal('readSet' in first, false)
+  // Mutate the caller's buffer after subscribing; re-runs must keep [1, 2, 3].
+  buf[0] = 99
+  await db.write((tx) => tx.run('INSERT INTO blobs VALUES (1, ?)', [Buffer.from([1, 2, 3])]))
+  const second = (await sub.next()).value
+  assert.deepEqual(second.rows, [{ id: 1 }])
+  sub.close()
+})
+
+test('ReadSetIndex treats -0 and +0 as the same key', async (t) => {
+  const { db } = await todos(t)
+  const index = new ReadSetIndex()
+  const { readSet } = db.query('SELECT * FROM todos WHERE list_id = 1')
+  index.insert(-0, readSet)
+  assert.equal(index.has(0), true)
+  assert.equal(index.size, 1)
+  index.insert(0, readSet)
+  assert.equal(index.size, 1)
+  assert.equal(index.delete(0), true)
+  assert.equal(index.size, 0)
+})
+
+test('a subscription query that sees a newer version wakes waiting streams', async (t) => {
+  const { db, path } = await todos(t)
+  const { LiveDb } = await import('../index.mjs')
+  const stream = db.changes()
+  const pending = stream.next()
+  // Another handle advances the database version.
+  const other = new LiveDb(path)
+  other.writeSync((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (1, ?)', ['external']))
+  other.close()
+  // Subscribing observes the newer version and lags waiting streams.
+  const sub = db.subscribe('SELECT * FROM todos')
+  await assert.rejects(pending, { code: 'ERR_SQLIVE_LAGGED' })
+  sub.close()
+})
+
 test('a transaction past the change cap names its table whole', async (t) => {
   const { db } = await todos(t, { tableChanges: 3 })
   const stream = db.changes()

@@ -90,7 +90,7 @@ export declare class Transaction {
 
 /** A SQLite database whose writes publish commit events. */
 export declare class LiveDb {
-  /** Opens or creates the database at `path`, in WAL mode with `synchronous = FULL`. */
+  /** Opens or creates the database at `path`, in WAL mode with `synchronous = FULL` and `PRAGMA foreign_keys = ON`. */
   constructor(path: string, options?: Options)
   static open(path: string, options?: Options): LiveDb
   readonly path: string

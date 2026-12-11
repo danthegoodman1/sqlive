@@ -257,3 +257,206 @@ fn affected_covers_missing_columns_lossy_text_and_every_commit() {
     );
     assert_eq!(index.len(), 2);
 }
+
+#[test]
+fn intervals_handle_overlapping_inverted_lossy_and_missing_columns() {
+    let db = common::open(
+        "index-intervals",
+        "CREATE TABLE r (a INTEGER, b TEXT COLLATE NOCASE, v GENERATED ALWAYS AS (a + 1) VIRTUAL);
+         INSERT INTO r (a, b) VALUES (1, 'm'), (10, 'z');",
+    );
+    let mut index = ReadSetIndex::new();
+    let mut brute: BTreeMap<u32, ReadSet> = BTreeMap::new();
+    let queries = [
+        // Overlapping integer intervals.
+        "SELECT * FROM r WHERE a BETWEEN 1 AND 10",
+        "SELECT * FROM r WHERE a >= 5 AND a <= 15",
+        "SELECT * FROM r WHERE a > 5 AND a < 10",
+        // Disjoint high interval.
+        "SELECT * FROM r WHERE a BETWEEN 20 AND 30",
+        // Inverted interval: matches no normal row, but lossy/missing still matches.
+        "SELECT * FROM r WHERE a BETWEEN 15 AND 5",
+        // Text interval under NOCASE.
+        "SELECT * FROM r WHERE b BETWEEN 'b' AND 'f'",
+        // Virtual column interval (column omitted from RowChange).
+        "SELECT * FROM r WHERE v BETWEEN 5 AND 10",
+    ];
+    for (key, sql) in queries.iter().enumerate() {
+        let rs = db.query(sql, (), |_| Ok(())).unwrap().read_set;
+        index.insert(key as u32, rs.clone());
+        brute.insert(key as u32, rs);
+    }
+
+    let check = |index: &ReadSetIndex<u32>, brute: &BTreeMap<u32, ReadSet>, event: &CommitEvent| {
+        let expected: Vec<u32> = brute
+            .iter()
+            .filter(|(_, rs)| rs.intersects(event))
+            .map(|(k, _)| *k)
+            .collect();
+        let got: Vec<u32> = index.affected(event).collect();
+        assert_eq!(got, expected, "event: {event:?}");
+    };
+
+    for (sql, params) in [
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(0), Value::Text("a".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(5), Value::Text("C".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(7), Value::Text("f".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(10), Value::Text("g".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(15), Value::Text("z".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(25), Value::Text("d".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, ?2)",
+            vec![Value::Integer(100), Value::Text("z".into())],
+        ),
+        (
+            "INSERT INTO r (a, b) VALUES (?1, CAST(x'fe' AS TEXT))",
+            vec![Value::Integer(100)],
+        ),
+    ] {
+        let event = commit(&db, sql, &params);
+        check(&index, &brute, &event);
+    }
+
+    // Remove half the intervals and verify the remaining ones still match.
+    for key in [0u32, 2, 4, 6] {
+        assert!(index.remove(&key).is_some());
+        brute.remove(&key);
+    }
+    for val in [1, 5, 7, 15, 25, 100] {
+        let event = commit(
+            &db,
+            "INSERT INTO r (a, b) VALUES (?1, 'd')",
+            &[Value::Integer(val)],
+        );
+        check(&index, &brute, &event);
+    }
+}
+
+#[test]
+fn reinsert_churn_and_bucket_transitions_match_brute_force() {
+    let db = common::open(
+        "index-churn",
+        "CREATE TABLE c (room INTEGER, ts INTEGER, body TEXT);
+         INSERT INTO c (room, ts, body) VALUES
+           (1, 1, 'a'), (1, 2, 'b'), (1, 3, 'c'),
+           (2, 1, 'a'), (2, 2, 'b'), (2, 3, 'c');",
+    );
+    let mut index = ReadSetIndex::new();
+    let mut brute: BTreeMap<u32, ReadSet> = BTreeMap::new();
+
+    // Unique-key buckets (Bucket::One) -> shared (Bucket::Many) -> back to Bucket::One.
+    for (key, room) in [(0u32, 1i64), (1, 2), (2, 3)] {
+        let rs = db
+            .query(
+                "SELECT * FROM c WHERE room = ?1 ORDER BY ts DESC LIMIT 2",
+                [room],
+                |_| Ok(()),
+            )
+            .unwrap()
+            .read_set;
+        index.insert(key, rs.clone());
+        brute.insert(key, rs);
+    }
+    // Share room 1 with a second subscription (One -> Many).
+    let rs = db
+        .query(
+            "SELECT * FROM c WHERE room = ?1 ORDER BY ts DESC LIMIT 2",
+            [1i64],
+            |_| Ok(()),
+        )
+        .unwrap()
+        .read_set;
+    index.insert(3, rs.clone());
+    brute.insert(3, rs);
+
+    // Same-anchor re-insert: a new row shifts the LIMIT window of key 0 while
+    // keeping `room = 1` as its anchor.
+    let e1 = commit(
+        &db,
+        "INSERT INTO c (room, ts, body) VALUES (1, 10, 'd')",
+        &[],
+    );
+    assert_eq!(index.affected(&e1).collect::<Vec<_>>(), vec![0, 3]);
+    let shifted = db
+        .query(
+            "SELECT * FROM c WHERE room = ?1 ORDER BY ts DESC LIMIT 2",
+            [1i64],
+            |_| Ok(()),
+        )
+        .unwrap()
+        .read_set;
+    index.insert(0, shifted.clone());
+    brute.insert(0, shifted);
+
+    // A row below the new window boundary (ts = 2 < 3) still affects key 3
+    // (old window >= 2) but no longer affects key 0 (new window >= 3).
+    let e2 = commit(
+        &db,
+        "INSERT INTO c (room, ts, body) VALUES (1, 2, 'old')",
+        &[],
+    );
+    assert_eq!(index.affected(&e2).collect::<Vec<_>>(), vec![3]);
+
+    // Changed-anchor re-insert: move key 3 from room = 1 to room = 2 (Many -> One on room 1,
+    // One -> Many on room 2).
+    let moved = db
+        .query("SELECT * FROM c WHERE room = ?1", [2i64], |_| Ok(()))
+        .unwrap()
+        .read_set;
+    index.insert(3, moved.clone());
+    brute.insert(3, moved);
+
+    // Remove key 1 (Many -> One on room 2) and key 2 (One -> empty on room 3),
+    // then reuse freed slots with range & interval queries.
+    index.remove(&1);
+    brute.remove(&1);
+    index.remove(&2);
+    brute.remove(&2);
+
+    let interval = db
+        .query("SELECT * FROM c WHERE ts BETWEEN 5 AND 15", (), |_| Ok(()))
+        .unwrap()
+        .read_set;
+    index.insert(10, interval.clone());
+    brute.insert(10, interval);
+
+    let from = db
+        .query("SELECT * FROM c WHERE ts >= 20", (), |_| Ok(()))
+        .unwrap()
+        .read_set;
+    index.insert(11, from.clone());
+    brute.insert(11, from);
+
+    for (room, ts) in [(1, 100), (2, 1), (3, 10), (4, 25), (1, 1)] {
+        let event = commit(
+            &db,
+            "INSERT INTO c (room, ts, body) VALUES (?1, ?2, 'x')",
+            &[Value::Integer(room), Value::Integer(ts)],
+        );
+        let expected: Vec<u32> = brute
+            .iter()
+            .filter(|(_, rs)| rs.intersects(&event))
+            .map(|(k, _)| *k)
+            .collect();
+        let got: Vec<u32> = index.affected(&event).collect();
+        assert_eq!(got, expected, "room={room}, ts={ts}");
+    }
+}

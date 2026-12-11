@@ -41,16 +41,16 @@ db.write(|tx| {
 })?;
 ```
 
-`LiveDb::open_with(path, Options { .. })` sets the VFS, the number of pooled read
-connections (`readers`), how many events the log retains and how many bytes of them
-(`log_capacity`, `log_bytes`), how many rows of one table an event lists
+`LiveDb::open_with(path, Options::default().with_readers(8))` sets the VFS, the number
+of pooled read connections (`readers`), how many events the log retains and how many
+bytes of them (`log_capacity`, `log_bytes`), how many rows of one table an event lists
 (`table_changes`), the busy timeout, and the WAL checkpoint threshold
 (`checkpoint_pages`). SqLive puts the database in WAL mode with `synchronous = FULL`
-and keeps its version in a `_sqlive_meta` table. The database must store text as
-UTF-8, SQLite's default: SqLive compares text by its UTF-8 bytes, so `open` returns
-`Error::Unsupported` for a UTF-16 database. Dropping the `LiveDb` closes its writer
-last, so when no other connection has the database open, SQLite checkpoints the WAL
-into the database file and deletes it.
+and `PRAGMA foreign_keys = ON` on the writer connection, and keeps its version in a
+`_sqlive_meta` table. The database must store text as UTF-8, SQLite's default: SqLive
+compares text by its UTF-8 bytes, so `open` returns `Error::Unsupported` for a UTF-16
+database. Dropping the `LiveDb` closes its writer last, so when no other connection has
+the database open, SQLite checkpoints the WAL into the database file and deletes it.
 
 ## Write
 
@@ -73,7 +73,9 @@ let (todo_id, version) = db.write(|tx| {
 - A transaction that touches more than `table_changes` rows of one table, 10,000 by
   default, publishes the table's name in place of its rows
   ([React to changes](#react-to-changes)).
-- Return `Err` to roll back. A rolled-back transaction emits no event.
+- Return `Err` to roll back. A rolled-back transaction emits no event. Use
+  `db.try_write(|tx| -> Result<T, MyError>)` when you want to roll back with your own
+  error type without committing a version bump.
 - SQLite can roll a transaction back on its own, after an I/O error or an
   `OR ROLLBACK` conflict, and run later statements each in a transaction of its own.
   SqLive refuses those commits, so `write` returns `Error::RolledBack` and publishes
@@ -83,8 +85,9 @@ let (todo_id, version) = db.write(|tx| {
 - Writes serialize on one writer connection. Keep closures short; they hold the write
   lock.
 - Run `VACUUM` through `db.vacuum()`, since SQLite runs it outside a transaction.
-- A closure may not touch `_sqlive_meta`, attach databases, or change `journal_mode`,
-  `synchronous`, `locking_mode` or `query_only`.
+- A closure may not touch `_sqlive_meta`, shadow it with a temp table or view, attach
+  databases, or change `journal_mode`, `synchronous`, `locking_mode`, `query_only` or
+  `writable_schema`.
 - `db.version()` is the latest version the log has reached.
 
 ## Query
@@ -109,10 +112,11 @@ todos.hash;      // ResultHash: a BLAKE3 digest of the column names and rows
 ```
 
 Queries run on read-only connections, concurrently with writes (WAL mode).
-`params` takes what rusqlite's do: arrays, tuples, vectors, `params![...]`, or
-`named_params! { ":list": 5 }`, and must bind every parameter. A query may not run
-`PRAGMA`, `ATTACH`, `DETACH` or transaction statements; pragma functions such as
-`pragma_table_info('todos')` work.
+`params` takes what rusqlite's do—arrays, tuples, slices, vectors, borrowed
+`&ParamValues`, `params![...]`, or `named_params! { ":list": 5 }` (positional parameters
+must match the statement's parameter count; omitted named parameters, including empty
+`named_params! {}`, bind as `NULL`). A query may not run `PRAGMA`, `ATTACH`, `DETACH`
+or transaction statements; pragma functions such as `pragma_table_info('todos')` work.
 
 `db.snapshot()` runs several queries against one version. If an I/O error ends the
 snapshot's read transaction, its queries return `Error::SnapshotEnded`; start a new
@@ -250,13 +254,15 @@ for event in db.changes_since(result.version)? {
 ```
 
 - `insert` replaces a key's read set; `remove` drops it when the client leaves.
-- A query added while the loop runs must join the index before the loop checks a
-  commit newer than the query's version. The [chat example](#example-live-chat) runs
-  the query and the insert under the same lock its loop holds while checking a commit.
+- A query added while the loop runs can execute `db.query(...)` outside the loop's lock
+  and then, once the lock is held, call `db.intersects_since(&result.read_set, followed)`
+  when the follower has already moved past `result.version` (re-querying only if an
+  intervening commit intersects or the log lagged). The [chat example](#example-live-chat)
+  uses this pattern so concurrent joins do not serialize behind SQLite query execution.
 
 To index read sets yourself, first check `ReadSet::every_commit()`: when it is set,
 every commit intersects. Then read each table's `filter()` from `ReadSet::tables()`:
-either `Filter::All` or `Filter::AnyOf` conjunctions of
+`Filter::All`, `Filter::One`, or `Filter::AnyOf` (or call `Filter::conjunctions()`) of
 `Constraint { column, collation, condition }`. `Constraint::matches(row)` applies
 SQLite's comparison rules (storage class, collation, `NULL` handling) for you. An
 update counts when it changes a column the table's `columns()` list, or any column

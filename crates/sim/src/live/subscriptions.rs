@@ -7,9 +7,7 @@ use super::queries::{QuerySpec, Shape};
 use crate::prng::Prng;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
-use sqlive::{
-    Changes, CommitEvent, Condition, Error, Filter, LiveDb, ReadSet, ResultHash, Version,
-};
+use sqlive::{Changes, CommitEvent, Condition, Error, LiveDb, ReadSet, ResultHash, Version};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -77,10 +75,9 @@ impl Tally {
     /// Counts a query's result.
     pub fn count(&mut self, shape: Shape, read_set: &ReadSet) {
         let conditions = || {
-            read_set.tables().flat_map(|table| match table.filter() {
-                Filter::All => &[][..],
-                Filter::AnyOf(conjunctions) => conjunctions.as_slice(),
-            })
+            read_set
+                .tables()
+                .flat_map(|table| table.filter().conjunctions().unwrap_or(&[]))
         };
         self.queries += 1;
         self.every_commit += u64::from(read_set.every_commit());

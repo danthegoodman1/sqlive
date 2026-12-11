@@ -3,6 +3,11 @@
 
 use rusqlite::types::ValueRef;
 use std::fmt;
+use std::sync::LazyLock;
+
+/// Base BLAKE3 hasher keyed once with SqLive's result-hash domain string.
+static BASE_HASHER: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key("sqlive 2026-10-26 query result hash"));
 
 /// A digest of a query's result: its column names, then each row in order,
 /// and each value in it with its storage class. Any difference in a column
@@ -56,49 +61,59 @@ impl fmt::Debug for ResultHash {
 /// several chunks at a time, and a small one a block at a time.
 const BUFFER: usize = 16 * 1024;
 
+/// Pre-encoded column count and names for a cached statement under one schema.
+pub(crate) struct HashHeader {
+    columns: usize,
+    bytes: Box<[u8]>,
+}
+
+impl HashHeader {
+    /// Encodes `statement`'s column count and each column name with its length.
+    pub(crate) fn from_statement(
+        statement: &rusqlite::Statement<'_>,
+    ) -> rusqlite::Result<HashHeader> {
+        let count = statement.column_count();
+        let mut bytes = Vec::with_capacity(8 + count * 16);
+        bytes.extend_from_slice(&(count as u64).to_le_bytes());
+        for i in 0..count {
+            let name = statement.column_name(i)?;
+            bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        Ok(HashHeader {
+            columns: count,
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+}
+
 /// Hashes a result as its rows stream out of SQLite.
 pub(crate) struct RowHasher {
     hasher: blake3::Hasher,
     buffer: Vec<u8>,
-    /// The column count, once the header holding it and the names is
-    /// written; the count marks where each row ends.
-    columns: Option<usize>,
+    columns: usize,
 }
 
 impl RowHasher {
-    /// Starts a hash that gathers bytes in `buffer`, which `finish` returns
-    /// for the next result.
-    pub(crate) fn new(mut buffer: Vec<u8>) -> RowHasher {
+    /// Starts a hash seeded with `header`, gathering bytes in `buffer`, which
+    /// `finish` returns for the next result.
+    pub(crate) fn new(mut buffer: Vec<u8>, header: &HashHeader) -> RowHasher {
         buffer.clear();
+        let mut hasher = BASE_HASHER.clone();
+        if header.bytes.len() >= BUFFER {
+            hasher.update(&header.bytes);
+        } else {
+            buffer.extend_from_slice(&header.bytes);
+        }
         RowHasher {
-            hasher: blake3::Hasher::new_derive_key("sqlive 2026-10-26 query result hash"),
+            hasher,
             buffer,
-            columns: None,
+            columns: header.columns,
         }
-    }
-
-    /// Writes the column count and each name with its length. Called once
-    /// the statement has stepped: a statement prepared under an older
-    /// schema reports that schema's columns until its first step.
-    fn header(&mut self, statement: &rusqlite::Statement<'_>) -> rusqlite::Result<usize> {
-        let count = statement.column_count();
-        self.buffer.extend_from_slice(&(count as u64).to_le_bytes());
-        for i in 0..count {
-            let name = statement.column_name(i)?;
-            self.buffer
-                .extend_from_slice(&(name.len() as u64).to_le_bytes());
-            self.buffer.extend_from_slice(name.as_bytes());
-        }
-        self.columns = Some(count);
-        Ok(count)
     }
 
     pub(crate) fn row(&mut self, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
-        let columns = match self.columns {
-            Some(columns) => columns,
-            None => self.header(row.as_ref())?,
-        };
-        for i in 0..columns {
+        for i in 0..self.columns {
             self.value(row.get_ref(i)?);
         }
         Ok(())
@@ -144,15 +159,9 @@ impl RowHasher {
         self.buffer.clear();
     }
 
-    /// Ends the hash of `statement`'s result, which has stepped to its end.
-    pub(crate) fn finish(
-        mut self,
-        statement: &rusqlite::Statement<'_>,
-    ) -> rusqlite::Result<(ResultHash, Vec<u8>)> {
-        if self.columns.is_none() {
-            self.header(statement)?;
-        }
+    /// Ends the hash of the result, returning the digest and reusable buffer.
+    pub(crate) fn finish(mut self) -> (ResultHash, Vec<u8>) {
         self.flush();
-        Ok((ResultHash(*self.hasher.finalize().as_bytes()), self.buffer))
+        (ResultHash(*self.hasher.finalize().as_bytes()), self.buffer)
     }
 }

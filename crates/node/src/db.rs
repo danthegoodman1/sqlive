@@ -15,8 +15,8 @@ use crate::values::{Integers, check, integer, number, undefined};
 use napi::bindgen_prelude::*;
 use napi::sys;
 use napi_derive::napi;
-use sqlive::rusqlite::{self, Statement, Transaction};
-use sqlive::{LiveDb, Options, ParamValues, Version};
+use sqlive::rusqlite::Transaction;
+use sqlive::{LiveDb, Options, Version};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
@@ -108,6 +108,8 @@ enum Message {
     Begin(u32),
     /// The write or vacuum finished.
     Done(u32, sqlive::Result<Version>),
+    /// The write callback threw; transaction rolled back cleanly.
+    Aborted(u32),
 }
 
 /// A thread-safe function, which Node-API lets any thread call and release.
@@ -225,6 +227,11 @@ unsafe extern "C" fn call_js(
                 number(env, f64::from(job)),
                 crate::errors::build(env, Fail::Live(error)).or_else(|_| undefined(env)),
             ],
+            Message::Aborted(job) => [
+                number(env, 2.0),
+                number(env, f64::from(job)),
+                undefined(env),
+            ],
         };
         let Ok(args) = args.into_iter().collect::<Result<Vec<_>>>() else {
             return;
@@ -234,11 +241,6 @@ unsafe extern "C" fn call_js(
         // An exception the dispatcher throws reaches `uncaughtException`.
         sys::napi_call_function(env, this, dispatch, args.len(), args.as_ptr(), &mut result);
     }
-}
-
-/// Stands for a write callback that threw, whose error JavaScript holds.
-fn callback_failed() -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure("the write callback failed".into())
 }
 
 /// Runs queued jobs until the queue closes, then releases the dispatcher.
@@ -269,12 +271,12 @@ fn run_job(db: &LiveDb, writer: &Writer, job: Job) -> Message {
     let slot = &writer.slot;
     match job {
         Job::Write(id) => {
-            let outcome = db.write(|tx| {
+            let outcome = db.try_write::<(), ()>(|tx| {
                 *crate::lock(&slot.gate) = None;
                 slot.open(id, tx);
                 if !writer.send(Message::Begin(id)) {
                     slot.close();
-                    return Err(callback_failed());
+                    return Err(());
                 }
                 let mut gate = crate::lock(&slot.gate);
                 let succeeded = loop {
@@ -288,13 +290,13 @@ fn run_job(db: &LiveDb, writer: &Writer, job: Job) -> Message {
                         }
                     }
                 };
-                if succeeded {
-                    Ok(())
-                } else {
-                    Err(callback_failed())
-                }
+                if succeeded { Ok(()) } else { Err(()) }
             });
-            Message::Done(id, outcome.map(|((), version)| version))
+            match outcome {
+                Ok(Ok(((), version))) => Message::Done(id, Ok(version)),
+                Ok(Err(())) => Message::Aborted(id),
+                Err(error) => Message::Done(id, Err(error)),
+            }
         }
         Job::Vacuum(id) => Message::Done(id, db.vacuum()),
     }
@@ -320,30 +322,6 @@ unsafe fn call(env: sys::napi_env, function: sys::napi_value) -> napi::Result<()
         }
         Ok(())
     }
-}
-
-/// Binds every value `values` holds to a statement whose parameters are all
-/// unbound, as a cached statement's are.
-fn bind(statement: &mut Statement<'_>, values: &ParamValues) -> rusqlite::Result<()> {
-    let expected = statement.parameter_count();
-    if values.positional.len() > expected
-        || (values.named.is_empty() && values.positional.len() != expected)
-    {
-        return Err(rusqlite::Error::InvalidParameterCount(
-            values.positional.len(),
-            expected,
-        ));
-    }
-    for (i, value) in values.positional.iter().enumerate() {
-        statement.raw_bind_parameter(i + 1, value)?;
-    }
-    for (name, value) in &values.named {
-        let index = statement
-            .parameter_index(name)?
-            .ok_or_else(|| rusqlite::Error::InvalidParameterName(name.clone()))?;
-        statement.raw_bind_parameter(index, value)?;
-    }
-    Ok(())
 }
 
 #[napi]
@@ -406,8 +384,18 @@ impl NativeDb {
 
     /// The open transaction of write `job`, as its callback sees it.
     fn tx(&self, job: u32) -> Result<&Transaction<'static>> {
+        // Load `job` (Acquire) before `tx` (Acquire) to pair with `Slot::open`
+        // storing `tx` then `job` (Release) and `Slot::close` clearing `job`
+        // before `tx`.
+        if job == 0 || self.slot.job.load(Ordering::Acquire) != job {
+            return Err(Fail::State(
+                c"ERR_SQLIVE_TRANSACTION_ENDED",
+                "this transaction has ended; use the tx its write passed to the callback"
+                    .to_owned(),
+            ));
+        }
         let tx = self.slot.tx.load(Ordering::Acquire);
-        if job == 0 || self.slot.job.load(Ordering::Acquire) != job || tx.is_null() {
+        if tx.is_null() {
             return Err(Fail::State(
                 c"ERR_SQLIVE_TRANSACTION_ENDED",
                 "this transaction has ended; use the tx its write passed to the callback"
@@ -415,7 +403,7 @@ impl NativeDb {
             ));
         }
         // SAFETY: the writer that opened the transaction waits until the
-        // callback finishes, and `close` clears the pointer first.
+        // callback finishes, and `close` clears `job` before clearing `tx`.
         Ok(unsafe { &*tx.cast::<Transaction<'static>>() })
     }
 
@@ -616,7 +604,7 @@ impl NativeDb {
         (|| {
             Ok(AsyncTask::new(QueryTask {
                 db: self.db()?,
-                params: Some(unsafe { crate::values::params(raw, &sql, params.raw())? }),
+                params: Some(unsafe { crate::values::params(raw, params.raw())? }),
                 sql,
                 previous: previous_hash(previous)?,
                 integers: self.integers,
@@ -629,16 +617,15 @@ impl NativeDb {
     #[napi]
     pub fn snapshot(&self, env: &Env) -> napi::Result<NativeSnapshot> {
         self.db()
-            .and_then(|db| NativeSnapshot::open(db, self.integers))
+            .and_then(|db| NativeSnapshot::open(&db, self.integers))
             .map_err(|fail| raise(env.raw(), fail))
     }
 
     #[napi]
     pub fn changes(&self, env: &Env) -> napi::Result<ChangeStream> {
         self.db()
-            .and_then(|db| Ok(db.changes()?))
-            .map(|inner| ChangeStream {
-                inner,
+            .map(|db| ChangeStream {
+                inner: db.changes(),
                 integers: self.integers,
             })
             .map_err(|fail| raise(env.raw(), fail))
@@ -712,20 +699,16 @@ impl NativeDb {
             ));
         }
         let db = self.db().map_err(|fail| raise(raw, fail))?;
-        let mut thrown = None;
-        let outcome = db.write(|tx| {
+        let outcome = db.try_write::<(), napi::Error>(|tx| {
             self.slot.open(job, tx);
             let called = unsafe { call(raw, callback.raw()) };
             self.slot.close();
-            called.map_err(|error| {
-                thrown = Some(error);
-                callback_failed()
-            })
+            called
         });
-        match (outcome, thrown) {
-            (_, Some(thrown)) => Err(thrown),
-            (Ok(((), version)), None) => Ok(version as f64),
-            (Err(error), None) => Err(raise(raw, error.into())),
+        match outcome {
+            Ok(Ok(((), version))) => Ok(version as f64),
+            Ok(Err(thrown)) => Err(thrown),
+            Err(error) => Err(raise(raw, error.into())),
         }
     }
 
@@ -742,9 +725,9 @@ impl NativeDb {
         let raw = env.raw();
         (|| unsafe {
             let tx = self.tx(job)?;
-            let values = crate::values::params(raw, &sql, params.raw())?;
+            let values = crate::values::params(raw, params.raw())?;
             let mut statement = tx.prepare_cached(&sql)?;
-            bind(&mut statement, &values)?;
+            values.bind(&mut statement)?;
             let mut rows = statement.raw_query();
             while rows.next()?.is_some() {}
             drop(rows);
@@ -783,9 +766,9 @@ impl NativeDb {
         let raw = env.raw();
         (|| unsafe {
             let tx = self.tx(job)?;
-            let values = crate::values::params(raw, &sql, params.raw())?;
+            let values = crate::values::params(raw, params.raw())?;
             let mut statement = tx.prepare_cached(&sql)?;
-            bind(&mut statement, &values)?;
+            values.bind(&mut statement)?;
             let mut packed = Packed::new(self.integers);
             let mut rows = statement.raw_query();
             let mut left = limit.unwrap_or(u32::MAX);
@@ -840,21 +823,26 @@ impl NativeDb {
                 )));
             }
         };
-        let live = Options {
-            vfs: options.vfs,
-            readers: options.readers.map_or(defaults.readers, |n| n as usize),
-            log_capacity: count(options.log_capacity, defaults.log_capacity, "logCapacity")?,
-            log_bytes: count(options.log_bytes, defaults.log_bytes, "logBytes")?,
-            table_changes: count(
+        let live = Options::default()
+            .with_vfs(options.vfs)
+            .with_readers(options.readers.map_or(defaults.readers, |n| n as usize))
+            .with_log_capacity(count(
+                options.log_capacity,
+                defaults.log_capacity,
+                "logCapacity",
+            )?)
+            .with_log_bytes(count(options.log_bytes, defaults.log_bytes, "logBytes")?)
+            .with_table_changes(count(
                 options.table_changes,
                 defaults.table_changes,
                 "tableChanges",
-            )?,
-            busy_timeout,
-            checkpoint_pages: options
-                .checkpoint_pages
-                .unwrap_or(defaults.checkpoint_pages),
-        };
+            )?)
+            .with_busy_timeout(busy_timeout)
+            .with_checkpoint_pages(
+                options
+                    .checkpoint_pages
+                    .unwrap_or(defaults.checkpoint_pages),
+            );
         let db = LiveDb::open_with(&path, live)?;
         Ok(NativeDb {
             db: RefCell::new(Some(Arc::new(db))),

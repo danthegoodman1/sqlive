@@ -205,8 +205,8 @@ impl fmt::Display for LiveSummary {
 }
 
 /// A snapshot held across a step's write, with the query it will run.
-struct Hold<'d> {
-    snapshot: sqlive::Snapshot<'d>,
+struct Hold {
+    snapshot: sqlive::Snapshot,
     query: queries::QuerySpec,
 }
 
@@ -330,15 +330,14 @@ impl Live {
     }
 
     fn open(&mut self) -> Result<(), String> {
-        let options = Options {
-            vfs: Some(self.vfs.name().to_owned()),
-            readers: 2,
-            log_capacity: self.options.log_capacity,
-            log_bytes: self.options.log_bytes,
-            table_changes: self.options.table_changes,
-            busy_timeout: Duration::from_secs(5),
-            checkpoint_pages: self.options.checkpoint_pages,
-        };
+        let options = Options::default()
+            .with_vfs(Some(self.vfs.name().to_owned()))
+            .with_readers(2)
+            .with_log_capacity(self.options.log_capacity)
+            .with_log_bytes(self.options.log_bytes)
+            .with_table_changes(self.options.table_changes)
+            .with_busy_timeout(Duration::from_secs(5))
+            .with_checkpoint_pages(self.options.checkpoint_pages);
         let db = LiveDb::open_with(DB, options).map_err(|e| format!("open: {e}"))?;
         let reader = || {
             Connection::open_with_flags_and_vfs(
@@ -350,7 +349,7 @@ impl Live {
         };
         self.oracle = Some(reader()?);
         self.witness = Some(reader()?);
-        self.index_stream = Some(db.changes().map_err(|e| format!("index stream: {e}"))?);
+        self.index_stream = Some(db.changes());
         self.db = Some(Arc::new(db));
         Ok(())
     }
@@ -521,7 +520,7 @@ impl Live {
     /// Starts a snapshot, and a witness transaction beside it, to hold
     /// across this step's write. `None` if an injected fault stopped the
     /// snapshot.
-    fn hold<'d>(&mut self, db: &'d LiveDb) -> Result<Option<Hold<'d>>, String> {
+    fn hold(&mut self, db: &LiveDb) -> Result<Option<Hold>, String> {
         let query = queries::query(
             &mut self.queries,
             &mut self.query_shapes,
@@ -556,7 +555,7 @@ impl Live {
     /// Checks that a held snapshot returns its version's rows, as the
     /// witness reads them. A subscription may start from the result; it must
     /// then catch up on the commits made since.
-    fn check_hold(&mut self, hold: Hold<'_>) -> Result<(), String> {
+    fn check_hold(&mut self, hold: Hold) -> Result<(), String> {
         let Hold { snapshot, query } = hold;
         let version = snapshot.version();
         let mut columns = None;
@@ -699,7 +698,7 @@ impl Live {
             match item {
                 Ok(event) => events.push(event),
                 Err(sqlive::Error::Lagged { .. }) => {
-                    *stream = db.changes().map_err(|e| format!("index stream: {e}"))?;
+                    *stream = db.changes();
                     break;
                 }
                 Err(e) => return Err(format!("index stream: {e}")),

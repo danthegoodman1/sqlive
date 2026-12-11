@@ -4,10 +4,7 @@ use sqlive::{Error, LiveDb, Options};
 use sqlive_sim::vfs::{FaultConfig, SimVfs};
 
 fn options(vfs: &SimVfs) -> Options {
-    Options {
-        vfs: Some(vfs.name().to_owned()),
-        ..Options::default()
-    }
+    Options::default().with_vfs(Some(vfs.name().to_owned()))
 }
 
 #[test]
@@ -59,7 +56,7 @@ fn a_failed_vacuum_lags_every_stream_and_flags_the_next_write() {
     })
     .unwrap();
     let before = db.version();
-    let mut follower = db.changes().unwrap();
+    let mut follower = db.changes();
 
     vfs.fail_next_sync();
     assert!(db.vacuum().is_err(), "the vacuum's sync failed");

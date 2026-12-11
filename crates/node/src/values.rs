@@ -155,6 +155,26 @@ pub(crate) unsafe fn get_string(env: sys::napi_env, value: sys::napi_value) -> R
     Ok(unsafe { String::from_utf8_unchecked(bytes) })
 }
 
+/// Byte width of each element for a Node-API typed-array kind.
+fn typed_array_element_bytes(kind: sys::napi_typedarray_type) -> Option<usize> {
+    Some(match kind {
+        sys::TypedarrayType::int8_array
+        | sys::TypedarrayType::uint8_array
+        | sys::TypedarrayType::uint8_clamped_array => 1,
+        sys::TypedarrayType::int16_array
+        | sys::TypedarrayType::uint16_array
+        // `napi_float16_array` (added in Node 24) has discriminant 11.
+        | 11 => 2,
+        sys::TypedarrayType::int32_array
+        | sys::TypedarrayType::uint32_array
+        | sys::TypedarrayType::float32_array => 4,
+        sys::TypedarrayType::float64_array
+        | sys::TypedarrayType::bigint64_array
+        | sys::TypedarrayType::biguint64_array => 8,
+        _ => return None,
+    })
+}
+
 /// The bytes of a `Buffer`, typed array, `DataView` or `ArrayBuffer`, or
 /// `None` for any other object.
 unsafe fn bytes_of(env: sys::napi_env, value: sys::napi_value) -> Result<Option<Vec<u8>>> {
@@ -176,18 +196,31 @@ unsafe fn bytes_of(env: sys::napi_env, value: sys::napi_value) -> Result<Option<
                 &mut buffer,
                 &mut offset,
             ))?;
-            // `len` counts elements. The array's own `byteLength` covers
-            // every element type, those Node-API has no name for included.
-            let mut bytes = ptr::null_mut();
-            check(sys::napi_get_named_property(
+            let elem_bytes = typed_array_element_bytes(kind).ok_or_else(|| {
+                type_error(format!("unsupported typed array element kind {kind}"))
+            })?;
+            let byte_length = len
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| Fail::Range("typed array byte length overflow".to_owned()))?;
+            // Validate against the backing ArrayBuffer's true byte length
+            // rather than reading user-shadowable JS properties.
+            let mut buf_data: *mut std::ffi::c_void = ptr::null_mut();
+            let mut buf_len = 0usize;
+            check(sys::napi_get_arraybuffer_info(
                 env,
-                value,
-                c"byteLength".as_ptr(),
-                &mut bytes,
+                buffer,
+                &mut buf_data,
+                &mut buf_len,
             ))?;
-            let mut byte_length = 0f64;
-            check(sys::napi_get_value_double(env, bytes, &mut byte_length))?;
-            return Ok(Some(copy(data, byte_length as usize)));
+            if buf_len
+                .checked_sub(offset)
+                .is_none_or(|avail| byte_length > avail)
+            {
+                return Err(Fail::Range(
+                    "typed array view extends past its backing ArrayBuffer".to_owned(),
+                ));
+            }
+            return Ok(Some(copy(data, byte_length)));
         }
         check(sys::napi_is_dataview(env, value, &mut is))?;
         if is {
@@ -282,13 +315,9 @@ pub(crate) unsafe fn from_js(env: sys::napi_env, value: sys::napi_value) -> Resu
 
 /// A query's parameters: `undefined` for none, an array for `?`, `?N`
 /// positions, or an object for named parameters. An object key may carry
-/// its prefix (`:`, `@` or `$`); a bare key takes the prefix the SQL uses
-/// for it.
-pub(crate) unsafe fn params(
-    env: sys::napi_env,
-    sql: &str,
-    value: sys::napi_value,
-) -> Result<ParamValues> {
+/// its prefix (`:`, `@` or `$`); a bare key is resolved against the
+/// statement's parameter names when bound.
+pub(crate) unsafe fn params(env: sys::napi_env, value: sys::napi_value) -> Result<ParamValues> {
     unsafe {
         match type_of(env, value)? {
             sys::ValueType::napi_undefined | sys::ValueType::napi_null => {
@@ -312,10 +341,22 @@ pub(crate) unsafe fn params(
                 check(sys::napi_get_element(env, value, i, &mut element))?;
                 positional.push(from_js(env, element)?);
             }
-            return Ok(ParamValues {
-                positional,
-                named: Vec::new(),
-            });
+            return Ok(ParamValues::Positional(positional));
+        }
+        // Reject built-in non-parameter object containers (byte buffers, Date).
+        for check_fn in [
+            sys::napi_is_typedarray,
+            sys::napi_is_arraybuffer,
+            sys::napi_is_dataview,
+            sys::napi_is_date,
+        ] {
+            let mut disallowed = false;
+            check(check_fn(env, value, &mut disallowed))?;
+            if disallowed {
+                return Err(type_error(
+                    "parameters must be an array of positional values or an object of named ones",
+                ));
+            }
         }
         let mut keys = ptr::null_mut();
         check(sys::napi_get_all_property_names(
@@ -335,109 +376,8 @@ pub(crate) unsafe fn params(
             let mut element = ptr::null_mut();
             check(sys::napi_get_property(env, value, key, &mut element))?;
             let name = get_string(env, key)?;
-            named.push((prefixed(sql, name), from_js(env, element)?));
+            named.push((name, from_js(env, element)?));
         }
-        Ok(ParamValues {
-            positional: Vec::new(),
-            named,
-        })
-    }
-}
-
-/// The parameter name `key` stands for in `sql`: `key` itself if it starts
-/// with a prefix, otherwise `key` with the first prefix the SQL uses it
-/// with outside literals, quoted names and comments, or `:` if none.
-fn prefixed(sql: &str, key: String) -> String {
-    if key.starts_with([':', '@', '$']) {
-        return key;
-    }
-    let bytes = sql.as_bytes();
-    let name = key.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => i = skip_quoted(bytes, i + 1, quote),
-            b'[' => i = find_from(bytes, i + 1, b"]").map_or(bytes.len(), |end| end + 1),
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = find_from(bytes, i + 2, b"\n").map_or(bytes.len(), |end| end + 1);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = find_from(bytes, i + 2, b"*/").map_or(bytes.len(), |end| end + 2);
-            }
-            prefix @ (b':' | b'@' | b'$') => {
-                // `$` may sit inside an identifier, as in `a$id`.
-                let starts = prefix != b'$' || i == 0 || !is_name_byte(bytes[i - 1]);
-                let rest = &bytes[i + 1..];
-                if starts
-                    && rest.starts_with(name)
-                    && rest.get(name.len()).is_none_or(|b| !is_name_byte(*b))
-                {
-                    return format!("{}{key}", char::from(prefix));
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    format!(":{key}")
-}
-
-/// The index just past a quoted run that opened before `from`, where a
-/// doubled quote stands for itself.
-fn skip_quoted(bytes: &[u8], mut from: usize, quote: u8) -> usize {
-    while from < bytes.len() {
-        if bytes[from] == quote {
-            if bytes.get(from + 1) == Some(&quote) {
-                from += 2;
-                continue;
-            }
-            return from + 1;
-        }
-        from += 1;
-    }
-    bytes.len()
-}
-
-fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    bytes
-        .get(from..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|at| from + at)
-}
-
-fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefixed;
-
-    #[test]
-    fn a_bare_key_takes_the_prefix_the_sql_uses() {
-        let sql = "SELECT * FROM t WHERE a = @list AND b = $room AND c = :name";
-        assert_eq!(prefixed(sql, "list".into()), "@list");
-        assert_eq!(prefixed(sql, "room".into()), "$room");
-        assert_eq!(prefixed(sql, "name".into()), ":name");
-        assert_eq!(prefixed(sql, "missing".into()), ":missing");
-        assert_eq!(prefixed(sql, "@kept".into()), "@kept");
-        // A longer name that starts with the key does not count.
-        assert_eq!(prefixed("SELECT :listing, @list", "list".into()), "@list");
-    }
-
-    #[test]
-    fn literals_quoted_names_and_comments_hold_no_parameters() {
-        let key = || "id".to_owned();
-        assert_eq!(prefixed("SELECT 'a:id' AS s, $id AS v", key()), "$id");
-        assert_eq!(prefixed("SELECT 'it''s :id', @id", key()), "@id");
-        assert_eq!(
-            prefixed("SELECT \"x:id\", [y:id], `z:id`, @id", key()),
-            "@id"
-        );
-        assert_eq!(prefixed("SELECT 1 -- :id\n, $id", key()), "$id");
-        assert_eq!(prefixed("SELECT /* :id */ @id", key()), "@id");
-        assert_eq!(prefixed("SELECT a$id, @id FROM t", key()), "@id");
-        assert_eq!(prefixed("SELECT ':id", key()), ":id");
+        Ok(ParamValues::Named(named))
     }
 }

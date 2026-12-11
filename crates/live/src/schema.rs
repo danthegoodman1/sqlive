@@ -5,10 +5,13 @@ use crate::compare::{Affinity, Collation};
 use rusqlite::Connection;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The table that holds the database's version.
 pub(crate) const META_TABLE: &str = "_sqlive_meta";
+
+/// Maximum non-consecutive rowids read back in one `IN (...)` query.
+pub(crate) const ROWID_BATCH: usize = 64;
 
 #[derive(Debug)]
 pub(crate) struct Column {
@@ -16,13 +19,22 @@ pub(crate) struct Column {
     /// False for a `VIRTUAL` generated column.
     pub stored: bool,
     pub affinity: Affinity,
-    /// The collation the column compares with by default.
-    pub collation: Collation,
+    /// The built-in collation the column compares with by default, or `None`
+    /// for a custom collation SqLive leaves unconstrained.
+    pub collation: Option<Collation>,
+}
+
+/// The collation of a `WITHOUT ROWID` primary-key column: its built-in
+/// sequence when known, plus its SQL name for read-back queries.
+#[derive(Debug)]
+pub(crate) struct KeyCollation {
+    pub builtin: Collation,
+    pub name: String,
 }
 
 #[derive(Debug)]
 pub(crate) struct Table {
-    pub name: String,
+    pub name: Arc<str>,
     /// The table's position in its schema, which tells it apart from the
     /// schema's other tables.
     pub index: usize,
@@ -36,7 +48,7 @@ pub(crate) struct Table {
     pub pk: Vec<usize>,
     /// The collation each primary-key column compares with in the key,
     /// which `PRIMARY KEY (c COLLATE ...)` can set apart from the column's.
-    pub pk_collations: Vec<Collation>,
+    pub pk_collations: Vec<KeyCollation>,
     pub without_rowid: bool,
     /// A name for the rowid that no column shadows.
     pub rowid_name: Option<&'static str>,
@@ -45,6 +57,32 @@ pub(crate) struct Table {
     /// Reads the stored columns and rowid of the rows whose rowids fall in
     /// a range, in rowid order; empty for a `WITHOUT ROWID` table.
     pub select_range: String,
+    /// Lazily constructed SQL that reads up to `ROWID_BATCH` non-consecutive
+    /// rows by rowid in rowid order.
+    select_batch: OnceLock<String>,
+}
+
+impl Table {
+    /// SQL that reads up to [`ROWID_BATCH`] rows by rowid in rowid order.
+    pub fn select_batch_sql(&self) -> &str {
+        self.select_batch.get_or_init(|| {
+            let rowid = self.rowid_name.expect("rowid table");
+            let list = self
+                .stored
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let placeholders = (1..=ROWID_BATCH)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT {list}, {rowid} FROM main.{} WHERE {rowid} IN ({placeholders}) ORDER BY {rowid}",
+                quote(&self.name)
+            )
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +90,7 @@ pub(crate) struct Schema {
     /// `PRAGMA schema_version` when loaded.
     pub version: i64,
     tables: BTreeMap<String, Arc<Table>>,
+    by_index: Box<[Arc<Table>]>,
 }
 
 /// Quotes an identifier for SQL.
@@ -73,6 +112,14 @@ impl Schema {
         self.tables.get(lowercase(name).as_ref())
     }
 
+    pub fn table_count(&self) -> usize {
+        self.by_index.len()
+    }
+
+    pub fn table_by_index(&self, index: usize) -> &Arc<Table> {
+        &self.by_index[index]
+    }
+
     pub fn load(conn: &Connection) -> rusqlite::Result<Schema> {
         let version: i64 = conn.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
         let mut list = conn.prepare(
@@ -85,11 +132,17 @@ impl Schema {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut tables = BTreeMap::new();
+        let mut by_index = Vec::with_capacity(names.len());
         for (index, (name, without_rowid, strict)) in names.into_iter().enumerate() {
-            let table = load_table(conn, &name, index, without_rowid, strict)?;
-            tables.insert(name.to_ascii_lowercase(), Arc::new(table));
+            let table = Arc::new(load_table(conn, &name, index, without_rowid, strict)?);
+            tables.insert(name.to_ascii_lowercase(), table.clone());
+            by_index.push(table);
         }
-        Ok(Schema { version, tables })
+        Ok(Schema {
+            version,
+            tables,
+            by_index: by_index.into_boxed_slice(),
+        })
     }
 }
 
@@ -123,11 +176,8 @@ fn load_table(
             .column_metadata(Some("main"), name, column.as_str())
             .ok()
             .and_then(|(_, collation, ..)| {
-                collation.map(|c| Collation::from_name(&c.to_string_lossy()))
-            })
-            // A collation SqLive cannot name keeps constraints off the
-            // column.
-            .unwrap_or_else(|| Collation::Other(String::new()));
+                collation.and_then(|c| Collation::from_name(&c.to_string_lossy()))
+            });
         columns.push(Column {
             affinity: Affinity::from_declared(&declared, strict),
             collation,
@@ -168,7 +218,7 @@ fn load_table(
                     "{} = ?{} COLLATE {}",
                     quote(&columns[cid].name),
                     i + 1,
-                    quote(collation.name())
+                    quote(&collation.name)
                 )
             })
             .collect::<Vec<_>>()
@@ -185,7 +235,7 @@ fn load_table(
         _ => String::new(),
     };
     Ok(Table {
-        name: name.to_owned(),
+        name: Arc::from(name),
         index,
         columns,
         stored,
@@ -196,6 +246,7 @@ fn load_table(
         rowid_name,
         select_by_key,
         select_range,
+        select_batch: OnceLock::new(),
     })
 }
 
@@ -205,7 +256,7 @@ fn key_collations(
     conn: &Connection,
     table: &str,
     pk: &[usize],
-) -> rusqlite::Result<Vec<Collation>> {
+) -> rusqlite::Result<Vec<KeyCollation>> {
     let index: String = conn.query_row(
         "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'",
         [table],
@@ -219,10 +270,16 @@ fn key_collations(
     Ok(pk
         .iter()
         .map(|&cid| {
-            keyed
-                .iter()
-                .find(|(c, _)| *c as usize == cid)
-                .map_or(Collation::Binary, |(_, name)| Collation::from_name(name))
+            keyed.iter().find(|(c, _)| *c as usize == cid).map_or_else(
+                || KeyCollation {
+                    builtin: Collation::Binary,
+                    name: "BINARY".to_owned(),
+                },
+                |(_, name)| KeyCollation {
+                    builtin: Collation::from_name(name).unwrap_or(Collation::Binary),
+                    name: name.clone(),
+                },
+            )
         })
         .collect())
 }

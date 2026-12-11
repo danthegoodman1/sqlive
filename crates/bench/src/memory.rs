@@ -94,15 +94,10 @@ pub fn run() -> sqlive::Result<()> {
         "\n| One {BULK}-row insert, then three updates of every row | Peak Rust heap | Left in the log |"
     );
     println!("| --- | ---: | ---: |");
-    let unbounded = Options {
-        log_bytes: usize::MAX,
-        table_changes: usize::MAX,
-        ..Options::default()
-    };
-    let listed = Options {
-        table_changes: usize::MAX,
-        ..Options::default()
-    };
+    let unbounded = Options::default()
+        .with_log_bytes(usize::MAX)
+        .with_table_changes(usize::MAX);
+    let listed = Options::default().with_table_changes(usize::MAX);
     for (label, options) in [
         ("Default options", Options::default()),
         ("Every row listed (`table_changes: usize::MAX`)", listed),

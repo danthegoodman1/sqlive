@@ -4,40 +4,34 @@
 use rusqlite::types::{Value, ValueRef};
 use std::cmp::Ordering;
 
-/// A collating sequence. SqLive applies the built-in ones exactly; a read
+/// A built-in SQLite collating sequence. SqLive applies these exactly; a read
 /// set treats a column with any other collation as unconstrained.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Collation {
     Binary,
     NoCase,
     Rtrim,
-    Other(String),
 }
 
 impl Collation {
-    pub fn from_name(name: &str) -> Collation {
+    pub fn from_name(name: &str) -> Option<Collation> {
         if name.eq_ignore_ascii_case("BINARY") {
-            Collation::Binary
+            Some(Collation::Binary)
         } else if name.eq_ignore_ascii_case("NOCASE") {
-            Collation::NoCase
+            Some(Collation::NoCase)
         } else if name.eq_ignore_ascii_case("RTRIM") {
-            Collation::Rtrim
+            Some(Collation::Rtrim)
         } else {
-            Collation::Other(name.to_owned())
+            None
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(self) -> &'static str {
         match self {
             Collation::Binary => "BINARY",
             Collation::NoCase => "NOCASE",
             Collation::Rtrim => "RTRIM",
-            Collation::Other(name) => name,
         }
-    }
-
-    pub fn is_builtin(&self) -> bool {
-        !matches!(self, Collation::Other(_))
     }
 }
 
@@ -104,33 +98,44 @@ fn int_real(i: i64, r: f64) -> Ordering {
 }
 
 /// Orders two values the way SQLite's `sqlite3MemCompare` does, applying
-/// `collation` when both are text. A collation other than the built-in
-/// ones compares as `BINARY`; callers check [`Collation::is_builtin`].
-pub(crate) fn compare(a: &Value, b: &Value, collation: &Collation) -> Ordering {
+/// `collation` when both are text.
+pub(crate) fn compare(a: &Value, b: &Value, collation: Collation) -> Ordering {
     match (a, b) {
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         // SQLite stores no NaN, and `-0.0` equals `0.0`.
         (Value::Real(x), Value::Real(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         (Value::Integer(x), Value::Real(y)) => int_real(*x, *y),
         (Value::Real(x), Value::Integer(y)) => int_real(*y, *x).reverse(),
-        (Value::Text(x), Value::Text(y)) => {
-            fold(x.as_bytes(), collation).cmp(&fold(y.as_bytes(), collation))
-        }
+        (Value::Text(x), Value::Text(y)) => compare_text(x.as_bytes(), y.as_bytes(), collation),
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
         _ => class(a).cmp(&class(b)),
     }
 }
 
+/// Compares text bytes directly under a built-in collation without allocating.
+fn compare_text(a: &[u8], b: &[u8], collation: Collation) -> Ordering {
+    match collation {
+        Collation::Binary => a.cmp(b),
+        Collation::NoCase => a
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.iter().map(u8::to_ascii_lowercase)),
+        Collation::Rtrim => trim_spaces(a).cmp(trim_spaces(b)),
+    }
+}
+
+fn trim_spaces(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    &text[..end]
+}
+
 /// Text bytes as a collation sees them: NOCASE folds ASCII letters only,
 /// and RTRIM drops trailing spaces.
-fn fold(text: &[u8], collation: &Collation) -> Vec<u8> {
+fn fold(text: &[u8], collation: Collation) -> Box<[u8]> {
     match collation {
         Collation::NoCase => text.iter().map(u8::to_ascii_lowercase).collect(),
-        Collation::Rtrim => {
-            let end = text.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-            text[..end].to_vec()
-        }
-        Collation::Binary | Collation::Other(_) => text.to_vec(),
+        Collation::Rtrim => trim_spaces(text).into(),
+        Collation::Binary => text.into(),
     }
 }
 
@@ -142,11 +147,11 @@ pub(crate) enum EqKey {
     Int(i64),
     /// A real with a fraction, or outside the integer range, by its bits.
     Real(u64),
-    Text(Vec<u8>),
-    Blob(Vec<u8>),
+    Text(Box<[u8]>),
+    Blob(Box<[u8]>),
 }
 
-pub(crate) fn eq_key(value: ValueRef<'_>, collation: &Collation) -> EqKey {
+pub(crate) fn eq_key(value: ValueRef<'_>, collation: Collation) -> EqKey {
     match value {
         ValueRef::Null => EqKey::Null,
         ValueRef::Integer(i) => EqKey::Int(i),
@@ -160,7 +165,7 @@ pub(crate) fn eq_key(value: ValueRef<'_>, collation: &Collation) -> EqKey {
             }
         }
         ValueRef::Text(text) => EqKey::Text(fold(text, collation)),
-        ValueRef::Blob(bytes) => EqKey::Blob(bytes.to_vec()),
+        ValueRef::Blob(bytes) => EqKey::Blob(bytes.into()),
     }
 }
 
@@ -217,7 +222,7 @@ mod tests {
                     let (less, equal): (bool, bool) = statement
                         .query_row((a, b), |r| Ok((r.get(0)?, r.get(1)?)))
                         .unwrap();
-                    let order = compare(a, b, &collation);
+                    let order = compare(a, b, collation);
                     assert_eq!(
                         (order.is_lt(), order.is_eq()),
                         (less, equal),
@@ -232,7 +237,7 @@ mod tests {
     fn null_sorts_before_every_other_value() {
         for value in edge_values() {
             assert_eq!(
-                compare(&Value::Null, &value, &Collation::Binary),
+                compare(&Value::Null, &value, Collation::Binary),
                 Ordering::Less
             );
         }
@@ -240,7 +245,7 @@ mod tests {
 
     #[test]
     fn equal_keys_follow_sqlite_equality() {
-        let key = |v: Value, c: Collation| eq_key(ValueRef::from(&v), &c);
+        let key = |v: Value, c: Collation| eq_key(ValueRef::from(&v), c);
         assert_eq!(
             key(Value::Real(5.0), Collation::Binary),
             key(Value::Integer(5), Collation::Binary)

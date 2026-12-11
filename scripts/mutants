@@ -33,6 +33,7 @@ LOG = "crates/live/src/log.rs"
 DB = "crates/live/src/db.rs"
 SCHEMA = "crates/live/src/schema.rs"
 DEPS = "crates/live/src/deps.rs"
+PARAMS = "crates/live/src/params.rs"
 READ = "crates/live/src/read.rs"
 READ_SET = "crates/live/src/read_set.rs"
 CONSTRAINTS = "crates/live/src/constraints.rs"
@@ -45,6 +46,7 @@ NODE_ROWS = "crates/node/src/rows.rs"
 NODE_DB = "crates/node/src/db.rs"
 NODE_EVENTS = "crates/node/src/events.rs"
 NODE_QUERY = "crates/node/src/query.rs"
+NODE_READ_SET = "crates/node/src/read_set.rs"
 NODE_JS = "crates/node/index.js"
 
 STEP_TIMEOUT = 900
@@ -81,18 +83,18 @@ MUTANTS = [
     # Phase 2
     (
         "deletes from triggers and cascades go unrecorded",
-        [(CAPTURE, "let Some(info) = schema.table(table).cloned() else {",
+        [(CAPTURE, "let info = info.clone();",
           "if let PreUpdateCase::Delete(old) = case { if old.get_query_depth() > 0 { return; } } "
-          "let Some(info) = schema.table(table).cloned() else {")],
+          "let info = info.clone();")],
     ),
-        (
+    (
         "primary keys compare without their collation",
-        [(CAPTURE, ".map(|(value, collation)| eq_key(value.as_ref(), collation))",
-          ".map(|(value, _)| eq_key(value.as_ref(), &crate::compare::Collation::Binary))")],
+        [(CAPTURE, ".map(|(value, collation)| eq_key(value.as_ref(), collation.builtin))",
+          ".map(|(value, _)| eq_key(value.as_ref(), crate::compare::Collation::Binary))")],
     ),
     (
         "read-back ignores the key's collation",
-        [(SCHEMA, "quote(collation.name())", 'quote("BINARY")')],
+        [(SCHEMA, "quote(&collation.name)", 'quote("BINARY")')],
     ),
     (
         "shadow tables are left out of the schema",
@@ -176,9 +178,10 @@ MUTANTS = [
     ),
     (
         "a snapshot reads its version before its transaction begins",
-        [(READ, 'self.conn().prepare_cached("BEGIN")?.execute([])?; let (version, cookie) =', "let (version, cookie) ="),
+        [(READ, "internal.begin.execute([])?; let version = internal.version.query_row([], |r| r.get::<_, i64>(0))?;",
+          "let version = internal.version.query_row([], |r| r.get::<_, i64>(0))?;"),
          (READ, "self.still_open()?; Ok((version as Version, cookie))",
-          'self.conn().prepare_cached("BEGIN")?.execute([])?; self.still_open()?; Ok((version as Version, cookie))')],
+          "internal.begin.execute([])?; self.still_open()?; Ok((version as Version, cookie))")],
     ),
     (
         "reads through views go unrecorded",
@@ -195,7 +198,7 @@ MUTANTS = [
     ),
     (
         "a cached query keeps its reads after a schema change",
-        [(READ, "self.cache.get_mut().clear();", "")],
+        [(READ, "self.cache.get_mut().clear(); self.cookie = cookie;", "self.cookie = cookie;")],
     ),
     (
         "readers do not wait for a commit under way",
@@ -227,7 +230,8 @@ MUTANTS = [
     ),
     (
         "RTRIM trims nothing",
-        [(COMPARE, "text[..end].to_vec()", "text.to_vec()")],
+        [(COMPARE, "fn trim_spaces(text: &[u8]) -> &[u8] { let end = text.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1); &text[..end] }",
+          "fn trim_spaces(text: &[u8]) -> &[u8] { text }")],
     ),
     (
         "integers and reals compare inexactly",
@@ -281,7 +285,7 @@ MUTANTS = [
     (
         "index equality keys skip NOCASE folding",
         [(INDEX, "self.equal.get(&eq_key(ValueRef::from(value), collation))",
-          "self.equal.get(&eq_key(ValueRef::from(value), &Collation::Binary))")],
+          "self.equal.get(&eq_key(ValueRef::from(value), Collation::Binary))")],
     ),
     (
         "index lower bounds are exclusive",
@@ -289,12 +293,13 @@ MUTANTS = [
     ),
     (
         "insert keeps the read set it replaces",
-        [(INDEX, "self.remove(&key); if read_set.every_commit() {",
-          "if self.entries.contains_key(&key) { return; } if read_set.every_commit() {")],
+        [(INDEX, "if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");",
+          "if self.by_key.contains_key(&key) { return; } if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");")],
     ),
     (
         "a row without an indexed column finds nothing",
-        [(INDEX, "found.extend(self.equal.values().flatten());", "return;")],
+        [(INDEX, "let Some(value) = value else { for bucket in self.equal.values() { bucket.extend_into(found); } for bucket in self.from.values() { bucket.extend_into(found); } for bucket in self.upto.values() { bucket.extend_into(found); } self.intervals.extend_all(found); found.extend(&self.null); return; };",
+          "let Some(value) = value else { return; };")],
     ),
     (
         "a window with NULLs first misses NULL rows",
@@ -325,7 +330,8 @@ MUTANTS = [
     ),
     (
         "the chat follower stops when it lags",
-        [(CHAT, "Err(Error::Lagged { .. }) =>", "Err(Error::Lagged { .. }) if false =>")],
+        [(CHAT, "Err(Error::Lagged { .. }) => { // The follower fell behind the log",
+          "Err(Error::Lagged { .. }) if false => { // The follower fell behind the log")],
     ),
     # Phase 8
     (
@@ -342,20 +348,20 @@ MUTANTS = [
     ),
     (
         "column names go unhashed",
-        [(HASH, "self.buffer.extend_from_slice(name.as_bytes());", "")],
+        [(HASH, "bytes.extend_from_slice(name.as_bytes());", "")],
     ),
     (
         "column names hash without their length",
-        [(HASH, "self.buffer.extend_from_slice(&(name.len() as u64).to_le_bytes());", "")],
+        [(HASH, "bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());", "")],
     ),
     (
         "an empty result's columns go unhashed",
-        [(HASH, "if self.columns.is_none() { self.header(statement)?; } self.flush();", "self.flush();")],
+        [(HASH, "bytes.extend_from_slice(&(count as u64).to_le_bytes());", "")],
     ),
     (
         "the last bytes of a result go unhashed",
-        [(HASH, "self.header(statement)?; } self.flush(); Ok(",
-          "self.header(statement)?; } Ok(")],
+        [(HASH, "pub(crate) fn finish(mut self) -> (ResultHash, Vec<u8>) { self.flush();",
+          "pub(crate) fn finish(self) -> (ResultHash, Vec<u8>) {")],
     ),
     (
         "large values go unhashed",
@@ -372,13 +378,6 @@ MUTANTS = [
     (
         "a re-run never reports a result unchanged",
         [(READ, "let unchanged = previous == Some(hash);", "let unchanged = false;")],
-    ),
-    (
-        "a schema change keeps statements prepared under the old one",
-        [(READ, "self.statements.get_mut().clear();", ""),
-         (READ, "let statement = prepared?;",
-          "let statement = match self.statements.borrow_mut().get_mut(sql).and_then(Option::take) "
-          "{ Some(kept) => { drop(prepared?); kept } None => prepared?, };")],
     ),
     (
         "hex digits pair in the wrong order",
@@ -420,7 +419,7 @@ MUTANTS = [
     # Phase 10
     (
         "a kept statement keeps its last run's bindings",
-        [(READ, "let released = (1..=statement.parameter_count()).all(|i| statement.raw_bind_parameter(i, Value::Null).is_ok());",
+        [(READ, "let released = (1..=count).all(|i| statement.raw_bind_parameter(i, Value::Null).is_ok());",
           "let released = true;")],
     ),
     (
@@ -488,7 +487,8 @@ MUTANTS = [
     ),
     (
         "parentheses hide an ORDER BY alias",
-        [(CONSTRAINTS, "if let Expr::Id(id) = bare(&first.expr)", "if let Expr::Id(id) = &first.expr")],
+        [(CONSTRAINTS, "let bare_name = match bare(&first.expr) { Expr::Id(id) => Some(id.0), Expr::Name(name) => Some(name.0), _ => None, };",
+          "let bare_name = match &first.expr { Expr::Id(id) => Some(id.0), Expr::Name(name) => Some(name.0), _ => None, };")],
     ),
     (
         "a NaN parameter stays a real",
@@ -528,13 +528,13 @@ MUTANTS = [
     # Phase 13
     (
         "the index accepts a candidate without checking its change",
-        [(INDEX, "&& self.predates(key, event) && self.entries[key].read_set.affected_by(change) {",
-          "&& self.predates(key, event) {")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.version() < event.version {")],
     ),
     (
         "the index checks a candidate against an event's first change alone",
-        [(INDEX, "&& self.predates(key, event) && self.entries[key].read_set.affected_by(change) {",
-          "&& self.predates(key, event) && self.entries[key].read_set.affected_by(&event.changes[0]) {")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.version() < event.version && read_set.affected_by(&event.changes[0]) {")],
     ),
     (
         "keys that read a whole table check only an event's first change to it",
@@ -543,11 +543,8 @@ MUTANTS = [
     ),
     (
         "the index finds read sets that already reflect an event",
-        [(INDEX, "self.entries[key].read_set.version() < event.version }", "true }")],
-    ),
-    (
-        "read sets keep their constraints' spare room",
-        [(CONSTRAINTS, "for conjunction in &mut conjunctions { conjunction.constraints.shrink_to_fit(); } conjunctions.shrink_to_fit();", "")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.affected_by(change) {")],
     ),
     # Phase 14
     (
@@ -561,12 +558,13 @@ MUTANTS = [
     ),
     (
         "a table past the cap goes unnamed",
-        [(CAPTURE, ".filter(|(_, rows)| *rows > self.limit) .map(|(table, _)| table.name.clone())",
-          ".filter(|_| false) .map(|(table, _)| table.name.clone())")],
+        [(CAPTURE, ".filter(|&(_, &rows)| rows > self.limit) .map(|(index, _)| schema.table_by_index(index).name.to_string())",
+          ".filter(|_| false) .map(|(index, _)| schema.table_by_index(index).name.to_string())")],
     ),
     (
         "a table past the cap is named whole and keeps its earlier rows",
-        [(CAPTURE, "is_none_or(|(_, rows)| *rows <= limit)", "is_none_or(|_| true)")],
+        [(CAPTURE, "self.touched.retain(|touch| counts[touch.table.index] <= limit);",
+          "let _ = (counts, limit);")],
     ),
     (
         "the change cap records one row past it",
@@ -586,7 +584,8 @@ MUTANTS = [
     ),
     (
         "a whole table reaches only the index keys that read every row",
-        [(INDEX, "self.whole.iter().chain(columns)", "self.whole.iter().chain(columns.take(0))")],
+        [(INDEX, "for &id in &self.whole { f(id); } for column in self.columns.values() {",
+          "for &id in &self.whole { f(id); } for column in self.columns.values().take(0) {")],
     ),
     # Phase 15
     (
@@ -595,7 +594,7 @@ MUTANTS = [
     ),
     (
         "node: a bare parameter key always takes the colon prefix",
-        [(NODE_VALUES, 'return format!("{}{key}", char::from(prefix));', 'return format!(":{key}");')],
+        [(PARAMS, "for prefix in [':', '@', '$'] {", "for prefix in [':'] {")],
     ),
     (
         "node: non-ASCII text counts its bytes as UTF-16 units",
@@ -617,12 +616,12 @@ MUTANTS = [
     ),
     (
         "node: the writer commits a callback that failed",
-        [(NODE_DB, "if succeeded { Ok(()) } else { Err(callback_failed()) }", "Ok(())")],
+        [(NODE_DB, "if succeeded { Ok(()) } else { Err(()) }", "Ok(())")],
     ),
     (
         "node: a kept transaction reaches into a later write",
-        [(NODE_DB, "if job == 0 || self.slot.job.load(Ordering::Acquire) != job || tx.is_null() {",
-          "if job == 0 || tx.is_null() {")],
+        [(NODE_DB, "if job == 0 || self.slot.job.load(Ordering::Acquire) != job {",
+          "if job == 0 {")],
     ),
     (
         "node: a failed callback reports success to the writer",
@@ -630,8 +629,8 @@ MUTANTS = [
     ),
     (
         "node: an asynchronous write wakes no stream",
-        [(NODE_JS, "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.notify()\n    if (this.failed)",
-          "this.hub.seen = Math.max(this.hub.seen, payload)\n    if (this.failed)")],
+        [(NODE_JS, "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.endJob()\n    if (this.failed)",
+          "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.pending--\n    if (this.failed)")],
     ),
     (
         "node: subscriptions skip the first key an event affects",
@@ -662,7 +661,7 @@ MUTANTS = [
     ),
     (
         "node: a typed array binds one byte per element",
-        [(NODE_VALUES, "return Ok(Some(copy(data, byte_length as usize)));", "return Ok(Some(copy(data, len)));")],
+        [(NODE_VALUES, "let byte_length = len.checked_mul(elem_bytes)", "let byte_length = len.checked_mul(1)")],
     ),
     (
         "node: a vacuum may run inside a write",
@@ -673,6 +672,118 @@ MUTANTS = [
         "node: subscription re-runs ignore the previous hash",
         [(NODE_QUERY, "let previous = previous_hash(previous)?;\n    let mut rows = Packed::new(integers);",
           "let previous = previous_hash(previous)?.filter(|_| false);\n    let mut rows = Packed::new(integers);")],
+    ),
+    # Review Phase 1
+    (
+        "IN list accepts parenthesized RHS collation",
+        [(CONSTRAINTS, "let Operand::Constant { term, collation: None, } = self.operand(item)? else { return None; };",
+          "let Operand::Constant { term, collation: _ } = self.operand(item)? else { return None; };")],
+    ),
+    (
+        "single-quoted ORDER BY alias goes unrecognized",
+        [(CONSTRAINTS, "if bytes.len() >= 2 && bytes[0] == b'\\'' && bytes[bytes.len() - 1] == b'\\'' {",
+          "if false && bytes.len() >= 2 && bytes[0] == b'\\'' && bytes[bytes.len() - 1] == b'\\'' {")],
+    ),
+    (
+        "FTS5 keyword content table goes unrecognized",
+        [(DEPS, "let valid_value = !matches!( kind, TokenType::TK_COMMA | TokenType::TK_LP | TokenType::TK_RP | TokenType::TK_SEMI | TokenType::TK_EQ | TokenType::TK_DOT );",
+          "let valid_value = matches!(kind, TokenType::TK_ID | TokenType::TK_STRING);")],
+    ),
+    (
+        "temp table can shadow _sqlive_meta",
+        [(DB, "| AuthAction::CreateTempTable { table_name }", "")],
+    ),
+    (
+        "writable_schema pragma is allowed in writes",
+        [(DB, '"query_only", "writable_schema",', '"query_only", "unused_pragma",')],
+    ),
+    # Review Phase 2
+    (
+        "node: close ends streams before queued writes commit",
+        [(NODE_JS, "close() {\n    this.closing = true\n    if (this.pending === 0) {\n      this.closed = true\n      this.notify()\n    }\n  }",
+          "close() {\n    this.closed = true\n    this.notify()\n  }")],
+    ),
+    (
+        "node: ReadSetIndex splits -0 and +0 keys",
+        [(NODE_READ_SET, "if number == 0.0 { Key::Number(0.0) }", "if false && number == 0.0 { Key::Number(0.0) }")],
+    ),
+    (
+        "node: subscription query skips waking streams on catch-up",
+        [(NODE_JS, "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    this.#hub.read(result.version)\n    return result",
+          "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    return result")],
+    ),
+    (
+        "node: writeSync allows nested async writes",
+        [(NODE_JS, "const result = writing.run(active, fn, tx)", "const result = fn(tx)")],
+    ),
+    (
+        "node: subscription shares caller byte-array params",
+        [(NODE_JS, "params = params.map(cloneParam)", "params = [...params]")],
+    ),
+    # Review Phase 3
+    (
+        "NOCASE compare skips folding",
+        [(COMPARE, "Collation::NoCase => a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase)),",
+          "Collation::NoCase => a.cmp(b),")],
+    ),
+    (
+        "interval tree misses equal upper bound",
+        [(INDEX, "if self.max_high < *value { return; }", "if self.max_high <= *value { return; }")],
+    ),
+    (
+        "interval tree skips right subtree when low equals value",
+        [(INDEX, "if self.low <= *value {", "if self.low < *value {")],
+    ),
+    (
+        "interval tree omits intervals on missing column",
+        [(INDEX, "self.intervals.extend_all(found);", "")],
+    ),
+    (
+        "in-place re-insert ignores changed anchor",
+        [(INDEX, "if same_places(&slot.read_set, &read_set) {", "if true {")],
+    ),
+    (
+        "bucket downgrade loses remaining key",
+        [(INDEX, "*self = Bucket::One(only); false", "true")],
+    ),
+    # Review Phase 4
+    (
+        "LRU cache clears all entries instead of evicting oldest",
+        [(READ, "if cache.entries.len() >= CACHED_QUERIES && let Some(oldest) = cache.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) { cache.entries.remove(&oldest); }",
+          "if cache.entries.len() >= CACHED_QUERIES { cache.entries.clear(); }")],
+    ),
+    (
+        "dirty positional scalar bindings leak into a named run",
+        [(PARAMS, "ParamValues::Named(values) => { if dirty_params {",
+          "ParamValues::Named(values) => { if false && dirty_params {")],
+    ),
+    (
+        "sparse batch read-back drops trailing deleted rows",
+        [(DB, "for (_, pos) in pending { slots[pos] = change(&mut touched[pos], None)?; }",
+          "for (_, _) in pending {}")],
+    ),
+    (
+        "SeenRowids range spill omits earlier rowids",
+        [(CAPTURE, "for seen in first..=last { self.seen_rowids.insert((idx, seen)); }", "")],
+    ),
+    (
+        "node: event table cache returns the previous table's name",
+        [(NODE_EVENTS, "&& ptr::eq(cached_ptr, ptr) && cached_len == len", "")],
+    ),
+    # Review Phase 5
+    (
+        "intersects_since skips events in the checked range",
+        [(LOG, "if through <= from { return Ok(false); }", "let _ = from; return Ok(false);")],
+    ),
+    (
+        "try_write commits even when the closure returns Err",
+        [(DB, "match f(&tx) { Ok(value) => value, Err(error) => return Ok(Err(error)), }",
+          "match f(&tx) { Ok(value) => value, Err(_) => { let _ = bump_version(&tx, before); return Err(Error::RolledBack); } }")],
+    ),
+    (
+        "empty named_params fails as positional parameter count mismatch",
+        [(PARAMS, "Ok(ParamValues::Named(named))",
+          "if self.is_empty() { let _ = ParamValues::Named(named); Ok(ParamValues::Positional(Vec::new())) } else { Ok(ParamValues::Named(named)) }")],
     ),
 ]
 

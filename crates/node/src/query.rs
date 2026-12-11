@@ -27,7 +27,7 @@ pub(crate) fn previous_hash(previous: Option<String>) -> Result<Option<ResultHas
 /// holds.
 pub(crate) enum Source<'a> {
     Db(&'a LiveDb),
-    Snapshot(&'a Snapshot<'static>),
+    Snapshot(&'a Snapshot),
 }
 
 type Map<'m> = &'m mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>;
@@ -76,7 +76,7 @@ pub(crate) unsafe fn run_sync(
     js_params: sys::napi_value,
     previous: Option<String>,
 ) -> Result<(Packed, QueryResult<()>)> {
-    let values = unsafe { params(env, sql, js_params)? };
+    let values = unsafe { params(env, js_params)? };
     let previous = previous_hash(previous)?;
     let mut rows = Packed::new(integers);
     let result = source.run(sql, values, previous, &mut |row| rows.push(row))?;
@@ -113,7 +113,7 @@ pub(crate) unsafe fn result_array(
         let [buffer, chunks, key, blobs] = rows.finish(env, scratch, extra)?;
         let read_set = match into {
             Some((index, key)) => {
-                index.inner.insert(Key::Number(key), result.read_set);
+                index.inner.insert(Key::number(key), result.read_set);
                 crate::values::undefined(env)?
             }
             None => read_set::to_js(env, result.read_set)?,
@@ -193,21 +193,15 @@ impl Task for QueryTask {
 /// A read transaction on one version of the database.
 #[napi]
 pub struct NativeSnapshot {
-    /// Dropped before `db`, which it borrows.
-    snapshot: Option<Snapshot<'static>>,
-    db: Arc<LiveDb>,
+    snapshot: Option<Snapshot>,
     integers: Integers,
 }
 
 impl NativeSnapshot {
-    pub(crate) fn open(db: Arc<LiveDb>, integers: Integers) -> Result<NativeSnapshot> {
+    pub(crate) fn open(db: &LiveDb, integers: Integers) -> Result<NativeSnapshot> {
         let snapshot = db.snapshot()?;
-        // SAFETY: the snapshot borrows the database `db` keeps alive, and
-        // drops first.
-        let snapshot = unsafe { std::mem::transmute::<Snapshot<'_>, Snapshot<'static>>(snapshot) };
         Ok(NativeSnapshot {
             snapshot: Some(snapshot),
-            db,
             integers,
         })
     }
@@ -239,7 +233,6 @@ impl NativeSnapshot {
                 Fail::State(c"ERR_SQLIVE_CLOSED", "the snapshot is closed".to_owned()),
             ));
         };
-        let _ = &self.db;
         unsafe {
             query_sync(
                 env,

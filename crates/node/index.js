@@ -16,6 +16,31 @@ function checkSql(sql) {
   if (typeof sql !== 'string') throw new TypeError(`sql must be a string, not ${typeof sql}`)
 }
 
+function checkParams(params) {
+  if (params === undefined || params === null || Array.isArray(params)) return
+  if (
+    typeof params !== 'object' ||
+    ArrayBuffer.isView(params) ||
+    params instanceof ArrayBuffer ||
+    params instanceof Date ||
+    params instanceof Map ||
+    params instanceof Set ||
+    params instanceof RegExp
+  ) {
+    throw new TypeError('parameters must be an array of positional values or an object of named ones')
+  }
+}
+
+function cloneParam(value) {
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+  }
+  if (value instanceof ArrayBuffer) {
+    return Buffer.from(new Uint8Array(value))
+  }
+  return value
+}
+
 // Rows. Native calls pack every row's values into a buffer of tags and
 // 8-byte slots, strings of text that each value's length slices, and an
 // array of blobs. A constructor compiled once per column list builds the
@@ -40,14 +65,16 @@ class Views {
 }
 
 // The buffer synchronous calls pack into, read before the next call. It
-// grows when a result needs more room.
+// grows up to `MAX_SCRATCH` when a result needs more room, so one large
+// scan does not pin megabytes for the lifetime of the process.
+const MAX_SCRATCH = 1 << 20
 let scratch = new Views(new ArrayBuffer(64 * 1024))
 
 /** The views of a call's result: its own buffer, or the scratch buffer. */
 function viewsOf(buffer) {
   if (buffer === undefined) return scratch
   const views = new Views(buffer)
-  if (buffer.byteLength > scratch.buffer.byteLength) scratch = views
+  if (buffer.byteLength > scratch.buffer.byteLength && buffer.byteLength <= MAX_SCRATCH) scratch = views
   return views
 }
 
@@ -145,11 +172,15 @@ function toResult(parts) {
   // Read the header before anything else can pack into the scratch buffer.
   const version = views.f64[4]
   const unchanged = views.f64[5] === 1
+  const rows = unchanged ? [] : toRows(views, parts)
+  if (parts[5] === undefined) {
+    return { rows, version, hash: parts[4], unchanged }
+  }
   return {
-    rows: unchanged ? [] : toRows(views, parts),
+    rows,
     version,
     hash: parts[4],
-    readSet: parts[5] === undefined ? undefined : new ReadSet(kToken, parts[5]),
+    readSet: new ReadSet(kToken, parts[5]),
     unchanged,
   }
 }
@@ -289,6 +320,8 @@ class Hub {
   constructor() {
     this.waiting = new Set()
     this.closed = false
+    this.closing = false
+    this.pending = 0
     /** The newest version a write or read has reported. */
     this.seen = 0
   }
@@ -296,6 +329,18 @@ class Hub {
   notify() {
     if (this.waiting.size === 0) return
     for (const stream of [...this.waiting]) stream._wake()
+  }
+
+  beginJob() {
+    this.pending++
+  }
+
+  endJob() {
+    this.pending--
+    if (this.closing && this.pending === 0) {
+      this.closed = true
+    }
+    this.notify()
   }
 
   /**
@@ -311,8 +356,11 @@ class Hub {
   }
 
   close() {
-    this.closed = true
-    this.notify()
+    this.closing = true
+    if (this.pending === 0) {
+      this.closed = true
+      this.notify()
+    }
   }
 }
 
@@ -483,7 +531,7 @@ class WriteJob {
   settle(committed, payload) {
     this.db.settled()
     if (committed) this.hub.seen = Math.max(this.hub.seen, payload)
-    this.hub.notify()
+    this.hub.endJob()
     if (this.failed) this.reject(this.error)
     else if (committed) this.resolve({ value: this.value, version: payload })
     else this.reject(payload ?? new Error('the write failed'))
@@ -501,7 +549,7 @@ class VacuumJob {
   settle(committed, payload) {
     this.db.settled()
     if (committed) this.hub.seen = Math.max(this.hub.seen, payload)
-    this.hub.notify()
+    this.hub.endJob()
     if (committed) this.resolve(payload)
     else this.reject(payload ?? new Error('the vacuum failed'))
   }
@@ -520,12 +568,14 @@ class Transaction {
   /** Runs a statement; returns how many rows it changed and the last rowid it inserted. */
   run(sql, params) {
     checkSql(sql)
+    checkParams(params)
     return this.#db.txRun(this.#job, sql, params)
   }
 
   /** Every row a statement returns, as objects keyed by column name. */
   all(sql, params) {
     checkSql(sql)
+    checkParams(params)
     const parts = this.#db.txQuery(this.#job, sql, params, undefined, scratch.buffer)
     return toRows(viewsOf(parts[0]), parts)
   }
@@ -533,6 +583,7 @@ class Transaction {
   /** The first row a statement returns, or `undefined`. */
   get(sql, params) {
     checkSql(sql)
+    checkParams(params)
     const parts = this.#db.txQuery(this.#job, sql, params, 1, scratch.buffer)
     return toRows(viewsOf(parts[0]), parts)[0]
   }
@@ -560,11 +611,13 @@ class Snapshot {
 
   query(sql, params) {
     checkSql(sql)
+    checkParams(params)
     return toResult(this.#native.query(sql, params, undefined, scratch.buffer))
   }
 
   rerun(sql, params, hash) {
     checkSql(sql)
+    checkParams(params)
     return toResult(this.#native.query(sql, params, hash, scratch.buffer))
   }
 
@@ -679,26 +732,36 @@ class Subscription {
 class Live {
   #db
   #native
+  #hub
   #index = new NativeIndex()
   #subscriptions = new Map()
   #stream = null
   #lastId = 0
 
-  constructor(db, native) {
+  constructor(db, native, hub) {
     this.#db = db
     this.#native = native
+    this.#hub = hub
   }
 
   /** Runs a subscription's query, storing its read set in the index. */
   #query(id, sql, params, hash) {
-    return toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))
+    const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))
+    this.#hub.read(result.version)
+    return result
   }
 
   subscribe(sql, params) {
-    // Re-runs bind these values, so a caller's later change to its array or
-    // object must not reach them.
-    if (Array.isArray(params)) params = [...params]
-    else if (params !== null && typeof params === 'object' && !ArrayBuffer.isView(params)) params = { ...params }
+    checkParams(params)
+    // Re-runs bind these values, so a caller's later change to its array,
+    // object or byte buffers must not reach them.
+    if (Array.isArray(params)) {
+      params = params.map(cloneParam)
+    } else if (params !== null && params !== undefined && typeof params === 'object') {
+      const copy = {}
+      for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value)
+      params = copy
+    }
     const id = ++this.#lastId
     const result = this.#query(id, sql, params, undefined)
     const subscription = new Subscription(this, id, sql, params, result)
@@ -736,7 +799,7 @@ class Live {
         throw error
       }
       if (stream !== this.#stream) return
-      if (step.done) {
+      if (step.done || this.#db.closed) {
         this.#endAll()
         return
       }
@@ -774,6 +837,15 @@ class Live {
       this.remove(id)
       subscription._fail(error)
     }
+  }
+
+  close() {
+    if (this.#stream !== null) {
+      const stream = this.#stream
+      this.#stream = null
+      stream.close()
+    }
+    this.#endAll()
   }
 
   #endAll() {
@@ -831,6 +903,7 @@ class LiveDb {
       jobs.set(id, new WriteJob(this.#native, this.#hub, fn, resolve, reject))
       try {
         this.#native.queueWrite(id, dispatch)
+        this.#hub.beginJob()
       } catch (error) {
         jobs.delete(id)
         reject(error)
@@ -843,10 +916,11 @@ class LiveDb {
     if (typeof fn !== 'function') throw new TypeError('writeSync takes a callback')
     const id = nextJob()
     const tx = new Transaction(this.#native, id)
+    const active = { db: this.#native, open: true }
     let value
     try {
       const version = this.#native.writeSync(id, () => {
-        const result = fn(tx)
+        const result = writing.run(active, fn, tx)
         if (isThenable(result)) {
           throw new TypeError('a writeSync callback must be synchronous; use write for an async callback')
         }
@@ -855,6 +929,7 @@ class LiveDb {
       this.#hub.seen = Math.max(this.#hub.seen, version)
       return { value, version }
     } finally {
+      active.open = false
       this.#hub.notify()
     }
   }
@@ -868,6 +943,7 @@ class LiveDb {
       jobs.set(id, new VacuumJob(this.#native, this.#hub, resolve, reject))
       try {
         this.#native.queueVacuum(id, dispatch)
+        this.#hub.beginJob()
       } catch (error) {
         jobs.delete(id)
         reject(error)
@@ -877,6 +953,7 @@ class LiveDb {
 
   query(sql, params) {
     checkSql(sql)
+    checkParams(params)
     const result = toResult(this.#native.query(sql, params, undefined, scratch.buffer))
     this.#hub.read(result.version)
     return result
@@ -884,6 +961,7 @@ class LiveDb {
 
   rerun(sql, params, hash) {
     checkSql(sql)
+    checkParams(params)
     const result = toResult(this.#native.query(sql, params, hash, scratch.buffer))
     this.#hub.read(result.version)
     return result
@@ -891,6 +969,7 @@ class LiveDb {
 
   queryAsync(sql, params) {
     checkSql(sql)
+    checkParams(params)
     return this.#native.queryAsync(sql, params, undefined).then((parts) => {
       const result = toResult(parts)
       this.#hub.read(result.version)
@@ -900,6 +979,7 @@ class LiveDb {
 
   rerunAsync(sql, params, hash) {
     checkSql(sql)
+    checkParams(params)
     return this.#native.queryAsync(sql, params, hash).then((parts) => {
       const result = toResult(parts)
       this.#hub.read(result.version)
@@ -926,7 +1006,7 @@ class LiveDb {
   /** A live query: an async iterable of its results, the first at once and then each one whose rows change. */
   subscribe(sql, params) {
     checkSql(sql)
-    if (this.#live === null) this.#live = new Live(this, this.#native)
+    if (this.#live === null) this.#live = new Live(this, this.#native, this.#hub)
     return this.#live.subscribe(sql, params)
   }
 
@@ -934,6 +1014,7 @@ class LiveDb {
   close() {
     this.#native.close()
     this.#hub.close()
+    if (this.#live !== null) this.#live.close()
   }
 
   [Symbol.dispose]() {

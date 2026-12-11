@@ -64,6 +64,34 @@ test('a typed array binds exactly its own bytes', async (t) => {
   assert.deepEqual(rows.map((row) => row.n), arrays.map((array) => array.byteLength))
 })
 
+test('a typed array with a shadowed byteLength binds only its true bytes', async (t) => {
+  const { db } = await withTable(t)
+  const arr = new Uint8Array([1, 2, 3, 4])
+  Object.defineProperty(arr, 'byteLength', { value: 1024 * 1024 })
+  await db.write((tx) => tx.run('INSERT INTO v VALUES (1, ?)', [arr]))
+  const { rows } = db.query('SELECT x FROM v WHERE id = 1')
+  assert.deepEqual(rows[0].x, Buffer.from([1, 2, 3, 4]))
+})
+
+test('non-plain objects are rejected as parameter containers', async (t) => {
+  const { db } = await withTable(t)
+  for (const bad of [new Uint8Array([1]), new ArrayBuffer(4), new Date(), new Map(), new Set(), /x/]) {
+    assert.throws(() => db.query('SELECT 1', bad), { name: 'TypeError' })
+  }
+})
+
+test('write and vacuum inside writeSync reject with ERR_SQLIVE_WRITE_PENDING', async (t) => {
+  const { db } = await withTable(t)
+  let nestedWrite
+  let nestedVacuum
+  db.writeSync(() => {
+    nestedWrite = db.write(() => {})
+    nestedVacuum = db.vacuum()
+  })
+  await assert.rejects(nestedWrite, { code: 'ERR_SQLIVE_WRITE_PENDING' })
+  await assert.rejects(nestedVacuum, { code: 'ERR_SQLIVE_WRITE_PENDING' })
+})
+
 test('text across many chunks comes back whole', async (t) => {
   const { db } = await withTable(t)
   // Long and non-ASCII values, past the 4,096 UTF-16 units one chunk holds.
@@ -388,4 +416,45 @@ test('a worker that ends inside a write rolls it back and lets the lock go', asy
   const { version } = await db.write((tx) => tx.run('INSERT INTO t VALUES (2)'))
   assert.equal(version, 2)
   assert.deepEqual(db.query('SELECT x FROM t').rows, [{ x: 2 }])
+})
+
+test('empty named params {} bind omitted parameters as null and bare keys resolve prefixes', async (t) => {
+  const { db } = tempDb(t)
+  await db.write((tx) => {
+    tx.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)')
+    tx.run('INSERT INTO t (a) VALUES (1), (2)')
+  })
+
+  // Empty `{}` binds all named parameters to NULL (unlike `[]`).
+  const sql = 'SELECT a FROM t WHERE :filter IS NULL OR a = :filter ORDER BY a'
+  assert.deepEqual(db.query(sql, {}).rows, [{ a: 1 }, { a: 2 }])
+  assert.deepEqual((await db.queryAsync(sql, {})).rows, [{ a: 1 }, { a: 2 }])
+  const snap = db.snapshot()
+  assert.deepEqual(snap.query(sql, {}).rows, [{ a: 1 }, { a: 2 }])
+  snap.close()
+  assert.throws(() => db.query(sql, []), { code: 'ERR_SQLIVE_PARAMETERS' })
+
+  await db.write((tx) => {
+    assert.deepEqual(tx.all(sql, {}), [{ a: 1 }, { a: 2 }])
+    const res = tx.run('INSERT INTO t (a) VALUES (:v)', {})
+    assert.equal(res.changes, 1)
+  })
+  assert.deepEqual(db.query('SELECT a FROM t WHERE a IS NULL').rows, [{ a: null }])
+
+  // Bare keys work across `:`, `@`, `$`, TCL-style `$a(b)`, and multiple prefixes.
+  assert.deepEqual(
+    db.query('SELECT @x AS x, $y AS y, $tcl(k) AS z, @dup AS d1, :dup AS d2', {
+      x: 1,
+      y: 2,
+      'tcl(k)': 3,
+      dup: 4,
+    }).rows,
+    [{ x: 1, y: 2, z: 3, d1: 4, d2: null }],
+  )
+
+  // Snapshot remains safe if closed after db.close().
+  const held = db.snapshot()
+  await db.close()
+  assert.deepEqual(held.query('SELECT count(*) AS n FROM t').rows, [{ n: 3 }])
+  held.close()
 })

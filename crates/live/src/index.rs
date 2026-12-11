@@ -3,15 +3,15 @@
 //!
 //! Each conjunction of a table's filter registers under one anchor
 //! constraint: an equality goes in a map keyed by SQLite's equality key under
-//! its collation, a bound goes in a map ordered by SQLite's comparison, and a
-//! table without a usable constraint goes in the table's bucket. A change's
-//! old and new rows look up each indexed column, and each candidate is then
-//! checked with [`ReadSet::affected_by`] against that change, so the index
-//! only narrows the work, and an event costs in proportion to its changes
-//! and the keys they reach.
+//! its collation, a one-sided bound goes in a map ordered by SQLite's
+//! comparison, a two-sided range goes in an augmented interval tree pruned by
+//! subtree maximum upper bound, and a table without a usable constraint goes
+//! in the table's bucket.
 //!
-//! A two-sided range registers under its lower bound, so a value above many
-//! such ranges finds each of them as a candidate.
+//! Internally, each entry owns a compact `u32` slot id so every bucket stores
+//! 4-byte ids instead of duplicating keys, candidate verification is an `O(1)`
+//! slice lookup, and anchor places are derived from the stored read set on
+//! removal instead of duplicated per entry.
 
 use crate::compare::{Collation, EqKey, compare, eq_key};
 use crate::constraints::{Condition, Conjunction, Constraint, Filter};
@@ -21,50 +21,114 @@ use crate::schema::lowercase;
 use rusqlite::types::{Value, ValueRef};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Read sets by key, such as a subscription id.
 pub struct ReadSetIndex<K> {
-    entries: BTreeMap<K, Entry>,
-    /// Keys whose read set every commit affects.
-    every_commit: BTreeSet<K>,
+    by_key: BTreeMap<K, u32>,
+    slots: Vec<Option<Slot<K>>>,
+    free: Vec<u32>,
+    /// Slot ids whose read set every commit affects.
+    every_commit: BTreeSet<u32>,
     /// By lowercase table name.
-    tables: BTreeMap<String, TableIndex<K>>,
+    tables: BTreeMap<Arc<str>, TableIndex>,
 }
 
-struct Entry {
+struct Slot<K> {
+    key: K,
     read_set: ReadSet,
-    /// Where the key is registered, so removing it touches nothing else.
-    places: Vec<(String, Place)>,
 }
 
 /// One registration within a table's index.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Place {
     Whole,
     Equal(ColumnKey, EqKey),
     From(ColumnKey, Ordered),
     Upto(ColumnKey, Ordered),
+    Interval(ColumnKey, Ordered, Ordered),
     Null(ColumnKey),
 }
 
 /// A lowercase column name and the collation its conditions compare with.
-type ColumnKey = (String, Collation);
+type ColumnKey = (Arc<str>, Collation);
 
-struct TableIndex<K> {
-    /// Keys that depend on any row of the table.
-    whole: BTreeSet<K>,
-    columns: BTreeMap<ColumnKey, ColumnIndex<K>>,
+/// Compact bucket of slot ids: avoids allocating a `BTreeSet` when only one
+/// read set sits under a key (as with per-user or per-id subscriptions).
+enum Bucket {
+    One(u32),
+    Many(BTreeSet<u32>),
 }
 
-struct ColumnIndex<K> {
+impl Bucket {
+    fn insert(&mut self, id: u32) {
+        match self {
+            Bucket::One(existing) if *existing == id => {}
+            Bucket::One(existing) => {
+                let mut set = BTreeSet::new();
+                set.insert(*existing);
+                set.insert(id);
+                *self = Bucket::Many(set);
+            }
+            Bucket::Many(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    /// Removes `id` and returns whether the bucket is now empty.
+    fn remove(&mut self, id: u32) -> bool {
+        match self {
+            Bucket::One(existing) => *existing == id,
+            Bucket::Many(set) => {
+                set.remove(&id);
+                if set.len() == 1 {
+                    let only = *set.iter().next().expect("len 1");
+                    *self = Bucket::One(only);
+                    false
+                } else {
+                    set.is_empty()
+                }
+            }
+        }
+    }
+
+    fn extend_into(&self, out: &mut Vec<u32>) {
+        match self {
+            Bucket::One(id) => out.push(*id),
+            Bucket::Many(set) => out.extend(set.iter().copied()),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Bucket::One(id) => f(*id),
+            Bucket::Many(set) => {
+                for &id in set {
+                    f(id);
+                }
+            }
+        }
+    }
+}
+
+struct TableIndex {
+    /// Slot ids that depend on any row of the table.
+    whole: BTreeSet<u32>,
+    columns: BTreeMap<ColumnKey, ColumnIndex>,
+}
+
+struct ColumnIndex {
     /// Conditions an equal value may meet.
-    equal: BTreeMap<EqKey, BTreeSet<K>>,
+    equal: BTreeMap<EqKey, Bucket>,
     /// Conditions a value at or above the bound may meet.
-    from: BTreeMap<Ordered, BTreeSet<K>>,
+    from: BTreeMap<Ordered, Bucket>,
     /// Conditions a value at or below the bound may meet.
-    upto: BTreeMap<Ordered, BTreeSet<K>>,
+    upto: BTreeMap<Ordered, Bucket>,
+    /// Two-sided range conditions `[low, high]`, pruned by subtree max `high`.
+    intervals: IntervalTree,
     /// Conditions a `NULL` may meet, beyond those under `EqKey::Null`.
-    null: BTreeSet<K>,
+    null: BTreeSet<u32>,
 }
 
 /// A value ordered by SQLite's comparison under a built-in collation; the
@@ -91,7 +155,265 @@ impl PartialOrd for Ordered {
 
 impl Ord for Ordered {
     fn cmp(&self, other: &Ordered) -> Ordering {
-        compare(&self.value, &other.value, &self.collation)
+        compare(&self.value, &other.value, self.collation)
+    }
+}
+
+/// Augmented AVL interval tree keyed by `low`, storing `max_high` per subtree
+/// so stabbing queries prune ranges whose upper bound falls below the value.
+#[derive(Default)]
+struct IntervalTree {
+    root: Option<Box<IntervalNode>>,
+}
+
+struct IntervalNode {
+    low: Ordered,
+    highs: BTreeMap<Ordered, Bucket>,
+    max_high: Ordered,
+    height: u8,
+    left: Option<Box<IntervalNode>>,
+    right: Option<Box<IntervalNode>>,
+}
+
+impl IntervalNode {
+    fn new(low: Ordered, high: Ordered, id: u32) -> Box<IntervalNode> {
+        let mut highs = BTreeMap::new();
+        highs.insert(high.clone(), Bucket::One(id));
+        Box::new(IntervalNode {
+            low,
+            highs,
+            max_high: high,
+            height: 1,
+            left: None,
+            right: None,
+        })
+    }
+
+    fn height(node: Option<&IntervalNode>) -> u8 {
+        node.map_or(0, |n| n.height)
+    }
+
+    fn update(&mut self) {
+        self.height =
+            1 + Self::height(self.left.as_deref()).max(Self::height(self.right.as_deref()));
+        let mut max_high = self
+            .highs
+            .last_key_value()
+            .expect("node has at least one interval")
+            .0
+            .clone();
+        if let Some(left) = &self.left
+            && left.max_high > max_high
+        {
+            max_high = left.max_high.clone();
+        }
+        if let Some(right) = &self.right
+            && right.max_high > max_high
+        {
+            max_high = right.max_high.clone();
+        }
+        self.max_high = max_high;
+    }
+
+    fn balance_factor(&self) -> i16 {
+        i16::from(Self::height(self.left.as_deref()))
+            - i16::from(Self::height(self.right.as_deref()))
+    }
+
+    fn rotate_right(mut y: Box<IntervalNode>) -> Box<IntervalNode> {
+        let mut x = y.left.take().expect("left child");
+        y.left = x.right.take();
+        y.update();
+        x.right = Some(y);
+        x.update();
+        x
+    }
+
+    fn rotate_left(mut x: Box<IntervalNode>) -> Box<IntervalNode> {
+        let mut y = x.right.take().expect("right child");
+        x.right = y.left.take();
+        x.update();
+        y.left = Some(x);
+        y.update();
+        y
+    }
+
+    fn rebalance(mut node: Box<IntervalNode>) -> Box<IntervalNode> {
+        node.update();
+        let balance = node.balance_factor();
+        if balance > 1 {
+            if node.left.as_ref().is_some_and(|l| l.balance_factor() < 0) {
+                let left = node.left.take().expect("left child");
+                node.left = Some(Self::rotate_left(left));
+            }
+            return Self::rotate_right(node);
+        }
+        if balance < -1 {
+            if node.right.as_ref().is_some_and(|r| r.balance_factor() > 0) {
+                let right = node.right.take().expect("right child");
+                node.right = Some(Self::rotate_right(right));
+            }
+            return Self::rotate_left(node);
+        }
+        node
+    }
+
+    fn insert(
+        node: Option<Box<IntervalNode>>,
+        low: Ordered,
+        high: Ordered,
+        id: u32,
+    ) -> Box<IntervalNode> {
+        let Some(mut node) = node else {
+            return Self::new(low, high, id);
+        };
+        match low.cmp(&node.low) {
+            Ordering::Less => {
+                node.left = Some(Self::insert(node.left.take(), low, high, id));
+                Self::rebalance(node)
+            }
+            Ordering::Greater => {
+                node.right = Some(Self::insert(node.right.take(), low, high, id));
+                Self::rebalance(node)
+            }
+            Ordering::Equal => {
+                node.highs
+                    .entry(high)
+                    .and_modify(|bucket| bucket.insert(id))
+                    .or_insert(Bucket::One(id));
+                node.update();
+                node
+            }
+        }
+    }
+
+    fn remove(
+        node: Option<Box<IntervalNode>>,
+        low: &Ordered,
+        high: &Ordered,
+        id: u32,
+    ) -> Option<Box<IntervalNode>> {
+        let mut node = node?;
+        match low.cmp(&node.low) {
+            Ordering::Less => {
+                node.left = Self::remove(node.left.take(), low, high, id);
+                Some(Self::rebalance(node))
+            }
+            Ordering::Greater => {
+                node.right = Self::remove(node.right.take(), low, high, id);
+                Some(Self::rebalance(node))
+            }
+            Ordering::Equal => {
+                let empty_bucket = node
+                    .highs
+                    .get_mut(high)
+                    .is_some_and(|bucket| bucket.remove(id));
+                if empty_bucket {
+                    node.highs.remove(high);
+                }
+                if !node.highs.is_empty() {
+                    node.update();
+                    return Some(node);
+                }
+                match (node.left.take(), node.right.take()) {
+                    (None, right) => right,
+                    (left, None) => left,
+                    (Some(left), Some(right)) => {
+                        let (mut successor, right) = Self::take_min(right);
+                        successor.left = Some(left);
+                        successor.right = right;
+                        Some(Self::rebalance(successor))
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_min(mut node: Box<IntervalNode>) -> (Box<IntervalNode>, Option<Box<IntervalNode>>) {
+        match node.left.take() {
+            None => {
+                let right = node.right.take();
+                (node, right)
+            }
+            Some(left) => {
+                let (min, new_left) = Self::take_min(left);
+                node.left = new_left;
+                (min, Some(Self::rebalance(node)))
+            }
+        }
+    }
+
+    fn stab(&self, value: &Ordered, out: &mut Vec<u32>) {
+        if self.max_high < *value {
+            return;
+        }
+        if let Some(left) = &self.left {
+            left.stab(value, out);
+        }
+        if self.low <= *value {
+            for (_, bucket) in self.highs.range(value..) {
+                bucket.extend_into(out);
+            }
+            if let Some(right) = &self.right {
+                right.stab(value, out);
+            }
+        }
+    }
+
+    fn extend_all(&self, out: &mut Vec<u32>) {
+        if let Some(left) = &self.left {
+            left.extend_all(out);
+        }
+        for bucket in self.highs.values() {
+            bucket.extend_into(out);
+        }
+        if let Some(right) = &self.right {
+            right.extend_all(out);
+        }
+    }
+
+    fn for_each(&self, f: &mut impl FnMut(u32)) {
+        if let Some(left) = &self.left {
+            left.for_each(f);
+        }
+        for bucket in self.highs.values() {
+            bucket.for_each(&mut *f);
+        }
+        if let Some(right) = &self.right {
+            right.for_each(f);
+        }
+    }
+}
+
+impl IntervalTree {
+    fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    fn insert(&mut self, low: Ordered, high: Ordered, id: u32) {
+        self.root = Some(IntervalNode::insert(self.root.take(), low, high, id));
+    }
+
+    fn remove(&mut self, low: &Ordered, high: &Ordered, id: u32) {
+        self.root = IntervalNode::remove(self.root.take(), low, high, id);
+    }
+
+    fn stab(&self, value: &Ordered, out: &mut Vec<u32>) {
+        if let Some(root) = &self.root {
+            root.stab(value, out);
+        }
+    }
+
+    fn extend_all(&self, out: &mut Vec<u32>) {
+        if let Some(root) = &self.root {
+            root.extend_all(out);
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32)) {
+        if let Some(root) = &self.root {
+            root.for_each(&mut f);
+        }
     }
 }
 
@@ -99,18 +421,20 @@ impl Ord for Ordered {
 /// else its first `IS NULL`, else its first bound, else the whole table.
 /// `None` when the conjunction matches no row.
 fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
-    let column =
-        |constraint: &Constraint| (constraint.column.clone(), constraint.collation.clone());
+    let column = |constraint: &Constraint| (constraint.column.clone(), constraint.collation);
     let ordered = |constraint: &Constraint, value: &Value| Ordered {
         value: value.clone(),
-        collation: constraint.collation.clone(),
+        collation: constraint.collation,
     };
     let mut bounded = None;
     let mut null = None;
     for constraint in &conjunction.constraints {
-        let key = |value: &Value| eq_key(ValueRef::from(value), &constraint.collation);
+        let key = |value: &Value| eq_key(ValueRef::from(value), constraint.collation);
         match &constraint.condition {
             Condition::Never => return None,
+            Condition::Eq(value) => {
+                return Some(vec![Place::Equal(column(constraint), key(value))]);
+            }
             Condition::OneOf(values) => {
                 return Some(
                     values
@@ -125,9 +449,14 @@ fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
             Condition::IsNull if null.is_none() => {
                 null = Some(vec![Place::Equal(column(constraint), EqKey::Null)]);
             }
-            Condition::Range { low, high } if bounded.is_none() => {
-                bounded = match (low, high) {
-                    (Some((low, _)), _) => Some(vec![Place::From(
+            Condition::Range(range) if bounded.is_none() => {
+                bounded = match (&range.low, &range.high) {
+                    (Some((low, _)), Some((high, _))) => Some(vec![Place::Interval(
+                        column(constraint),
+                        ordered(constraint, low),
+                        ordered(constraint, high),
+                    )]),
+                    (Some((low, _)), None) => Some(vec![Place::From(
                         column(constraint),
                         ordered(constraint, low),
                     )]),
@@ -160,6 +489,107 @@ fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
     Some(null.or(bounded).unwrap_or_else(|| vec![Place::Whole]))
 }
 
+/// Visits every `(table_key, Place)` under which `read_set` registers.
+fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&Arc<str>, Place)) {
+    for table in read_set.tables() {
+        let name = table.key_arc();
+        match table.filter() {
+            Filter::All => f(name, Place::Whole),
+            Filter::One(conjunction) => {
+                if let Some(ps) = places(conjunction) {
+                    for place in ps {
+                        f(name, place);
+                    }
+                }
+            }
+            Filter::AnyOf(conjunctions) => {
+                for conjunction in conjunctions {
+                    if let Some(ps) = places(conjunction) {
+                        for place in ps {
+                            f(name, place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast check for whether replacing `old` with `new` keeps the exact same
+/// index registrations (the common case when a `LIMIT` window shifts on a
+/// re-run).
+fn same_places(old: &ReadSet, new: &ReadSet) -> bool {
+    if old.every_commit() != new.every_commit() {
+        return false;
+    }
+    let mut old_places = Vec::new();
+    for_each_place(old, |table, place| old_places.push((table.clone(), place)));
+    let mut new_places = Vec::new();
+    for_each_place(new, |table, place| new_places.push((table.clone(), place)));
+    old_places == new_places
+}
+
+/// Deduplicates matched slot ids: uses a small set for single-change events
+/// and a dense bitset for multi-change batches.
+enum Found {
+    Small(BTreeSet<u32>),
+    Bits { bits: Vec<u64>, ids: Vec<u32> },
+}
+
+impl Found {
+    fn new(slot_count: usize, changes: usize) -> Found {
+        if changes > 16 && slot_count > 0 {
+            Found::Bits {
+                bits: vec![0u64; slot_count.div_ceil(64)],
+                ids: Vec::new(),
+            }
+        } else {
+            Found::Small(BTreeSet::new())
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            Found::Small(set) => set.contains(&id),
+            Found::Bits { bits, .. } => {
+                let idx = id as usize;
+                (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u32) {
+        match self {
+            Found::Small(set) => {
+                set.insert(id);
+            }
+            Found::Bits { bits, ids } => {
+                let idx = id as usize;
+                let mask = 1u64 << (idx & 63);
+                if (bits[idx >> 6] & mask) == 0 {
+                    bits[idx >> 6] |= mask;
+                    ids.push(id);
+                }
+            }
+        }
+    }
+
+    fn into_keys<K: Ord + Clone>(self, slots: &[Option<Slot<K>>]) -> Vec<K> {
+        let mut keys: Vec<K> = match self {
+            Found::Small(set) => set
+                .into_iter()
+                .map(|id| slots[id as usize].as_ref().expect("live slot").key.clone())
+                .collect(),
+            Found::Bits { ids, .. } => ids
+                .into_iter()
+                .map(|id| slots[id as usize].as_ref().expect("live slot").key.clone())
+                .collect(),
+        };
+        keys.sort_unstable();
+        keys
+    }
+}
+
 impl<K: Ord + Clone> Default for ReadSetIndex<K> {
     fn default() -> ReadSetIndex<K> {
         ReadSetIndex::new()
@@ -169,118 +599,144 @@ impl<K: Ord + Clone> Default for ReadSetIndex<K> {
 impl<K: Ord + Clone> ReadSetIndex<K> {
     pub fn new() -> ReadSetIndex<K> {
         ReadSetIndex {
-            entries: BTreeMap::new(),
+            by_key: BTreeMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
             every_commit: BTreeSet::new(),
             tables: BTreeMap::new(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.by_key.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.by_key.is_empty()
     }
 
     pub fn get(&self, key: &K) -> Option<&ReadSet> {
-        self.entries.get(key).map(|entry| &entry.read_set)
+        let &id = self.by_key.get(key)?;
+        self.slots[id as usize].as_ref().map(|slot| &slot.read_set)
     }
 
     /// Adds `key`'s read set, replacing any it had.
     pub fn insert(&mut self, key: K, read_set: ReadSet) {
-        self.remove(&key);
-        if read_set.every_commit() {
-            self.every_commit.insert(key.clone());
+        if let Some(&id) = self.by_key.get(&key) {
+            let slot = self.slots[id as usize].as_mut().expect("live slot");
+            if same_places(&slot.read_set, &read_set) {
+                slot.read_set = read_set;
+                return;
+            }
+            let old = std::mem::replace(&mut slot.read_set, read_set);
+            self.unregister(id, &old);
+            let read_set = &self.slots[id as usize]
+                .as_ref()
+                .expect("live slot")
+                .read_set;
+            register_places(&mut self.every_commit, &mut self.tables, id, read_set);
+            return;
         }
-        let mut registered = Vec::new();
-        for table in read_set.tables() {
-            let name = table.name().to_ascii_lowercase();
-            let mut table_places = Vec::new();
-            match table.filter() {
-                Filter::All => table_places.push(Place::Whole),
-                Filter::AnyOf(conjunctions) => {
-                    for conjunction in conjunctions {
-                        table_places.extend(places(conjunction).into_iter().flatten());
-                    }
-                }
-            }
-            if table_places.is_empty() {
-                continue;
-            }
-            let index = self
-                .tables
-                .entry(name.clone())
-                .or_insert_with(|| TableIndex {
-                    whole: BTreeSet::new(),
-                    columns: BTreeMap::new(),
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.slots[id as usize] = Some(Slot {
+                    key: key.clone(),
+                    read_set,
                 });
-            for place in table_places {
-                index.add(&key, &place);
-                registered.push((name.clone(), place));
+                id
             }
-        }
-        self.entries.insert(
-            key,
-            Entry {
-                read_set,
-                places: registered,
-            },
-        );
+            None => {
+                let id = u32::try_from(self.slots.len()).expect("read-set index capacity");
+                self.slots.push(Some(Slot {
+                    key: key.clone(),
+                    read_set,
+                }));
+                id
+            }
+        };
+        self.by_key.insert(key, id);
+        let read_set = &self.slots[id as usize]
+            .as_ref()
+            .expect("live slot")
+            .read_set;
+        register_places(&mut self.every_commit, &mut self.tables, id, read_set);
     }
 
     /// Removes `key`'s read set, returning it.
     pub fn remove(&mut self, key: &K) -> Option<ReadSet> {
-        let entry = self.entries.remove(key)?;
-        self.every_commit.remove(key);
-        for (table, place) in &entry.places {
-            if let Some(index) = self.tables.get_mut(table) {
-                index.take(key, place);
+        let id = self.by_key.remove(key)?;
+        let slot = self.slots[id as usize].take().expect("live slot");
+        self.free.push(id);
+        self.unregister(id, &slot.read_set);
+        Some(slot.read_set)
+    }
+
+    fn unregister(&mut self, id: u32, read_set: &ReadSet) {
+        if read_set.every_commit() {
+            self.every_commit.remove(&id);
+        }
+        for_each_place(read_set, |table, place| {
+            if let Some(index) = self.tables.get_mut(table.as_ref()) {
+                index.take(id, &place);
                 if index.whole.is_empty() && index.columns.is_empty() {
-                    self.tables.remove(table);
+                    self.tables.remove(table.as_ref());
                 }
             }
-        }
-        Some(entry.read_set)
+        });
     }
 
     /// The keys whose read sets `event` intersects, in key order.
     pub fn affected<'a>(&'a self, event: &'a CommitEvent) -> impl Iterator<Item = K> + 'a {
-        let found: Box<dyn Iterator<Item = &K> + 'a> = if event.schema_changed {
-            Box::new(self.entries.keys().filter(|key| self.predates(key, event)))
+        let found: Box<dyn Iterator<Item = K> + 'a> = if event.schema_changed {
+            Box::new(
+                self.by_key
+                    .iter()
+                    .filter(|&(_, &id)| self.predates(id, event))
+                    .map(|(key, _)| key.clone()),
+            )
         } else {
             Box::new(self.changed(event).into_iter())
         };
-        found.cloned()
+        found
     }
 
-    /// Whether `key`'s result is older than `event`; a newer one already
+    /// Whether `id`'s result is older than `event`; a newer one already
     /// reflects it.
-    fn predates(&self, key: &K, event: &CommitEvent) -> bool {
-        self.entries[key].read_set.version() < event.version
+    fn predates(&self, id: u32, event: &CommitEvent) -> bool {
+        self.slot(id).read_set.version() < event.version
+    }
+
+    fn slot(&self, id: u32) -> &Slot<K> {
+        self.slots[id as usize].as_ref().expect("live slot")
     }
 
     /// The keys older than `event` that every commit affects, or that one
-    /// of its changes does.
-    fn changed<'a>(&'a self, event: &'a CommitEvent) -> BTreeSet<&'a K> {
-        let mut found: BTreeSet<&K> = self
-            .every_commit
-            .iter()
-            .filter(|key| self.predates(key, event))
-            .collect();
+    /// of its changes does, in key order.
+    fn changed(&self, event: &CommitEvent) -> Vec<K> {
+        let mut found = Found::new(self.slots.len(), event.changes.len());
+        for &id in &self.every_commit {
+            if self.predates(id, event) {
+                found.insert(id);
+            }
+        }
         // A table the event names whole affects each key registered under
         // it whose result reads the table's rows.
         for table in &event.whole_tables {
             if let Some(index) = self.tables.get(lowercase(table).as_ref()) {
-                found.extend(index.keys().filter(|key| {
-                    self.predates(key, event) && self.entries[*key].read_set.reads_rows_of(table)
-                }));
+                index.for_each_slot(|id| {
+                    if !found.contains(id) {
+                        let read_set = &self.slot(id).read_set;
+                        if read_set.version() < event.version && read_set.reads_rows_of(table) {
+                            found.insert(id);
+                        }
+                    }
+                });
             }
         }
         // Each changed table's keys that depend on any of its rows, with
         // the table's changes.
-        let mut whole: BTreeMap<&str, (&BTreeSet<K>, Vec<&RowChange>)> = BTreeMap::new();
-        let mut candidates: Vec<&K> = Vec::new();
+        let mut whole: BTreeMap<&str, (&BTreeSet<u32>, Vec<&RowChange>)> = BTreeMap::new();
+        let mut candidates: Vec<u32> = Vec::new();
         for change in &event.changes {
             let Some((table, index)) = self.tables.get_key_value(lowercase(&change.table).as_ref())
             else {
@@ -288,135 +744,154 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
             };
             if !index.whole.is_empty() {
                 let (_, changes) = whole
-                    .entry(table)
+                    .entry(table.as_ref())
                     .or_insert_with(|| (&index.whole, Vec::new()));
                 changes.push(change);
             }
             for ((column, collation), keys) in &index.columns {
                 for row in [&change.old, &change.new].into_iter().flatten() {
-                    keys.candidates(row, column, collation, &mut candidates);
+                    keys.candidates(row, column, *collation, &mut candidates);
                 }
             }
             // The old and new rows, and several columns, can find one key.
-            candidates.sort_unstable();
-            candidates.dedup();
-            for key in candidates.drain(..) {
-                if !found.contains(key)
-                    && self.predates(key, event)
-                    && self.entries[key].read_set.affected_by(change)
-                {
-                    found.insert(key);
+            if candidates.len() > 1 {
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
+            for id in candidates.drain(..) {
+                if !found.contains(id) {
+                    let read_set = &self.slot(id).read_set;
+                    if read_set.version() < event.version && read_set.affected_by(change) {
+                        found.insert(id);
+                    }
                 }
             }
         }
-        for (keys, changes) in whole.into_values() {
-            for key in keys {
-                let read_set = &self.entries[key].read_set;
-                if !found.contains(key)
-                    && self.predates(key, event)
-                    && changes.iter().any(|change| read_set.affected_by(change))
-                {
-                    found.insert(key);
+        for (ids, changes) in whole.into_values() {
+            for &id in ids {
+                if !found.contains(id) {
+                    let read_set = &self.slot(id).read_set;
+                    if read_set.version() < event.version
+                        && changes.iter().any(|change| read_set.affected_by(change))
+                    {
+                        found.insert(id);
+                    }
                 }
             }
         }
-        found
+        found.into_keys(&self.slots)
     }
 }
 
-impl<K: Ord + Clone> TableIndex<K> {
-    /// Every key registered under the table, some of them more than once.
-    fn keys(&self) -> impl Iterator<Item = &K> {
-        let columns = self.columns.values().flat_map(|column| {
-            column
+fn register_places(
+    every_commit: &mut BTreeSet<u32>,
+    tables: &mut BTreeMap<Arc<str>, TableIndex>,
+    id: u32,
+    read_set: &ReadSet,
+) {
+    if read_set.every_commit() {
+        every_commit.insert(id);
+    }
+    for_each_place(read_set, |table, place| {
+        let index = tables.entry(table.clone()).or_insert_with(|| TableIndex {
+            whole: BTreeSet::new(),
+            columns: BTreeMap::new(),
+        });
+        index.add(id, place);
+    });
+}
+
+impl TableIndex {
+    /// Calls `f` for every slot id registered under the table (possibly more
+    /// than once).
+    fn for_each_slot(&self, mut f: impl FnMut(u32)) {
+        for &id in &self.whole {
+            f(id);
+        }
+        for column in self.columns.values() {
+            for bucket in column
                 .equal
                 .values()
                 .chain(column.from.values())
                 .chain(column.upto.values())
-                .chain([&column.null])
-                .flatten()
-        });
-        self.whole.iter().chain(columns)
-    }
-
-    fn column(&mut self, column: &ColumnKey) -> &mut ColumnIndex<K> {
-        self.columns
-            .entry(column.clone())
-            .or_insert_with(|| ColumnIndex {
-                equal: BTreeMap::new(),
-                from: BTreeMap::new(),
-                upto: BTreeMap::new(),
-                null: BTreeSet::new(),
-            })
-    }
-
-    fn add(&mut self, key: &K, place: &Place) {
-        let key = key.clone();
-        match place {
-            Place::Whole => {
-                self.whole.insert(key);
+            {
+                bucket.for_each(&mut f);
             }
-            Place::Equal(column, eq) => {
-                self.column(column)
-                    .equal
-                    .entry(eq.clone())
-                    .or_default()
-                    .insert(key);
-            }
-            Place::From(column, bound) => {
-                self.column(column)
-                    .from
-                    .entry(bound.clone())
-                    .or_default()
-                    .insert(key);
-            }
-            Place::Upto(column, bound) => {
-                self.column(column)
-                    .upto
-                    .entry(bound.clone())
-                    .or_default()
-                    .insert(key);
-            }
-            Place::Null(column) => {
-                self.column(column).null.insert(key);
+            column.intervals.for_each(&mut f);
+            for &id in &column.null {
+                f(id);
             }
         }
     }
 
-    fn take(&mut self, key: &K, place: &Place) {
-        fn take_from<M: Ord, K: Ord>(map: &mut BTreeMap<M, BTreeSet<K>>, at: &M, key: &K) {
-            if let Some(keys) = map.get_mut(at) {
-                keys.remove(key);
-                if keys.is_empty() {
-                    map.remove(at);
-                }
+    fn column(&mut self, column: ColumnKey) -> &mut ColumnIndex {
+        self.columns.entry(column).or_insert_with(|| ColumnIndex {
+            equal: BTreeMap::new(),
+            from: BTreeMap::new(),
+            upto: BTreeMap::new(),
+            intervals: IntervalTree::default(),
+            null: BTreeSet::new(),
+        })
+    }
+
+    fn add(&mut self, id: u32, place: Place) {
+        fn put<M: Ord>(map: &mut BTreeMap<M, Bucket>, at: M, id: u32) {
+            map.entry(at)
+                .and_modify(|bucket| bucket.insert(id))
+                .or_insert(Bucket::One(id));
+        }
+        match place {
+            Place::Whole => {
+                self.whole.insert(id);
+            }
+            Place::Equal(column, eq) => put(&mut self.column(column).equal, eq, id),
+            Place::From(column, bound) => put(&mut self.column(column).from, bound, id),
+            Place::Upto(column, bound) => put(&mut self.column(column).upto, bound, id),
+            Place::Interval(column, low, high) => {
+                self.column(column).intervals.insert(low, high, id);
+            }
+            Place::Null(column) => {
+                self.column(column).null.insert(id);
+            }
+        }
+    }
+
+    fn take(&mut self, id: u32, place: &Place) {
+        fn take_from<M: Ord>(map: &mut BTreeMap<M, Bucket>, at: &M, id: u32) {
+            if let Some(bucket) = map.get_mut(at)
+                && bucket.remove(id)
+            {
+                map.remove(at);
             }
         }
         let column = match place {
             Place::Whole => {
-                self.whole.remove(key);
+                self.whole.remove(&id);
                 return;
             }
             Place::Equal(column, _)
             | Place::From(column, _)
             | Place::Upto(column, _)
+            | Place::Interval(column, ..)
             | Place::Null(column) => column,
         };
         let Some(index) = self.columns.get_mut(column) else {
             return;
         };
         match place {
-            Place::Equal(_, eq) => take_from(&mut index.equal, eq, key),
-            Place::From(_, bound) => take_from(&mut index.from, bound, key),
-            Place::Upto(_, bound) => take_from(&mut index.upto, bound, key),
+            Place::Equal(_, eq) => take_from(&mut index.equal, eq, id),
+            Place::From(_, bound) => take_from(&mut index.from, bound, id),
+            Place::Upto(_, bound) => take_from(&mut index.upto, bound, id),
+            Place::Interval(_, low, high) => index.intervals.remove(low, high, id),
             Place::Null(_) => {
-                index.null.remove(key);
+                index.null.remove(&id);
             }
             Place::Whole => {}
         }
         if index.equal.is_empty()
             && index.from.is_empty()
             && index.upto.is_empty()
+            && index.intervals.is_empty()
             && index.null.is_empty()
         {
             self.columns.remove(column);
@@ -424,16 +899,10 @@ impl<K: Ord + Clone> TableIndex<K> {
     }
 }
 
-impl<K: Ord> ColumnIndex<K> {
-    /// Adds the keys whose conditions on `column`, under `collation`, the
+impl ColumnIndex {
+    /// Adds the slot ids whose conditions on `column`, under `collation`, the
     /// row's value may meet.
-    fn candidates<'a>(
-        &'a self,
-        row: &Row,
-        column: &str,
-        collation: &Collation,
-        found: &mut Vec<&'a K>,
-    ) {
+    fn candidates(&self, row: &Row, column: &str, collation: Collation, found: &mut Vec<u32>) {
         let value = match row.get(column) {
             // A row without the column, or text that converted lossily, may
             // meet any condition.
@@ -442,24 +911,123 @@ impl<K: Ord> ColumnIndex<K> {
             Some(value) => Some(value),
         };
         let Some(value) = value else {
-            found.extend(self.equal.values().flatten());
-            found.extend(self.from.values().flatten());
-            found.extend(self.upto.values().flatten());
+            for bucket in self.equal.values() {
+                bucket.extend_into(found);
+            }
+            for bucket in self.from.values() {
+                bucket.extend_into(found);
+            }
+            for bucket in self.upto.values() {
+                bucket.extend_into(found);
+            }
+            self.intervals.extend_all(found);
             found.extend(&self.null);
             return;
         };
-        if let Some(keys) = self.equal.get(&eq_key(ValueRef::from(value), collation)) {
-            found.extend(keys);
+        if !self.equal.is_empty()
+            && let Some(bucket) = self.equal.get(&eq_key(ValueRef::from(value), collation))
+        {
+            bucket.extend_into(found);
         }
         if matches!(value, Value::Null) {
             found.extend(&self.null);
             return;
         }
+        if self.from.is_empty() && self.upto.is_empty() && self.intervals.is_empty() {
+            return;
+        }
         let ordered = Ordered {
             value: value.clone(),
-            collation: collation.clone(),
+            collation,
         };
-        found.extend(self.from.range(..=&ordered).flat_map(|(_, keys)| keys));
-        found.extend(self.upto.range(&ordered..).flat_map(|(_, keys)| keys));
+        if !self.from.is_empty() {
+            for (_, bucket) in self.from.range(..=&ordered) {
+                bucket.extend_into(found);
+            }
+        }
+        if !self.upto.is_empty() {
+            for (_, bucket) in self.upto.range(&ordered..) {
+                bucket.extend_into(found);
+            }
+        }
+        self.intervals.stab(&ordered, found);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ord(n: i64) -> Ordered {
+        Ordered {
+            value: Value::Integer(n),
+            collation: Collation::Binary,
+        }
+    }
+
+    fn verify_avl(node: Option<&IntervalNode>) -> (u8, Option<Ordered>) {
+        let Some(node) = node else {
+            return (0, None);
+        };
+        let (lh, lm) = verify_avl(node.left.as_deref());
+        let (rh, rm) = verify_avl(node.right.as_deref());
+        assert!((i16::from(lh) - i16::from(rh)).abs() <= 1, "unbalanced");
+        assert_eq!(node.height, 1 + lh.max(rh));
+        let mut expected_max = node.highs.last_key_value().unwrap().0.clone();
+        if let Some(m) = lm
+            && m > expected_max
+        {
+            expected_max = m;
+        }
+        if let Some(m) = rm
+            && m > expected_max
+        {
+            expected_max = m;
+        }
+        assert_eq!(node.max_high, expected_max);
+        (node.height, Some(expected_max))
+    }
+
+    #[test]
+    fn interval_tree_matches_brute_force_and_stays_balanced() {
+        let mut tree = IntervalTree::default();
+        let mut model: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..3000 {
+            let id = (next() % 120) as u32;
+            if next() % 3 != 0 {
+                if let Some((old_lo, old_hi)) = model.remove(&id) {
+                    tree.remove(&ord(old_lo), &ord(old_hi), id);
+                }
+                let lo = (next() % 40) as i64 - 10;
+                // Include inverted ranges (`lo > hi`) occasionally.
+                let hi = if next() % 10 == 0 {
+                    lo - 2
+                } else {
+                    lo + (next() % 15) as i64
+                };
+                tree.insert(ord(lo), ord(hi), id);
+                model.insert(id, (lo, hi));
+            } else if let Some((old_lo, old_hi)) = model.remove(&id) {
+                tree.remove(&ord(old_lo), &ord(old_hi), id);
+            }
+            verify_avl(tree.root.as_deref());
+            let probe = (next() % 60) as i64 - 15;
+            let mut got = Vec::new();
+            tree.stab(&ord(probe), &mut got);
+            got.sort_unstable();
+            let expected: Vec<u32> = model
+                .iter()
+                .filter(|&(_, &(lo, hi))| lo <= probe && probe <= hi)
+                .map(|(&id, _)| id)
+                .collect();
+            assert_eq!(got, expected, "step {step}, probe {probe}");
+        }
     }
 }
