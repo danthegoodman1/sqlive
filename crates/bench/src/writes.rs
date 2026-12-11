@@ -69,6 +69,19 @@ fn delete_batch(tx: &Transaction<'_>, i: usize) -> rusqlite::Result<()> {
     .map(|_| ())
 }
 
+fn update_sparse(tx: &Transaction<'_>, i: usize) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE chats SET body = 'changed ' || id WHERE room = ?1",
+        [i as i64],
+    )
+    .map(|_| ())
+}
+
+fn delete_sparse(tx: &Transaction<'_>, i: usize) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM chats WHERE room = ?1", [i as i64])
+        .map(|_| ())
+}
+
 fn live(path: &Path, workload: &Workload) -> sqlive::Result<Duration> {
     let db = LiveDb::open(path.to_string_lossy())?;
     db.write(|tx| {
@@ -128,6 +141,20 @@ pub fn run() -> sqlive::Result<()> {
             rows_per_commit: BATCH,
             setup: filled,
             work: delete_batch,
+        },
+        Workload {
+            name: "Update 1,000 sparse rows (by secondary index)",
+            commits: BATCHES,
+            rows_per_commit: BATCH,
+            setup: filled,
+            work: update_sparse,
+        },
+        Workload {
+            name: "Delete 1,000 sparse rows (by secondary index)",
+            commits: BATCHES,
+            rows_per_commit: BATCH,
+            setup: filled,
+            work: delete_sparse,
         },
     ];
     println!(

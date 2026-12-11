@@ -102,7 +102,7 @@ fn a_read_set_finds_its_tables_in_any_case() {
         .query("SELECT title FROM TODOS", (), |r| r.get::<_, String>(0))
         .unwrap();
     let event = commit(&db, "INSERT INTO todos (title) VALUES ('a')");
-    assert_eq!(event.changes[0].table, "Todos");
+    assert_eq!(&*event.changes[0].table, "Todos");
     assert!(result.read_set.intersects(&event), "{}", result.read_set);
 }
 
@@ -276,7 +276,7 @@ fn a_query_of_an_internal_table_sees_every_commit() {
         .read_set;
     let event = commit(&db, "INSERT INTO t (x) VALUES (1)");
     assert!(
-        event.changes.iter().all(|c| c.table == "t"),
+        event.changes.iter().all(|c| &*c.table == "t"),
         "the hook reports no sqlite_sequence change: {event:?}"
     );
     assert!(read_set.intersects(&event));
@@ -352,7 +352,7 @@ fn a_full_text_query_depends_on_its_shadow_tables() {
         "writes reach only the shadow tables: {event:?}"
     );
     assert!(
-        event.changes.iter().any(|c| c.table == "docs_idx"),
+        event.changes.iter().any(|c| &*c.table == "docs_idx"),
         "the index entries FTS5 holds back for the commit are in the event: {event:?}"
     );
     assert!(read_set.intersects(&event), "{read_set}");
@@ -718,4 +718,34 @@ fn a_contentless_full_text_table_keeps_shadow_table_read_sets() {
     assert!(!read_set.every_commit(), "{read_set}");
     assert!(!read_set.intersects(&commit(&db, "INSERT INTO other VALUES (1)")));
     assert!(read_set.intersects(&commit(&db, "INSERT INTO f (body) VALUES ('buy milk')")));
+}
+
+#[test]
+fn positional_scalar_run_followed_by_named_run_resets_unbound_params_to_null() {
+    let options = sqlive::Options {
+        readers: 1,
+        ..sqlive::Options::default()
+    };
+    let db = LiveDb::open_with(common::temp_db("dirty-params"), options).unwrap();
+    db.write(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE t (a INTEGER, b TEXT); INSERT INTO t VALUES (1, 'x'), (2, 'y');",
+        )
+    })
+    .unwrap();
+    let sql = "SELECT a FROM t WHERE a = :a OR :all IS NOT NULL ORDER BY a";
+    // Positional scalar run leaves `dirty_params = true` in the single reader's cache.
+    let both = db.query(sql, [1, 1], ints).unwrap();
+    assert_eq!(both.rows, [1, 2]);
+    // A subsequent named run omitting `:all` must see `:all IS NULL`.
+    let one = db.query(sql, named_params! { ":a": 1 }, ints).unwrap();
+    assert_eq!(one.rows, [1]);
+    // A text binding followed by a partial named run also clears cleanly.
+    let sql_text = "SELECT a FROM t WHERE b = :b OR :extra IS NOT NULL ORDER BY a";
+    let all = db.query(sql_text, ["x", "anything"], ints).unwrap();
+    assert_eq!(all.rows, [1, 2]);
+    let filtered = db
+        .query(sql_text, named_params! { ":b": "x" }, ints)
+        .unwrap();
+    assert_eq!(filtered.rows, [1]);
 }

@@ -97,7 +97,7 @@ unsafe fn changes(
         for (i, change) in event.changes.iter().enumerate() {
             let mut object = ptr::null_mut();
             check(sys::napi_create_object(env, &mut object))?;
-            set(env, object, c"table", string(env, &change.table)?)?;
+            set(env, object, c"table", keys.table(env, &change.table)?)?;
             let op = match change.op {
                 Op::Insert => insert,
                 Op::Update => update,
@@ -127,13 +127,37 @@ unsafe fn changes(
     }
 }
 
-#[derive(Default)]
 struct Keys {
+    table: Option<(*const u8, usize, sys::napi_value)>,
     columns: *const String,
     keys: Vec<sys::napi_value>,
 }
 
+impl Default for Keys {
+    fn default() -> Keys {
+        Keys {
+            table: None,
+            columns: ptr::null(),
+            keys: Vec::new(),
+        }
+    }
+}
+
 impl Keys {
+    unsafe fn table(&mut self, env: sys::napi_env, name: &str) -> Result<sys::napi_value> {
+        let ptr = name.as_ptr();
+        let len = name.len();
+        if let Some((cached_ptr, cached_len, value)) = self.table
+            && ptr::eq(cached_ptr, ptr)
+            && cached_len == len
+        {
+            return Ok(value);
+        }
+        let value = unsafe { string(env, name)? };
+        self.table = Some((ptr, len, value));
+        Ok(value)
+    }
+
     unsafe fn row(
         &mut self,
         env: sys::napi_env,

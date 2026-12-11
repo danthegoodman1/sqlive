@@ -19,7 +19,7 @@ fn summary(event: &CommitEvent) -> Vec<(String, Op, Option<i64>)> {
     event
         .changes
         .iter()
-        .map(|c| (c.table.clone(), c.op, c.rowid))
+        .map(|c| (c.table.to_string(), c.op, c.rowid))
         .collect()
 }
 
@@ -675,4 +675,109 @@ fn a_panic_inside_write_rolls_back_and_leaves_the_writer_usable() {
         .write(|tx| tx.execute_batch("INSERT INTO t VALUES (2)"))
         .unwrap();
     assert_eq!(version, before + 1);
+}
+
+#[test]
+fn net_changes_preserves_first_touch_order_for_reverse_sparse_and_interleaved_writes() {
+    let db = open(
+        "net-order",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v TEXT);
+         CREATE INDEX t_g ON t (g, id DESC);
+         CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT);
+         CREATE TABLE w (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;",
+    );
+    // Insert 200 rows across two groups (odd/even ids) so `g = 1` touches 100
+    // non-consecutive rows in descending order (> ROWID_BATCH = 64).
+    db.write(|tx| {
+        for id in 1..=200i64 {
+            tx.execute(
+                "INSERT INTO t (id, g, v) VALUES (?1, ?2, ?3)",
+                (id, id % 2, format!("v{id}")),
+            )?;
+        }
+        for id in 1..=10i64 {
+            tx.execute(
+                "INSERT INTO u (id, v) VALUES (?1, ?2)",
+                (id, format!("u{id}")),
+            )?;
+        }
+        tx.execute("INSERT INTO w (k, v) VALUES ('a', 1), ('b', 2)", [])?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. Sparse secondary-index update + partial delete (> 64 rows, descending order).
+    let mut stream = db.changes().unwrap();
+    db.write(|tx| {
+        tx.execute("UPDATE t SET v = 'up' WHERE g = 1", [])?;
+        // Delete some rows from the middle and end of the sparse chunks, and
+        // revert one row back to its original value (net-unchanged).
+        tx.execute("DELETE FROM t WHERE id IN (199, 131, 67, 3, 1)", [])?;
+        tx.execute("UPDATE t SET v = 'v5' WHERE id = 5", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let ev = next(&mut stream);
+    // Expected order: descending odd ids 199, 197, ..., 1, minus net-unchanged 5.
+    let expected: Vec<(i64, Op)> = (1..=199i64)
+        .rev()
+        .step_by(2)
+        .filter(|&id| id != 5)
+        .map(|id| {
+            let op = if matches!(id, 199 | 131 | 67 | 3 | 1) {
+                Op::Delete
+            } else {
+                Op::Update
+            };
+            (id, op)
+        })
+        .collect();
+    let got: Vec<(i64, Op)> = ev
+        .changes
+        .iter()
+        .map(|c| (c.rowid.unwrap(), c.op))
+        .collect();
+    assert_eq!(got, expected);
+
+    // 2. Interleaved multi-table writes (contiguous reverse runs + sparse + WITHOUT ROWID
+    // + SeenRowids range spill followed by duplicate touch on an earlier rowid).
+    db.write(|tx| {
+        // Ascending contiguous `u` rows 1, 2, then spill to gap `u` row 8,
+        // then re-touch `u` row 1 (must NOT duplicate or overwrite first_old!).
+        tx.execute("UPDATE u SET v = 'u1-a' WHERE id = 1", [])?;
+        tx.execute("UPDATE u SET v = 'u2-a' WHERE id = 2", [])?;
+        tx.execute("UPDATE w SET v = 10 WHERE k = 'a'", [])?;
+        tx.execute("UPDATE u SET v = 'u8-a' WHERE id = 8", [])?;
+        tx.execute("UPDATE u SET v = 'u1-b' WHERE id = 1", [])?;
+        // Reverse contiguous run on `t` (even rows 20, 18, 16 -> sparse; 12, 11, 10 -> reversed contiguous).
+        tx.execute("UPDATE t SET v = 'rev' WHERE id = 12", [])?;
+        tx.execute("UPDATE t SET v = 'rev' WHERE id = 11", [])?;
+        tx.execute("UPDATE t SET v = 'rev' WHERE id = 10", [])?;
+        tx.execute("DELETE FROM u WHERE id = 9", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let ev = next(&mut stream);
+    assert_eq!(
+        summary(&ev),
+        vec![
+            ("u".to_owned(), Op::Update, Some(1)),
+            ("u".to_owned(), Op::Update, Some(2)),
+            ("w".to_owned(), Op::Update, None),
+            ("u".to_owned(), Op::Update, Some(8)),
+            ("t".to_owned(), Op::Update, Some(12)),
+            ("t".to_owned(), Op::Update, Some(11)),
+            ("t".to_owned(), Op::Update, Some(10)),
+            ("u".to_owned(), Op::Delete, Some(9)),
+        ]
+    );
+    // Confirm `u` row 1 kept its original pre-transaction value 'u1' (not 'u1-a').
+    assert_eq!(
+        ev.changes[0].old.as_ref().unwrap().get("v"),
+        Some(&Value::Text("u1".into()))
+    );
+    assert_eq!(
+        ev.changes[0].new.as_ref().unwrap().get("v"),
+        Some(&Value::Text("u1-b".into()))
+    );
 }

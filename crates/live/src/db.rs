@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::event::{CommitEvent, Op, Row, RowChange, Version};
 use crate::log::{Changes, Log};
 use crate::read::Readers;
-use crate::schema::{META_TABLE, Schema, Table};
+use crate::schema::{META_TABLE, ROWID_BATCH, Schema, Table};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{
     CachedStatement, Connection, OpenFlags, Transaction, TransactionBehavior, params_from_iter,
@@ -527,12 +527,16 @@ fn install_guard(conn: &mut Connection, internal: Arc<AtomicBool>) -> rusqlite::
     }))
 }
 
+const READ_VERSION_SQL: &str = "SELECT version FROM main._sqlive_meta WHERE id = 0";
+const READ_META_SQL: &str = "SELECT version, schema FROM main._sqlive_meta WHERE id = 0";
+const BUMP_VERSION_SQL: &str = "UPDATE main._sqlive_meta SET version = version + 1, schema = ?1 WHERE id = 0 RETURNING version";
+const SCHEMA_VERSION_SQL: &str = "PRAGMA schema_version";
+
 pub(crate) fn read_version(conn: &Connection) -> rusqlite::Result<Version> {
-    conn.prepare_cached(&format!(
-        "SELECT version FROM main.{META_TABLE} WHERE id = 0"
-    ))?
-    .query_row([], |r| r.get::<_, i64>(0))
-    .map(|v| v as Version)
+    debug_assert_eq!(META_TABLE, "_sqlive_meta");
+    conn.prepare_cached(READ_VERSION_SQL)?
+        .query_row([], |r| r.get::<_, i64>(0))
+        .map(|v| v as Version)
 }
 
 /// What `_sqlive_meta` records about the last commit.
@@ -543,10 +547,8 @@ struct Meta {
 }
 
 fn read_meta(conn: &Connection) -> rusqlite::Result<Meta> {
-    conn.prepare_cached(&format!(
-        "SELECT version, schema FROM main.{META_TABLE} WHERE id = 0"
-    ))?
-    .query_row([], |r| {
+    debug_assert_eq!(META_TABLE, "_sqlive_meta");
+    conn.prepare_cached(READ_META_SQL)?.query_row([], |r| {
         Ok(Meta {
             version: r.get::<_, i64>(0)? as Version,
             schema: r.get(1)?,
@@ -559,68 +561,38 @@ fn read_meta(conn: &Connection) -> rusqlite::Result<Meta> {
 /// virtual table to write what it holds back for the commit, as FTS5 holds
 /// its index entries, while the changes are still recorded.
 fn bump_version(conn: &Connection, schema: i64) -> rusqlite::Result<Version> {
-    conn.prepare_cached(&format!(
-        "UPDATE main.{META_TABLE} SET version = version + 1, schema = ?1 WHERE id = 0 RETURNING version"
-    ))?
-    .query_row([schema], |r| r.get::<_, i64>(0))
-    .map(|v| v as Version)
+    debug_assert_eq!(META_TABLE, "_sqlive_meta");
+    conn.prepare_cached(BUMP_VERSION_SQL)?
+        .query_row([schema], |r| r.get::<_, i64>(0))
+        .map(|v| v as Version)
 }
 
 fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.prepare_cached("PRAGMA schema_version")?
+    conn.prepare_cached(SCHEMA_VERSION_SQL)?
         .query_row([], |r| r.get(0))
 }
 
-/// Reads each touched row back and compares it with its first old value.
-/// A run of touches with consecutive rowids in one table, as a bulk insert
-/// or a range update makes, reads back in one scan.
-fn net_changes(conn: &Connection, mut touched: Vec<Touch>) -> Result<Vec<RowChange>> {
-    // Each table's read-back statements, by the table's index in the schema.
-    let mut by_key: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
-    let mut by_range: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
-    let mut changes = Vec::new();
-    let mut start = 0;
-    while start < touched.len() {
-        let end = run_end(&touched, start);
-        let table = touched[start].table.clone();
-        let run = &mut touched[start..end];
-        if let (true, Key::Rowid(first), Key::Rowid(last)) =
-            (run.len() > 1, &run[0].key, &run[run.len() - 1].key)
-        {
-            let statement = read_back(&mut by_range, conn, &table, &table.select_range)?;
-            let mut rows = statement.query([*first, *last])?;
-            let mut pending = run.iter_mut().peekable();
-            while let Some(row) = rows.next()? {
-                let rowid: i64 = row.get(table.stored.len())?;
-                while let Some(touch) =
-                    pending.next_if(|touch| matches!(touch.key, Key::Rowid(r) if r < rowid))
-                {
-                    changes.extend(change(touch, None)?);
+/// Minimum sparse rowids in one table before batching with `WHERE rowid IN (...)`.
+const SPARSE_BATCH_THRESHOLD: usize = 4;
+
+/// Whether `touched` is already partitioned into contiguous ascending rowid
+/// runs (length >= 2) and `WITHOUT ROWID` touches, so sorting/reordering
+/// cannot batch any further and streaming directly avoids a `slots` buffer.
+fn already_contiguous(touched: &[Touch]) -> bool {
+    let mut i = 0;
+    while i < touched.len() {
+        match touched[i].key {
+            Key::PrimaryKey(_) => i += 1,
+            Key::Rowid(_) => {
+                let end = run_end(touched, i);
+                if end - i < 2 {
+                    return false;
                 }
-                if let Some(touch) =
-                    pending.next_if(|touch| matches!(touch.key, Key::Rowid(r) if r == rowid))
-                {
-                    changes.extend(change(touch, Some(row))?);
-                }
-            }
-            for touch in pending {
-                changes.extend(change(touch, None)?);
-            }
-        } else {
-            for touch in run {
-                let statement = read_back(&mut by_key, conn, &table, &table.select_by_key)?;
-                let mut rows = match &touch.key {
-                    Key::Rowid(rowid) => statement.query([rowid])?,
-                    Key::PrimaryKey(values) => statement.query(params_from_iter(values))?,
-                };
-                changes.extend(change(touch, rows.next()?)?);
+                i = end;
             }
         }
-        start = end;
     }
-    // The log retains the changes, so they keep no spare room.
-    changes.shrink_to_fit();
-    Ok(changes)
+    true
 }
 
 /// The end of the run of touches from `start` whose rowids in one table
@@ -637,6 +609,201 @@ fn run_end(touched: &[Touch], start: usize) -> usize {
     end
 }
 
+/// Reads each touched row back and compares it with its first old value,
+/// returning net changes in exact first-touch order.
+///
+/// Sequential bulk writes stream directly without a reordering buffer.
+/// Otherwise, rowid touches are sorted by `(table.index, rowid)` so reversed
+/// or interleaved contiguous runs scan in one `BETWEEN` query, and sparse
+/// rowids (such as secondary-index updates/deletes) read back in chunks of
+/// [`ROWID_BATCH`] via `WHERE rowid IN (...)`.
+fn net_changes(conn: &Connection, mut touched: Vec<Touch>) -> Result<Vec<RowChange>> {
+    if touched.is_empty() {
+        return Ok(Vec::new());
+    }
+    if touched.len() == 1 {
+        let touch = &mut touched[0];
+        let table = touch.table.clone();
+        check_rowid_readable(&table)?;
+        let mut statement = conn.prepare_cached(&table.select_by_key)?;
+        let mut rows = match &touch.key {
+            Key::Rowid(rowid) => statement.query([rowid])?,
+            Key::PrimaryKey(values) => statement.query(params_from_iter(values))?,
+        };
+        return Ok(match change(touch, rows.next()?)? {
+            Some(c) => vec![c],
+            None => Vec::new(),
+        });
+    }
+    if already_contiguous(&touched) {
+        let mut by_key: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
+        let mut by_range: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
+        let mut changes = Vec::with_capacity(touched.len());
+        let mut start = 0;
+        while start < touched.len() {
+            let end = run_end(&touched, start);
+            let table = touched[start].table.clone();
+            let run = &mut touched[start..end];
+            if let (true, Key::Rowid(first), Key::Rowid(last)) =
+                (run.len() > 1, &run[0].key, &run[run.len() - 1].key)
+            {
+                let statement = read_back(&mut by_range, conn, &table, &table.select_range)?;
+                let mut rows = statement.query([*first, *last])?;
+                let mut pending = run.iter_mut().peekable();
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(table.stored.len())?;
+                    while let Some(touch) =
+                        pending.next_if(|touch| matches!(touch.key, Key::Rowid(r) if r < rowid))
+                    {
+                        changes.extend(change(touch, None)?);
+                    }
+                    if let Some(touch) =
+                        pending.next_if(|touch| matches!(touch.key, Key::Rowid(r) if r == rowid))
+                    {
+                        changes.extend(change(touch, Some(row))?);
+                    }
+                }
+                for touch in pending {
+                    changes.extend(change(touch, None)?);
+                }
+            } else {
+                for touch in run {
+                    let statement = read_back(&mut by_key, conn, &table, &table.select_by_key)?;
+                    let mut rows = match &touch.key {
+                        Key::Rowid(rowid) => statement.query([rowid])?,
+                        Key::PrimaryKey(values) => statement.query(params_from_iter(values))?,
+                    };
+                    changes.extend(change(touch, rows.next()?)?);
+                }
+            }
+            start = end;
+        }
+        changes.shrink_to_fit();
+        return Ok(changes);
+    }
+
+    let mut slots: Vec<Option<RowChange>> = (0..touched.len()).map(|_| None).collect();
+    let mut by_key: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
+    let mut by_range: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
+    let mut by_batch: BTreeMap<usize, CachedStatement<'_>> = BTreeMap::new();
+    let mut by_rowid: Vec<(usize, i64, usize)> = Vec::new();
+
+    for (pos, touch) in touched.iter_mut().enumerate() {
+        match &touch.key {
+            Key::Rowid(rowid) => by_rowid.push((touch.table.index, *rowid, pos)),
+            Key::PrimaryKey(_) => {
+                let table = touch.table.clone();
+                let statement = read_back(&mut by_key, conn, &table, &table.select_by_key)?;
+                let Key::PrimaryKey(values) = &touch.key else {
+                    unreachable!();
+                };
+                let mut rows = statement.query(params_from_iter(values))?;
+                slots[pos] = change(touch, rows.next()?)?;
+            }
+        }
+    }
+
+    by_rowid.sort_unstable_by_key(|&(table, rowid, _)| (table, rowid));
+
+    let mut sparse: Vec<(i64, usize)> = Vec::new();
+    let mut group_start = 0;
+    while group_start < by_rowid.len() {
+        let table_index = by_rowid[group_start].0;
+        let mut group_end = group_start + 1;
+        while group_end < by_rowid.len() && by_rowid[group_end].0 == table_index {
+            group_end += 1;
+        }
+        let table = touched[by_rowid[group_start].2].table.clone();
+        check_rowid_readable(&table)?;
+        let group = &by_rowid[group_start..group_end];
+
+        sparse.clear();
+        let mut run_start = 0;
+        while run_start < group.len() {
+            let mut run_end = run_start + 1;
+            while run_end < group.len()
+                && group[run_end - 1].1.checked_add(1) == Some(group[run_end].1)
+            {
+                run_end += 1;
+            }
+            if run_end - run_start >= 2 {
+                let first = group[run_start].1;
+                let last = group[run_end - 1].1;
+                let statement = read_back(&mut by_range, conn, &table, &table.select_range)?;
+                let mut rows = statement.query([first, last])?;
+                let mut pending = group[run_start..run_end].iter().peekable();
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(table.stored.len())?;
+                    while let Some(&(_, _, pos)) = pending.next_if(|&&(_, r, _)| r < rowid) {
+                        slots[pos] = change(&mut touched[pos], None)?;
+                    }
+                    if let Some(&(_, _, pos)) = pending.next_if(|&&(_, r, _)| r == rowid) {
+                        slots[pos] = change(&mut touched[pos], Some(row))?;
+                    }
+                }
+                for &(_, _, pos) in pending {
+                    slots[pos] = change(&mut touched[pos], None)?;
+                }
+            } else {
+                sparse.push((group[run_start].1, group[run_start].2));
+            }
+            run_start = run_end;
+        }
+
+        if sparse.len() < SPARSE_BATCH_THRESHOLD {
+            for &(rowid, pos) in &sparse {
+                let statement = read_back(&mut by_key, conn, &table, &table.select_by_key)?;
+                let mut rows = statement.query([rowid])?;
+                slots[pos] = change(&mut touched[pos], rows.next()?)?;
+            }
+        } else {
+            let statement = read_back(&mut by_batch, conn, &table, table.select_batch_sql())?;
+            for chunk in sparse.chunks(ROWID_BATCH) {
+                let last = chunk[chunk.len() - 1].0;
+                for (i, &(rowid, _)) in chunk.iter().enumerate() {
+                    statement.raw_bind_parameter(i + 1, rowid)?;
+                }
+                for i in chunk.len()..ROWID_BATCH {
+                    statement.raw_bind_parameter(i + 1, last)?;
+                }
+                let mut rows = statement.raw_query();
+                let mut pending = chunk.iter().copied().peekable();
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(table.stored.len())?;
+                    while let Some((_, pos)) = pending.next_if(|&(r, _)| r < rowid) {
+                        slots[pos] = change(&mut touched[pos], None)?;
+                    }
+                    if let Some((_, pos)) = pending.next_if(|&(r, _)| r == rowid) {
+                        slots[pos] = change(&mut touched[pos], Some(row))?;
+                    }
+                }
+                for (_, pos) in pending {
+                    slots[pos] = change(&mut touched[pos], None)?;
+                }
+            }
+        }
+
+        group_start = group_end;
+    }
+    drop(by_rowid);
+    drop(sparse);
+
+    let mut changes: Vec<RowChange> = slots.into_iter().flatten().collect();
+    // The log retains the changes, so they keep no spare room.
+    changes.shrink_to_fit();
+    Ok(changes)
+}
+
+fn check_rowid_readable(table: &Table) -> Result<()> {
+    if !table.without_rowid && table.rowid_name.is_none() {
+        return Err(Error::Unsupported(format!(
+            "table {} has columns named rowid, _rowid_ and oid, so its rowid cannot be read",
+            table.name
+        )));
+    }
+    Ok(())
+}
+
 /// A statement that reads `table`'s rows back, prepared once per commit.
 fn read_back<'m, 'c>(
     statements: &'m mut BTreeMap<usize, CachedStatement<'c>>,
@@ -644,12 +811,7 @@ fn read_back<'m, 'c>(
     table: &Table,
     sql: &str,
 ) -> Result<&'m mut CachedStatement<'c>> {
-    if !table.without_rowid && table.rowid_name.is_none() {
-        return Err(Error::Unsupported(format!(
-            "table {} has columns named rowid, _rowid_ and oid, so its rowid cannot be read",
-            table.name
-        )));
-    }
+    check_rowid_readable(table)?;
     Ok(match statements.entry(table.index) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(conn.prepare_cached(sql)?),
@@ -670,9 +832,10 @@ fn change(
         )
     };
     let new_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
-        let values = (0..table.stored.len())
-            .map(|i| row.get_ref(i).map(owned))
-            .collect::<rusqlite::Result<_>>()?;
+        let mut values = Vec::with_capacity(table.stored.len());
+        for i in 0..table.stored.len() {
+            values.push(owned(row.get_ref(i)?));
+        }
         Ok(Row::new(table.stored.clone(), values))
     };
     let (op, old, new) = match (touch.first_old.take(), current) {

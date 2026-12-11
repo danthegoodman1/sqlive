@@ -82,9 +82,9 @@ MUTANTS = [
     # Phase 2
     (
         "deletes from triggers and cascades go unrecorded",
-        [(CAPTURE, "let Some(info) = schema.table(table).cloned() else {",
+        [(CAPTURE, "let info = info.clone();",
           "if let PreUpdateCase::Delete(old) = case { if old.get_query_depth() > 0 { return; } } "
-          "let Some(info) = schema.table(table).cloned() else {")],
+          "let info = info.clone();")],
     ),
     (
         "primary keys compare without their collation",
@@ -177,9 +177,10 @@ MUTANTS = [
     ),
     (
         "a snapshot reads its version before its transaction begins",
-        [(READ, 'self.conn().prepare_cached("BEGIN")?.execute([])?; let (version, cookie) =', "let (version, cookie) ="),
+        [(READ, "internal.begin.execute([])?; let version = internal.version.query_row([], |r| r.get::<_, i64>(0))?;",
+          "let version = internal.version.query_row([], |r| r.get::<_, i64>(0))?;"),
          (READ, "self.still_open()?; Ok((version as Version, cookie))",
-          'self.conn().prepare_cached("BEGIN")?.execute([])?; self.still_open()?; Ok((version as Version, cookie))')],
+          "internal.begin.execute([])?; self.still_open()?; Ok((version as Version, cookie))")],
     ),
     (
         "reads through views go unrecorded",
@@ -196,7 +197,7 @@ MUTANTS = [
     ),
     (
         "a cached query keeps its reads after a schema change",
-        [(READ, "self.cache.get_mut().clear();", "")],
+        [(READ, "self.cache.get_mut().clear(); self.cookie = cookie;", "self.cookie = cookie;")],
     ),
     (
         "readers do not wait for a commit under way",
@@ -345,20 +346,20 @@ MUTANTS = [
     ),
     (
         "column names go unhashed",
-        [(HASH, "self.buffer.extend_from_slice(name.as_bytes());", "")],
+        [(HASH, "bytes.extend_from_slice(name.as_bytes());", "")],
     ),
     (
         "column names hash without their length",
-        [(HASH, "self.buffer.extend_from_slice(&(name.len() as u64).to_le_bytes());", "")],
+        [(HASH, "bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());", "")],
     ),
     (
         "an empty result's columns go unhashed",
-        [(HASH, "if self.columns.is_none() { self.header(statement)?; } self.flush();", "self.flush();")],
+        [(HASH, "bytes.extend_from_slice(&(count as u64).to_le_bytes());", "")],
     ),
     (
         "the last bytes of a result go unhashed",
-        [(HASH, "self.header(statement)?; } self.flush(); Ok(",
-          "self.header(statement)?; } Ok(")],
+        [(HASH, "pub(crate) fn finish(mut self) -> (ResultHash, Vec<u8>) { self.flush();",
+          "pub(crate) fn finish(self) -> (ResultHash, Vec<u8>) {")],
     ),
     (
         "large values go unhashed",
@@ -375,13 +376,6 @@ MUTANTS = [
     (
         "a re-run never reports a result unchanged",
         [(READ, "let unchanged = previous == Some(hash);", "let unchanged = false;")],
-    ),
-    (
-        "a schema change keeps statements prepared under the old one",
-        [(READ, "self.statements.get_mut().clear();", ""),
-         (READ, "let statement = prepared?;",
-          "let statement = match self.statements.borrow_mut().get_mut(sql).and_then(Option::take) "
-          "{ Some(kept) => { drop(prepared?); kept } None => prepared?, };")],
     ),
     (
         "hex digits pair in the wrong order",
@@ -423,7 +417,7 @@ MUTANTS = [
     # Phase 10
     (
         "a kept statement keeps its last run's bindings",
-        [(READ, "let released = (1..=statement.parameter_count()).all(|i| statement.raw_bind_parameter(i, Value::Null).is_ok());",
+        [(READ, "let released = (1..=count).all(|i| statement.raw_bind_parameter(i, Value::Null).is_ok());",
           "let released = true;")],
     ),
     (
@@ -562,12 +556,13 @@ MUTANTS = [
     ),
     (
         "a table past the cap goes unnamed",
-        [(CAPTURE, ".filter(|(_, rows)| *rows > self.limit) .map(|(table, _)| table.name.clone())",
-          ".filter(|_| false) .map(|(table, _)| table.name.clone())")],
+        [(CAPTURE, ".filter(|&(_, &rows)| rows > self.limit) .map(|(index, _)| schema.table_by_index(index).name.to_string())",
+          ".filter(|_| false) .map(|(index, _)| schema.table_by_index(index).name.to_string())")],
     ),
     (
         "a table past the cap is named whole and keeps its earlier rows",
-        [(CAPTURE, "is_none_or(|(_, rows)| *rows <= limit)", "is_none_or(|_| true)")],
+        [(CAPTURE, "self.touched.retain(|touch| counts[touch.table.index] <= limit);",
+          "let _ = (counts, limit);")],
     ),
     (
         "the change cap records one row past it",
@@ -748,6 +743,30 @@ MUTANTS = [
     (
         "bucket downgrade loses remaining key",
         [(INDEX, "*self = Bucket::One(only); false", "true")],
+    ),
+    # Review Phase 4
+    (
+        "LRU cache clears all entries instead of evicting oldest",
+        [(READ, "if cache.entries.len() >= CACHED_QUERIES && let Some(oldest) = cache.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) { cache.entries.remove(&oldest); }",
+          "if cache.entries.len() >= CACHED_QUERIES { cache.entries.clear(); }")],
+    ),
+    (
+        "dirty positional scalar bindings leak into a named run",
+        [(READ, "if dirty_params && !values.named.is_empty() {",
+          "if false && dirty_params && !values.named.is_empty() {")],
+    ),
+    (
+        "sparse batch read-back drops trailing deleted rows",
+        [(DB, "for (_, pos) in pending { slots[pos] = change(&mut touched[pos], None)?; }",
+          "for (_, _) in pending {}")],
+    ),
+    (
+        "SeenRowids range spill omits earlier rowids",
+        [(CAPTURE, "for seen in first..=last { self.seen_rowids.insert((idx, seen)); }", "")],
+    ),
+    (
+        "node: event table cache returns the previous table's name",
+        [(NODE_EVENTS, "&& ptr::eq(cached_ptr, ptr) && cached_len == len", "")],
     ),
 ]
 
