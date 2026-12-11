@@ -363,14 +363,11 @@ fn a_result_never_runs_ahead_of_the_log() {
     // Each commit checkpoints a 64 KiB row after it becomes visible and
     // before `write` publishes its event, which gives the readers time to
     // see it first.
-    let options = Options {
-        checkpoint_pages: 1,
-        ..Options::default()
-    };
+    let options = Options::default().with_checkpoint_pages(1);
     let db = LiveDb::open_with(common::temp_db("race"), options).unwrap();
     db.write(|tx| tx.execute_batch("CREATE TABLE t (a, b);"))
         .unwrap();
-    let mut follower = db.changes().unwrap();
+    let mut follower = db.changes();
     #[allow(clippy::disallowed_methods)]
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -722,10 +719,7 @@ fn a_contentless_full_text_table_keeps_shadow_table_read_sets() {
 
 #[test]
 fn positional_scalar_run_followed_by_named_run_resets_unbound_params_to_null() {
-    let options = sqlive::Options {
-        readers: 1,
-        ..sqlive::Options::default()
-    };
+    let options = sqlive::Options::default().with_readers(1);
     let db = LiveDb::open_with(common::temp_db("dirty-params"), options).unwrap();
     db.write(|tx| {
         tx.execute_batch(
@@ -748,4 +742,116 @@ fn positional_scalar_run_followed_by_named_run_resets_unbound_params_to_null() {
         .query(sql_text, named_params! { ":b": "x" }, ints)
         .unwrap();
     assert_eq!(filtered.rows, [1]);
+}
+
+#[test]
+fn empty_named_params_and_borrowed_query_params() {
+    let db = open(
+        "borrowed-params",
+        "CREATE TABLE t (a INTEGER, b INTEGER);
+         INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+    );
+    // Empty `named_params! {}` binds omitted named parameters to NULL.
+    let sql_named = "SELECT a FROM t WHERE :filter IS NULL OR a = :filter ORDER BY a";
+    let all = db.query(sql_named, named_params! {}, ints).unwrap();
+    assert_eq!(all.rows, [1, 2, 3]);
+    assert!(
+        db.query(sql_named, (), ints).is_err(),
+        "empty positional params still reject missing parameters"
+    );
+
+    // Borrowed `&ParamValues`, `&[i64]`, `&[i64; 2]`, and `&Vec<i64>` re-run
+    // without taking ownership.
+    let sql = "SELECT a FROM t WHERE a >= ?1 AND b <= ?2 ORDER BY a";
+    let array = [1i64, 20];
+    let array_ref: &[i64; 2] = &array;
+    let slice: &[i64] = &array;
+    let vec = vec![1i64, 20];
+    let param_values = sqlive::ParamValues::Positional(vec![
+        sqlive::Value::Integer(1),
+        sqlive::Value::Integer(20),
+    ]);
+    assert_eq!(db.query(sql, array_ref, ints).unwrap().rows, [1, 2]);
+    assert_eq!(db.query(sql, slice, ints).unwrap().rows, [1, 2]);
+    assert_eq!(db.query(sql, &vec, ints).unwrap().rows, [1, 2]);
+    assert_eq!(db.query(sql, &param_values, ints).unwrap().rows, [1, 2]);
+    // Re-running with the same borrowed `ParamValues` works repeatedly.
+    assert_eq!(db.query(sql, &param_values, ints).unwrap().rows, [1, 2]);
+
+    // Bare keys work in `ParamValues::Named` for both execution and read sets.
+    let named_bare = sqlive::ParamValues::Named(vec![("a".to_owned(), sqlive::Value::Integer(2))]);
+    let res = db
+        .query("SELECT a FROM t WHERE a = @a", &named_bare, ints)
+        .unwrap();
+    assert_eq!(res.rows, [2]);
+    assert!(
+        res.read_set.to_string().contains("a = 2"),
+        "{}",
+        res.read_set
+    );
+
+    // Owned `Snapshot` can outlive `LiveDb` and drop cleanly afterwards.
+    let snap = db.snapshot().unwrap();
+    drop(db);
+    assert_eq!(snap.query(sql, array_ref, ints).unwrap().rows, [1, 2]);
+    drop(snap);
+}
+
+#[test]
+fn intersects_since_reports_hit_miss_lagged_and_future() {
+    let options = Options::default().with_log_capacity(24);
+    let db = LiveDb::open_with(common::temp_db("intersects-since"), options).unwrap();
+    db.write(|tx| tx.execute_batch("CREATE TABLE t (room INTEGER, body TEXT);"))
+        .unwrap();
+
+    let res = db
+        .query("SELECT body FROM t WHERE room = ?1", [1], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    assert!(!db.intersects_since(&res.read_set, res.version).unwrap());
+
+    // 18 unrelated commits (exercises the >16-event cloned path too).
+    for i in 0..18 {
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO t (room, body) VALUES (2, ?1)",
+                [format!("m{i}")],
+            )
+        })
+        .unwrap();
+    }
+    let after_unrelated = db.version();
+    assert!(!db.intersects_since(&res.read_set, after_unrelated).unwrap());
+
+    // Future version returns `Error::FutureVersion`.
+    assert!(matches!(
+        db.intersects_since(&res.read_set, after_unrelated + 1),
+        Err(sqlive::Error::FutureVersion { .. })
+    ));
+
+    // One commit touching room 1 flips `intersects_since` to `true`.
+    let (_, hit_version) = db
+        .write(|tx| tx.execute("INSERT INTO t (room, body) VALUES (1, 'hit')", []))
+        .unwrap();
+    assert!(db.intersects_since(&res.read_set, hit_version).unwrap());
+
+    // An `every_commit` read set intersects any newer commit.
+    let meta = db
+        .query("SELECT version FROM _sqlive_meta", (), ints)
+        .unwrap();
+    let (_, next_v) = db
+        .write(|tx| tx.execute("INSERT INTO t (room, body) VALUES (99, 'other')", []))
+        .unwrap();
+    assert!(db.intersects_since(&meta.read_set, next_v).unwrap());
+
+    // Overflow the 24-event log past `res.version` so checking returns `Lagged`.
+    for i in 0..30 {
+        db.write(|tx| tx.execute("INSERT INTO t (room, body) VALUES (3, ?1)", [i]))
+            .unwrap();
+    }
+    assert!(matches!(
+        db.intersects_since(&res.read_set, db.version()),
+        Err(sqlive::Error::Lagged { .. })
+    ));
 }

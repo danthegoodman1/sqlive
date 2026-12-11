@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::event::{CommitEvent, Op, Row, RowChange, Version};
 use crate::log::{Changes, Log};
 use crate::read::Readers;
+use crate::read_set::ReadSet;
 use crate::schema::{META_TABLE, ROWID_BATCH, Schema, Table};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 /// How [`LiveDb::open_with`] opens a database.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// The SQLite VFS to open the database with; `None` for the default.
     pub vfs: Option<String>,
@@ -35,6 +37,43 @@ pub struct Options {
     pub busy_timeout: Duration,
     /// WAL pages after which a commit checkpoints (`wal_autocheckpoint`).
     pub checkpoint_pages: u32,
+}
+
+impl Options {
+    pub fn with_vfs(mut self, vfs: Option<String>) -> Self {
+        self.vfs = vfs;
+        self
+    }
+
+    pub fn with_readers(mut self, readers: usize) -> Self {
+        self.readers = readers;
+        self
+    }
+
+    pub fn with_log_capacity(mut self, log_capacity: usize) -> Self {
+        self.log_capacity = log_capacity;
+        self
+    }
+
+    pub fn with_log_bytes(mut self, log_bytes: usize) -> Self {
+        self.log_bytes = log_bytes;
+        self
+    }
+
+    pub fn with_table_changes(mut self, table_changes: usize) -> Self {
+        self.table_changes = table_changes;
+        self
+    }
+
+    pub fn with_busy_timeout(mut self, busy_timeout: Duration) -> Self {
+        self.busy_timeout = busy_timeout;
+        self
+    }
+
+    pub fn with_checkpoint_pages(mut self, checkpoint_pages: u32) -> Self {
+        self.checkpoint_pages = checkpoint_pages;
+        self
+    }
 }
 
 impl Default for Options {
@@ -57,7 +96,7 @@ pub struct LiveDb {
     options: Options,
     writer: Mutex<Writer>,
     /// Idle read-only connections, at most `options.readers`.
-    pub(crate) readers: Readers,
+    pub(crate) readers: Arc<Readers>,
     pub(crate) log: Arc<Log>,
 }
 
@@ -151,7 +190,7 @@ impl LiveDb {
             options.log_capacity,
             options.log_bytes,
         ));
-        let readers = Readers::new(options.readers);
+        let readers = Arc::new(Readers::new(options.readers));
         let db = LiveDb {
             path,
             options,
@@ -172,7 +211,10 @@ impl LiveDb {
             // ran and its event never committed: publish the change now, so
             // a consumer that resumes from before it reloads.
             let mut writer = crate::lock(&db.writer);
-            db.commit(&mut writer, |_| Ok(()), true)?;
+            match db.commit::<(), std::convert::Infallible>(&mut writer, |_| Ok(()), true)? {
+                Ok(_) => {}
+                Err(never) => match never {},
+            }
         }
         Ok(db)
     }
@@ -204,6 +246,20 @@ impl LiveDb {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<(T, Version)> {
+        match self.try_write(f)? {
+            Ok(committed) => Ok(committed),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Runs `f` inside a transaction and commits it if `f` returns `Ok`,
+    /// publishing one commit event. If `f` returns `Err(error)`, the
+    /// transaction rolls back without bumping the version or publishing an
+    /// event, returning `Ok(Err(error))`.
+    pub fn try_write<T, E>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> Result<std::result::Result<(T, Version), E>> {
         let mut writer = crate::lock(&self.writer);
         self.commit(&mut writer, f, false)
     }
@@ -220,8 +276,11 @@ impl LiveDb {
         };
         let result = match vacuumed {
             Ok(()) => self
-                .commit(&mut writer, |_| Ok(()), true)
-                .map(|((), version)| version),
+                .commit::<(), std::convert::Infallible>(&mut writer, |_| Ok(()), true)
+                .map(|outcome| match outcome {
+                    Ok(((), version)) => version,
+                    Err(never) => match never {},
+                }),
             Err(error) => Err(error.into()),
         };
         if result.is_err() {
@@ -238,8 +297,8 @@ impl LiveDb {
     }
 
     /// A stream of the events committed after now.
-    pub fn changes(&self) -> Result<Changes> {
-        Ok(self.log.from_latest())
+    pub fn changes(&self) -> Changes {
+        self.log.from_latest()
     }
 
     /// A stream of the events after `version`, starting with any the log
@@ -249,12 +308,23 @@ impl LiveDb {
         self.log.since(version)
     }
 
-    fn commit<T>(
+    /// Reports whether any commit event in `(read_set.version(), through]`
+    /// intersects `read_set`.
+    ///
+    /// Returns `Ok(false)` when `through <= read_set.version()` or when none
+    /// of the intervening events intersect `read_set`. Returns
+    /// [`Error::Lagged`] if the log no longer retains the range, or
+    /// [`Error::FutureVersion`] if `through` has not committed.
+    pub fn intersects_since(&self, read_set: &ReadSet, through: Version) -> Result<bool> {
+        self.log.intersects_since(read_set, through)
+    }
+
+    fn commit<T, E>(
         &self,
         writer: &mut Writer,
-        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+        f: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
         schema_changed: bool,
-    ) -> Result<(T, Version)> {
+    ) -> Result<std::result::Result<(T, Version), E>> {
         struct CleanUp<'a> {
             db: &'a LiveDb,
             writer: &'a mut Writer,
@@ -273,12 +343,12 @@ impl LiveDb {
         self.attempt(guard.writer, f, schema_changed)
     }
 
-    fn attempt<T>(
+    fn attempt<T, E>(
         &self,
         writer: &mut Writer,
-        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+        f: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
         force_schema_changed: bool,
-    ) -> Result<(T, Version)> {
+    ) -> Result<std::result::Result<(T, Version), E>> {
         let Writer {
             conn,
             capture,
@@ -307,8 +377,11 @@ impl LiveDb {
         let recording = Recording::begin(capture, schema.clone(), self.options.table_changes);
         let value = {
             let _caller = CallerScope::enter(internal);
-            f(&tx)
-        }?;
+            match f(&tx) {
+                Ok(value) => value,
+                Err(error) => return Ok(Err(error)),
+            }
+        };
         if ended(rolled_back, &tx) {
             return Err(Error::RolledBack);
         }
@@ -352,7 +425,7 @@ impl LiveDb {
                 }
                 *unsure = false;
                 self.log.publish(event);
-                Ok((value, version))
+                Ok(Ok((value, version)))
             }
             Err(error) => {
                 // The transaction may have taken effect anyway, as when the
@@ -367,7 +440,7 @@ impl LiveDb {
                         }
                         *unsure = false;
                         self.log.publish(event);
-                        Ok((value, version))
+                        Ok(Ok((value, version)))
                     }
                     Ok(seen) if seen + 1 == version => Err(error.into()),
                     _ => {

@@ -315,13 +315,9 @@ pub(crate) unsafe fn from_js(env: sys::napi_env, value: sys::napi_value) -> Resu
 
 /// A query's parameters: `undefined` for none, an array for `?`, `?N`
 /// positions, or an object for named parameters. An object key may carry
-/// its prefix (`:`, `@` or `$`); a bare key takes the prefix the SQL uses
-/// for it.
-pub(crate) unsafe fn params(
-    env: sys::napi_env,
-    sql: &str,
-    value: sys::napi_value,
-) -> Result<ParamValues> {
+/// its prefix (`:`, `@` or `$`); a bare key is resolved against the
+/// statement's parameter names when bound.
+pub(crate) unsafe fn params(env: sys::napi_env, value: sys::napi_value) -> Result<ParamValues> {
     unsafe {
         match type_of(env, value)? {
             sys::ValueType::napi_undefined | sys::ValueType::napi_null => {
@@ -345,10 +341,7 @@ pub(crate) unsafe fn params(
                 check(sys::napi_get_element(env, value, i, &mut element))?;
                 positional.push(from_js(env, element)?);
             }
-            return Ok(ParamValues {
-                positional,
-                named: Vec::new(),
-            });
+            return Ok(ParamValues::Positional(positional));
         }
         // Reject built-in non-parameter object containers (byte buffers, Date).
         for check_fn in [
@@ -383,109 +376,8 @@ pub(crate) unsafe fn params(
             let mut element = ptr::null_mut();
             check(sys::napi_get_property(env, value, key, &mut element))?;
             let name = get_string(env, key)?;
-            named.push((prefixed(sql, name), from_js(env, element)?));
+            named.push((name, from_js(env, element)?));
         }
-        Ok(ParamValues {
-            positional: Vec::new(),
-            named,
-        })
-    }
-}
-
-/// The parameter name `key` stands for in `sql`: `key` itself if it starts
-/// with a prefix, otherwise `key` with the first prefix the SQL uses it
-/// with outside literals, quoted names and comments, or `:` if none.
-fn prefixed(sql: &str, key: String) -> String {
-    if key.starts_with([':', '@', '$']) {
-        return key;
-    }
-    let bytes = sql.as_bytes();
-    let name = key.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => i = skip_quoted(bytes, i + 1, quote),
-            b'[' => i = find_from(bytes, i + 1, b"]").map_or(bytes.len(), |end| end + 1),
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = find_from(bytes, i + 2, b"\n").map_or(bytes.len(), |end| end + 1);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = find_from(bytes, i + 2, b"*/").map_or(bytes.len(), |end| end + 2);
-            }
-            prefix @ (b':' | b'@' | b'$') => {
-                // `$` may sit inside an identifier, as in `a$id`.
-                let starts = prefix != b'$' || i == 0 || !is_name_byte(bytes[i - 1]);
-                let rest = &bytes[i + 1..];
-                if starts
-                    && rest.starts_with(name)
-                    && rest.get(name.len()).is_none_or(|b| !is_name_byte(*b))
-                {
-                    return format!("{}{key}", char::from(prefix));
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    format!(":{key}")
-}
-
-/// The index just past a quoted run that opened before `from`, where a
-/// doubled quote stands for itself.
-fn skip_quoted(bytes: &[u8], mut from: usize, quote: u8) -> usize {
-    while from < bytes.len() {
-        if bytes[from] == quote {
-            if bytes.get(from + 1) == Some(&quote) {
-                from += 2;
-                continue;
-            }
-            return from + 1;
-        }
-        from += 1;
-    }
-    bytes.len()
-}
-
-fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    bytes
-        .get(from..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|at| from + at)
-}
-
-fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefixed;
-
-    #[test]
-    fn a_bare_key_takes_the_prefix_the_sql_uses() {
-        let sql = "SELECT * FROM t WHERE a = @list AND b = $room AND c = :name";
-        assert_eq!(prefixed(sql, "list".into()), "@list");
-        assert_eq!(prefixed(sql, "room".into()), "$room");
-        assert_eq!(prefixed(sql, "name".into()), ":name");
-        assert_eq!(prefixed(sql, "missing".into()), ":missing");
-        assert_eq!(prefixed(sql, "@kept".into()), "@kept");
-        // A longer name that starts with the key does not count.
-        assert_eq!(prefixed("SELECT :listing, @list", "list".into()), "@list");
-    }
-
-    #[test]
-    fn literals_quoted_names_and_comments_hold_no_parameters() {
-        let key = || "id".to_owned();
-        assert_eq!(prefixed("SELECT 'a:id' AS s, $id AS v", key()), "$id");
-        assert_eq!(prefixed("SELECT 'it''s :id', @id", key()), "@id");
-        assert_eq!(
-            prefixed("SELECT \"x:id\", [y:id], `z:id`, @id", key()),
-            "@id"
-        );
-        assert_eq!(prefixed("SELECT 1 -- :id\n, $id", key()), "$id");
-        assert_eq!(prefixed("SELECT /* :id */ @id", key()), "@id");
-        assert_eq!(prefixed("SELECT a$id, @id FROM t", key()), "@id");
-        assert_eq!(prefixed("SELECT ':id", key()), ":id");
+        Ok(ParamValues::Named(named))
     }
 }

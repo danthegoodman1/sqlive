@@ -116,13 +116,7 @@ fn cold(path: &Path) -> sqlive::Result<(Duration, Duration)> {
         started.elapsed()
     };
     evict(path);
-    let db = LiveDb::open_with(
-        path.to_string_lossy(),
-        Options {
-            readers: 1,
-            ..Options::default()
-        },
-    )?;
+    let db = LiveDb::open_with(path.to_string_lossy(), Options::default().with_readers(1))?;
     let live = first_of_each(&|i| {
         black_box(db.query(QUERY, [room(i)], chat).expect("a query"));
     });
@@ -138,10 +132,7 @@ fn cold(path: &Path) -> sqlive::Result<(Duration, Duration)> {
 pub fn run() -> sqlive::Result<()> {
     let dir = fresh_dir("queries");
     let path = dir.join("bench.db");
-    let options = Options {
-        readers: THREADS,
-        ..Options::default()
-    };
+    let options = Options::default().with_readers(THREADS);
     let db = LiveDb::open_with(path.to_string_lossy(), options)?;
     db.write(|tx| {
         tx.execute_batch(CHATS)?;
@@ -248,13 +239,8 @@ pub fn run() -> sqlive::Result<()> {
     // Working set past CACHED_QUERIES (256): 200 hot distinct queries plus
     // 100 cold ad-hoc queries (total 300 > 256). Full-cache clearing flushes
     // all 200 hot queries every time the 256 limit trips; LRU keeps them hot.
-    let single_reader = LiveDb::open_with(
-        path.to_string_lossy(),
-        Options {
-            readers: 1,
-            ..Options::default()
-        },
-    )?;
+    let single_reader =
+        LiveDb::open_with(path.to_string_lossy(), Options::default().with_readers(1))?;
     let hot_queries: Vec<String> = (0..200).map(|k| format!("/* hot-{k} */ {QUERY}")).collect();
     let cold_queries: Vec<String> = (0..100)
         .map(|k| format!("/* cold-{k} */ {QUERY}"))

@@ -33,6 +33,7 @@ LOG = "crates/live/src/log.rs"
 DB = "crates/live/src/db.rs"
 SCHEMA = "crates/live/src/schema.rs"
 DEPS = "crates/live/src/deps.rs"
+PARAMS = "crates/live/src/params.rs"
 READ = "crates/live/src/read.rs"
 READ_SET = "crates/live/src/read_set.rs"
 CONSTRAINTS = "crates/live/src/constraints.rs"
@@ -329,7 +330,8 @@ MUTANTS = [
     ),
     (
         "the chat follower stops when it lags",
-        [(CHAT, "Err(Error::Lagged { .. }) =>", "Err(Error::Lagged { .. }) if false =>")],
+        [(CHAT, "Err(Error::Lagged { .. }) => { // The follower fell behind the log",
+          "Err(Error::Lagged { .. }) if false => { // The follower fell behind the log")],
     ),
     # Phase 8
     (
@@ -592,7 +594,7 @@ MUTANTS = [
     ),
     (
         "node: a bare parameter key always takes the colon prefix",
-        [(NODE_VALUES, 'return format!("{}{key}", char::from(prefix));', 'return format!(":{key}");')],
+        [(PARAMS, "for prefix in [':', '@', '$'] {", "for prefix in [':'] {")],
     ),
     (
         "node: non-ASCII text counts its bytes as UTF-16 units",
@@ -614,7 +616,7 @@ MUTANTS = [
     ),
     (
         "node: the writer commits a callback that failed",
-        [(NODE_DB, "if succeeded { Ok(()) } else { Err(callback_failed()) }", "Ok(())")],
+        [(NODE_DB, "if succeeded { Ok(()) } else { Err(()) }", "Ok(())")],
     ),
     (
         "node: a kept transaction reaches into a later write",
@@ -752,8 +754,8 @@ MUTANTS = [
     ),
     (
         "dirty positional scalar bindings leak into a named run",
-        [(READ, "if dirty_params && !values.named.is_empty() {",
-          "if false && dirty_params && !values.named.is_empty() {")],
+        [(PARAMS, "ParamValues::Named(values) => { if dirty_params {",
+          "ParamValues::Named(values) => { if false && dirty_params {")],
     ),
     (
         "sparse batch read-back drops trailing deleted rows",
@@ -767,6 +769,21 @@ MUTANTS = [
     (
         "node: event table cache returns the previous table's name",
         [(NODE_EVENTS, "&& ptr::eq(cached_ptr, ptr) && cached_len == len", "")],
+    ),
+    # Review Phase 5
+    (
+        "intersects_since skips events in the checked range",
+        [(LOG, "if through <= from { return Ok(false); }", "let _ = from; return Ok(false);")],
+    ),
+    (
+        "try_write commits even when the closure returns Err",
+        [(DB, "match f(&tx) { Ok(value) => value, Err(error) => return Ok(Err(error)), }",
+          "match f(&tx) { Ok(value) => value, Err(_) => { let _ = bump_version(&tx, before); return Err(Error::RolledBack); } }")],
+    ),
+    (
+        "empty named_params fails as positional parameter count mismatch",
+        [(PARAMS, "Ok(ParamValues::Named(named))",
+          "if self.is_empty() { let _ = ParamValues::Named(named); Ok(ParamValues::Positional(Vec::new())) } else { Ok(ParamValues::Named(named)) }")],
     ),
 ]
 

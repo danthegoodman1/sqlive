@@ -18,7 +18,7 @@ use rusqlite::{Connection, Statement};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A query's rows, the version of the snapshot it read, what the rows
@@ -278,14 +278,9 @@ impl Reader {
     /// released and omitted named parameters stay `NULL`.
     fn keep(&self, sql: &str, mut statement: Statement<'static>, values: &ParamValues) {
         let count = statement.parameter_count();
-        let has_heap_binding = values
-            .positional
-            .iter()
-            .chain(values.named.iter().map(|(_, v)| v))
-            .any(|v| matches!(v, Value::Text(_) | Value::Blob(_)));
         let (released, dirty_params) = if count == 0 {
             (true, false)
-        } else if !has_heap_binding && values.named.is_empty() {
+        } else if !values.has_heap_binding() && !values.is_named() {
             (true, true)
         } else {
             let released =
@@ -311,6 +306,7 @@ impl Reader {
 /// any thread.
 pub(crate) struct Readers {
     slots: Box<[Mutex<Option<Reader>>]>,
+    closed: AtomicBool,
 }
 
 /// Numbers threads in the order they first visit the slots.
@@ -324,6 +320,7 @@ impl Readers {
     pub fn new(slots: usize) -> Readers {
         Readers {
             slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -339,19 +336,28 @@ impl Readers {
         self.visit().find_map(|slot| crate::lock(slot).take())
     }
 
-    /// Closes every idle reader.
+    /// Closes every idle reader and prevents returned readers from pooling.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         for slot in &self.slots {
             drop(crate::lock(slot).take());
         }
     }
 
-    /// Keeps `reader` in the first empty slot, or closes it when every slot
-    /// holds one.
-    fn keep(&self, reader: Reader) {
+    /// Ends `reader`'s transaction and returns it to the pool unless closed.
+    fn release(&self, mut reader: Reader) {
+        if !reader.conn().is_autocommit() && reader.rollback().is_err() {
+            return;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut reader = Some(reader);
         for slot in self.visit() {
             let mut slot = crate::lock(slot);
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
             if slot.is_none() {
                 *slot = reader.take();
                 return;
@@ -362,15 +368,15 @@ impl Readers {
 
 /// A read transaction on one version of the database. Every query in it
 /// sees the same rows and reports the same version.
-pub struct Snapshot<'db> {
-    db: &'db LiveDb,
+pub struct Snapshot {
+    readers: Arc<Readers>,
     reader: Option<Reader>,
     version: Version,
 }
 
 impl LiveDb {
     /// Starts a snapshot at the latest published version.
-    pub fn snapshot(&self) -> Result<Snapshot<'_>> {
+    pub fn snapshot(&self) -> Result<Snapshot> {
         let mut reader = match self.readers.take() {
             Some(reader) => reader,
             None => Reader::open(self)?,
@@ -384,17 +390,17 @@ impl LiveDb {
                 if schema != reader.cookie
                     && let Err(e) = reader.reload(schema)
                 {
-                    self.release(reader);
+                    self.readers.release(reader);
                     return Err(e.into());
                 }
                 Ok(Snapshot {
-                    db: self,
+                    readers: self.readers.clone(),
                     reader: Some(reader),
                     version,
                 })
             }
             Err(e) => {
-                self.release(reader);
+                self.readers.release(reader);
                 Err(e)
             }
         }
@@ -421,17 +427,9 @@ impl LiveDb {
     ) -> Result<QueryResult<T>> {
         self.snapshot()?.rerun(sql, params, previous, map)
     }
-
-    /// Returns a reader to the pool once its transaction has ended.
-    fn release(&self, mut reader: Reader) {
-        if !reader.conn().is_autocommit() && reader.rollback().is_err() {
-            return;
-        }
-        self.readers.keep(reader);
-    }
 }
 
-impl Snapshot<'_> {
+impl Snapshot {
     pub fn version(&self) -> Version {
         self.version
     }
@@ -481,7 +479,7 @@ impl Snapshot<'_> {
         if !statement.readonly() {
             return Err(Error::Unsupported(format!("a query that writes: {sql}")));
         }
-        bind(&mut statement, &values, dirty_params)?;
+        values.bind_with_dirty(&mut statement, dirty_params)?;
         let analysis = match &cached.planned {
             Some((numbered, plan)) => plan.bind(&numbered.values(&values), reader.conn()),
             None => Analysis::default(),
@@ -522,10 +520,10 @@ impl Snapshot<'_> {
     }
 }
 
-impl Drop for Snapshot<'_> {
+impl Drop for Snapshot {
     fn drop(&mut self) {
         if let Some(reader) = self.reader.take() {
-            self.db.release(reader);
+            self.readers.release(reader);
         }
     }
 }
@@ -609,35 +607,6 @@ fn constrain(reads: &[Arc<ColumnsRead>], analysis: Analysis, boundary: Option<Va
             Tables::Many(out)
         }
     }
-}
-
-/// Binds every parameter `values` holds. Positional values must fill the
-/// statement's parameters exactly, as rusqlite requires; named parameters
-/// reset any stale bindings to `NULL` first when `dirty_params` is set.
-fn bind(statement: &mut Statement<'_>, values: &ParamValues, dirty_params: bool) -> Result<()> {
-    let expected = statement.parameter_count();
-    if values.positional.len() > expected
-        || (values.named.is_empty() && values.positional.len() != expected)
-    {
-        return Err(
-            rusqlite::Error::InvalidParameterCount(values.positional.len(), expected).into(),
-        );
-    }
-    if dirty_params && !values.named.is_empty() {
-        for i in 1..=expected {
-            statement.raw_bind_parameter(i, Value::Null)?;
-        }
-    }
-    for (i, value) in values.positional.iter().enumerate() {
-        statement.raw_bind_parameter(i + 1, value)?;
-    }
-    for (name, value) in &values.named {
-        let index = statement
-            .parameter_index(name)?
-            .ok_or_else(|| rusqlite::Error::InvalidParameterName(name.clone()))?;
-        statement.raw_bind_parameter(index, value)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

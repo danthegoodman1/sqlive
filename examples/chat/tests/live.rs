@@ -251,10 +251,7 @@ async fn a_room_closes_when_its_last_viewer_leaves() {
 
 #[tokio::test]
 async fn a_follower_behind_the_log_queries_every_room_again() {
-    let options = Options {
-        log_capacity: 2,
-        ..Options::default()
-    };
+    let options = Options::default().with_log_capacity(2);
     let chat = Chat::open_with(&temp_db("lag"), options).unwrap();
     let a = chat.watch("a").unwrap();
     let mut b = chat.watch("b").unwrap();
@@ -450,4 +447,61 @@ async fn closing_the_chat_ends_every_live_stream() {
     chat.close();
     // The response's last chunk.
     live.until("\r\n0\r\n\r\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_joins_and_posts_never_miss_updates() {
+    let chat = Arc::new(Chat::open(&temp_db("concurrent-joins")).unwrap());
+    let rooms = ["r0", "r1", "r2", "r3"];
+    let posts_per_room = 15usize;
+
+    // Interleave concurrent joins across multiple threads with concurrent posts
+    // to prove lock-free `join()` + `intersects_since()` never misses a post or
+    // regresses a room's version.
+    let writer_chat = chat.clone();
+    let writer = tokio::spawn(async move {
+        for round in 0..posts_per_room {
+            for &room in &rooms {
+                writer_chat
+                    .post(room, "ann", &format!("{room}-{round}"))
+                    .unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut joiners = Vec::new();
+    for i in 0..16 {
+        let chat = chat.clone();
+        let room = rooms[i % rooms.len()].to_owned();
+        joiners.push(tokio::spawn(async move {
+            let mut viewers = Vec::new();
+            for _ in 0..4 {
+                viewers.push(chat.watch(&room).unwrap());
+                tokio::task::yield_now().await;
+            }
+            (room, viewers)
+        }));
+    }
+
+    writer.await.unwrap();
+    let mut all_viewers = Vec::new();
+    for handle in joiners {
+        all_viewers.push(handle.await.unwrap());
+    }
+
+    // Every viewer in every room must converge to the exact 10 newest chats (newest first).
+    for (room, viewers) in all_viewers {
+        let expected: Vec<String> = ((posts_per_room - 10)..posts_per_room)
+            .rev()
+            .map(|r| format!("{room}-{r}"))
+            .collect();
+        for viewer in viewers {
+            let mut result = next(&viewer).await;
+            while bodies(&result) != expected {
+                result = next(&viewer).await;
+            }
+            assert_eq!(bodies(&result), expected);
+        }
+    }
 }

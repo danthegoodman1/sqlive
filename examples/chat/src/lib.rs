@@ -142,6 +142,9 @@ struct Hub {
     /// Rooms whose last re-run failed; the follower retries them on the
     /// next commit.
     retry: BTreeSet<String>,
+    /// The latest commit version the follower has already checked against
+    /// `index` (or reset to on lag).
+    followed: Version,
     next_viewer: u64,
 }
 
@@ -224,13 +227,15 @@ impl Chat {
     pub fn open_with(path: &str, options: Options) -> sqlive::Result<Chat> {
         let db = Arc::new(LiveDb::open_with(path, options)?);
         db.write(|tx| tx.execute_batch(SCHEMA))?;
+        let changes = db.changes();
+        let followed = changes.next_version().saturating_sub(1);
         let hub = Arc::new(Mutex::new(Hub {
             rooms: BTreeMap::new(),
             index: ReadSetIndex::new(),
             retry: BTreeSet::new(),
+            followed,
             next_viewer: 0,
         }));
-        let changes = db.changes()?;
         let (weak_db, weak_hub) = (Arc::downgrade(&db), Arc::downgrade(&hub));
         std::thread::Builder::new()
             .name("chat-follower".to_owned())
@@ -285,56 +290,80 @@ impl Chat {
     }
 
     fn join(&self, room: &str, held: Option<ResultHash>) -> sqlive::Result<Viewer> {
-        // Querying under the hub's lock keeps the follower from checking a
-        // commit between this query and the room joining the index.
-        let mut hub = lock(&self.hub);
-        let result = self.db.query(QUERY, [room], ChatRow::from_row)?;
-        let (version, hash) = (result.version, result.hash);
-        let (shown, read_set) = split(result);
-        let shown = Arc::new(shown);
-        hub.index.insert(room.to_owned(), read_set);
-        let id = hub.next_viewer;
-        hub.next_viewer += 1;
-        let entry = hub.rooms.entry(room.to_owned()).or_insert_with(|| Room {
-            viewers: BTreeMap::new(),
-            version,
-            hash,
-            stats: Arc::new(watch::Sender::new(RoomStats {
+        loop {
+            // Query outside the hub's lock so concurrent joins and the
+            // follower never serialize behind SQLite query execution.
+            let result = self.db.query(QUERY, [room], ChatRow::from_row)?;
+            let (version, hash) = (result.version, result.hash);
+            let mut hub = lock(&self.hub);
+            // If the follower already processed commits past `version`, check
+            // whether any of them intersect this read set before inserting.
+            if hub.followed > version {
+                match self.db.intersects_since(&result.read_set, hub.followed) {
+                    Ok(false) => {}
+                    Ok(true) | Err(Error::Lagged { .. }) => {
+                        drop(hub);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            // If another concurrent join or rerun already moved this room to a
+            // strictly newer version, re-query so we never regress the room.
+            if hub
+                .rooms
+                .get(room)
+                .is_some_and(|entry| entry.version > version)
+            {
+                drop(hub);
+                continue;
+            }
+            let (shown, read_set) = split(result);
+            let shown = Arc::new(shown);
+            hub.index.insert(room.to_owned(), read_set);
+            let id = hub.next_viewer;
+            hub.next_viewer += 1;
+            let entry = hub.rooms.entry(room.to_owned()).or_insert_with(|| Room {
+                viewers: BTreeMap::new(),
                 version,
-                ..RoomStats::default()
-            })),
-        });
-        // This query may see a commit the follower has not reached. The
-        // room's viewers then get these rows too, so every viewer holds the
-        // rows the room's hash describes.
-        if entry.hash != hash {
-            push(entry, &shown);
+                hash,
+                stats: Arc::new(watch::Sender::new(RoomStats {
+                    version,
+                    ..RoomStats::default()
+                })),
+            });
+            // This query may see a commit the follower has not reached. The
+            // room's viewers then get these rows too, so every viewer holds the
+            // rows the room's hash describes.
+            if entry.hash != hash {
+                push(entry, &shown);
+            }
+            entry.version = version;
+            entry.hash = hash;
+            let mailbox = Arc::new(Mailbox::default());
+            if held != Some(hash) {
+                mailbox.put(shown);
+            }
+            entry.viewers.insert(id, mailbox.clone());
+            let stats = entry.stats.clone();
+            drop(hub);
+            let receiver = stats.subscribe();
+            // Counted outside the hub's lock, so a slow reader of the counters
+            // holds up only this join; a newer version may have landed first.
+            stats.send_if_modified(|stats| {
+                let moved = version > stats.version;
+                stats.version = stats.version.max(version);
+                moved
+            });
+            return Ok(Viewer {
+                room: room.to_owned(),
+                stats: receiver,
+                mailbox,
+                closing: self.closing.subscribe(),
+                id,
+                hub: Arc::downgrade(&self.hub),
+            });
         }
-        entry.version = version;
-        entry.hash = hash;
-        let mailbox = Arc::new(Mailbox::default());
-        if held != Some(hash) {
-            mailbox.put(shown);
-        }
-        entry.viewers.insert(id, mailbox.clone());
-        let stats = entry.stats.clone();
-        drop(hub);
-        let receiver = stats.subscribe();
-        // Counted outside the hub's lock, so a slow reader of the counters
-        // holds up only this join; a newer version may have landed first.
-        stats.send_if_modified(|stats| {
-            let moved = version > stats.version;
-            stats.version = stats.version.max(version);
-            moved
-        });
-        Ok(Viewer {
-            room: room.to_owned(),
-            stats: receiver,
-            mailbox,
-            closing: self.closing.subscribe(),
-            id,
-            hub: Arc::downgrade(&self.hub),
-        })
     }
 }
 
@@ -350,9 +379,11 @@ fn follow(mut changes: sqlive::Changes, db: Weak<LiveDb>, hub: Weak<Mutex<Hub>>)
             Err(Error::Lagged { .. }) => {
                 // The follower fell behind the log: start over from now and
                 // query every room again.
-                let Ok(fresh) = db.changes() else { return };
+                let fresh = db.changes();
+                let reset_to = fresh.next_version().saturating_sub(1);
                 changes = fresh;
                 let mut hub = lock(&hub);
+                hub.followed = hub.followed.max(reset_to);
                 hub.retry.clear();
                 (hub.rooms.keys().cloned().collect(), Vec::new())
             }
@@ -375,6 +406,7 @@ fn affected(
     hub: &mut Hub,
     event: &CommitEvent,
 ) -> (BTreeSet<String>, Vec<Arc<watch::Sender<RoomStats>>>) {
+    hub.followed = hub.followed.max(event.version);
     let mut rooms: BTreeSet<String> = hub.index.affected(event).collect();
     rooms.append(&mut hub.retry);
     let skipped = hub

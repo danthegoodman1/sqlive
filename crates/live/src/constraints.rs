@@ -632,6 +632,26 @@ impl Numbered {
 }
 
 impl Parameters {
+    fn resolve(&self, name: &str) -> Option<usize> {
+        if name.starts_with([':', '@', '$']) {
+            return self.named.get(name).copied();
+        }
+        if let Some(rest) = name.strip_prefix('?') {
+            return rest
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| index >= 1 && index <= self.count);
+        }
+        let mut best: Option<usize> = None;
+        for prefix in [':', '@', '$'] {
+            let candidate = format!("{prefix}{name}");
+            if let Some(&index) = self.named.get(&candidate) {
+                best = Some(best.map_or(index, |cur| cur.min(index)));
+            }
+        }
+        best
+    }
+
     /// Each parameter's value by index, as SQLite holds it once bound:
     /// `NULL` where unbound, and `NULL` for a `NaN`.
     pub fn values(&self, bound: &ParamValues) -> Vec<Option<Value>> {
@@ -640,12 +660,18 @@ impl Parameters {
             other => other.clone(),
         };
         let mut values = vec![Some(Value::Null); self.count];
-        for (slot, value) in values.iter_mut().zip(&bound.positional) {
-            *slot = Some(held(value));
-        }
-        for (name, value) in &bound.named {
-            if let Some(&index) = self.named.get(name) {
-                values[index - 1] = Some(held(value));
+        match bound {
+            ParamValues::Positional(positional) => {
+                for (slot, value) in values.iter_mut().zip(positional) {
+                    *slot = Some(held(value));
+                }
+            }
+            ParamValues::Named(named) => {
+                for (name, value) in named {
+                    if let Some(index) = self.resolve(name) {
+                        values[index - 1] = Some(held(value));
+                    }
+                }
             }
         }
         values

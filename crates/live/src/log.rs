@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::event::{CommitEvent, Version};
+use crate::read_set::ReadSet;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -164,6 +165,46 @@ impl Log {
             epoch: state.epoch,
             done: false,
         }
+    }
+
+    /// Reports whether any commit event in `(read_set.version(), through]`
+    /// intersects `read_set`.
+    pub fn intersects_since(&self, read_set: &ReadSet, through: Version) -> Result<bool> {
+        let from = read_set.version();
+        if through <= from {
+            return Ok(false);
+        }
+        let state = crate::lock(&self.state);
+        if through > state.latest {
+            return Err(Error::FutureVersion {
+                requested: through,
+                latest: state.latest,
+            });
+        }
+        if from < state.base {
+            return Err(Error::Lagged {
+                requested: from,
+                oldest: state.base,
+            });
+        }
+        if read_set.every_commit() {
+            return Ok(true);
+        }
+        let start = (from - state.base) as usize;
+        let end = (through - state.base) as usize;
+        if end - start <= 16 {
+            return Ok(state
+                .events
+                .range(start..end)
+                .any(|(event, _)| read_set.intersects(event)));
+        }
+        let events: Vec<Arc<CommitEvent>> = state
+            .events
+            .range(start..end)
+            .map(|(event, _)| event.clone())
+            .collect();
+        drop(state);
+        Ok(events.iter().any(|event| read_set.intersects(event)))
     }
 }
 

@@ -173,6 +173,7 @@ unsafe fn live(env: sys::napi_env, error: sqlive::Error) -> napi::Result<sys::na
                 | rusqlite::Error::ToSqlConversionFailure(_),
             ) => create(env, Kind::Range, c"ERR_SQLIVE_PARAMETERS", &message),
             sqlive::Error::Sqlite(_) => create(env, Kind::Error, c"ERR_SQLIVE_SQLITE", &message),
+            _ => create(env, Kind::Error, c"ERR_SQLIVE_ERROR", &message),
             // `sqlive::Error` may grow variants.
             #[allow(unreachable_patterns)]
             _ => create(env, Kind::Error, c"ERR_SQLIVE", &message),

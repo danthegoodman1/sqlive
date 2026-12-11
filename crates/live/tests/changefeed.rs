@@ -29,7 +29,7 @@ fn inserts_updates_and_deletes_publish_net_changes() {
         "basic",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);",
     );
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     let ((), v1) = db
         .write(|tx| {
             tx.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", [])?;
@@ -80,7 +80,7 @@ fn changes_within_one_transaction_net_out() {
     let db = open("net", "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);");
     db.write(|tx| tx.execute_batch("INSERT INTO t VALUES (1, 1)"))
         .unwrap();
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute_batch(
             "INSERT INTO t VALUES (2, 2);
@@ -113,7 +113,7 @@ fn a_rolled_back_savepoint_leaves_no_change() {
         "savepoint",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER);",
     );
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute_batch(
             "INSERT INTO t VALUES (1, 1);
@@ -148,7 +148,7 @@ fn replace_conflicts_cascades_and_triggers_appear() {
         tx.execute_batch("INSERT INTO parent VALUES (1, 'a'); INSERT INTO child VALUES (10, 1);")
     })
     .unwrap();
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| tx.execute_batch("INSERT OR REPLACE INTO parent VALUES (2, 'a')"))
         .unwrap();
     let event = next(&mut stream);
@@ -173,7 +173,7 @@ fn without_rowid_rows_are_keyed_by_primary_key_under_its_collation() {
     );
     db.write(|tx| tx.execute_batch("INSERT INTO w VALUES ('Ab', 1)"))
         .unwrap();
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute_batch("UPDATE w SET k = 'AB'; INSERT OR REPLACE INTO w VALUES ('ab', 2);")
     })
@@ -202,7 +202,7 @@ fn rows_leave_out_virtual_generated_columns() {
              s TEXT GENERATED ALWAYS AS (b || '?') STORED
          );",
     );
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| tx.execute_batch("INSERT INTO g (id, b) VALUES (1, 'x')"))
         .unwrap();
     let event = next(&mut stream);
@@ -216,7 +216,7 @@ fn rows_leave_out_virtual_generated_columns() {
 fn a_failed_closure_rolls_back_and_publishes_nothing() {
     let db = open("rollback", "CREATE TABLE t (id INTEGER PRIMARY KEY);");
     let before = db.version();
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     let result = db.write(|tx| {
         tx.execute_batch("INSERT INTO t VALUES (1)")?;
         tx.execute_batch("INSERT INTO t VALUES (1)")
@@ -257,7 +257,7 @@ fn a_closure_cannot_end_the_transaction_or_touch_the_version() {
 #[test]
 fn schema_changes_and_vacuum_set_schema_changed() {
     let db = open("schema", "CREATE TABLE t (id INTEGER PRIMARY KEY);");
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute_batch("ALTER TABLE t ADD COLUMN n INTEGER; INSERT INTO t VALUES (1, 1);")
     })
@@ -280,10 +280,7 @@ fn schema_changes_and_vacuum_set_schema_changed() {
 #[test]
 fn a_stream_behind_the_log_lags_and_a_reopen_forgets_the_log() {
     let path = temp_db("lag");
-    let options = Options {
-        log_capacity: 2,
-        ..Options::default()
-    };
+    let options = Options::default().with_log_capacity(2);
     let db = LiveDb::open_with(&path, options.clone()).unwrap();
     db.write(|tx| tx.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
         .unwrap();
@@ -344,7 +341,7 @@ fn a_primary_key_collation_differs_from_its_column_collation() {
          INSERT INTO b VALUES ('A', 1), ('a', 2);
          INSERT INTO n VALUES ('A', 1);",
     );
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| tx.execute_batch("UPDATE b SET v = v + 10; UPDATE n SET a = 'a' WHERE a = 'A';"))
         .unwrap();
     let event = next(&mut stream);
@@ -370,7 +367,7 @@ fn text_that_is_not_utf8_still_shows_its_changes() {
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v);
          INSERT INTO t VALUES (1, CAST(x'fe' AS TEXT));",
     );
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| tx.execute_batch("UPDATE t SET v = CAST(x'ff' AS TEXT)"))
         .unwrap();
     assert_eq!(
@@ -401,7 +398,7 @@ fn a_schema_changed_outside_a_write_flags_the_next_event() {
     let db = LiveDb::open(&path).unwrap();
     db.write(|tx| tx.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
         .unwrap();
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     let other = sqlive::rusqlite::Connection::open(&path).unwrap();
     other.execute_batch("ALTER TABLE t ADD COLUMN n").unwrap();
     db.write(|tx| tx.execute_batch("INSERT INTO t VALUES (1, 1)"))
@@ -420,7 +417,7 @@ fn a_schema_changed_outside_a_write_flags_the_next_event() {
 #[test]
 fn writes_to_virtual_table_shadow_tables_are_row_changes() {
     let db = open("fts", "CREATE VIRTUAL TABLE docs USING fts5 (body);");
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| tx.execute_batch("INSERT INTO docs (body) VALUES ('hello world')"))
         .unwrap();
     let event = next(&mut stream);
@@ -486,10 +483,7 @@ fn statements_after_an_automatic_rollback_do_not_commit() {
 
 /// A database that lists at most three rows of a table in one event.
 fn capped(name: &str) -> LiveDb {
-    let options = Options {
-        table_changes: 3,
-        ..Options::default()
-    };
+    let options = Options::default().with_table_changes(3);
     let db = LiveDb::open_with(temp_db(name), options).unwrap();
     db.write(|tx| {
         tx.execute_batch(
@@ -513,7 +507,7 @@ fn a_table_past_the_change_cap_is_named_whole_and_lists_no_rows() {
     let on_no_rows = read_set("SELECT a FROM big WHERE id = NULL");
     let on_no_rows_of_one_key = read_set("SELECT a FROM big WHERE id = 100 AND a = NULL");
     let on_other = read_set("SELECT x FROM other");
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute_batch(
             "INSERT INTO big VALUES (1, 'a'), (2, 'b'), (3, 'c');
@@ -576,7 +570,7 @@ fn a_table_past_the_change_cap_is_named_whole_and_lists_no_rows() {
 #[test]
 fn a_capped_table_stays_whole_through_rollbacks_and_names_nothing_under_a_schema_change() {
     let db = capped("cap-edges");
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     // The savepoint undoes the rows, but the table's count stands.
     db.write(|tx| {
         tx.execute_batch(
@@ -605,15 +599,12 @@ fn a_capped_table_stays_whole_through_rollbacks_and_names_nothing_under_a_schema
 
 #[test]
 fn the_log_drops_its_oldest_events_past_its_byte_budget() {
-    let options = Options {
-        log_bytes: 4_000,
-        ..Options::default()
-    };
+    let options = Options::default().with_log_bytes(4_000);
     let db = LiveDb::open_with(temp_db("budget"), options).unwrap();
     db.write(|tx| tx.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, body)"))
         .unwrap();
     let start = db.version();
-    let mut head = db.changes().unwrap();
+    let mut head = db.changes();
     for _ in 0..3 {
         db.write(|tx| tx.execute("INSERT INTO t (body) VALUES (?1)", ["x".repeat(1_500)]))
             .unwrap();
@@ -707,7 +698,7 @@ fn net_changes_preserves_first_touch_order_for_reverse_sparse_and_interleaved_wr
     .unwrap();
 
     // 1. Sparse secondary-index update + partial delete (> 64 rows, descending order).
-    let mut stream = db.changes().unwrap();
+    let mut stream = db.changes();
     db.write(|tx| {
         tx.execute("UPDATE t SET v = 'up' WHERE g = 1", [])?;
         // Delete some rows from the middle and end of the sparse chunks, and
@@ -780,4 +771,51 @@ fn net_changes_preserves_first_touch_order_for_reverse_sparse_and_interleaved_wr
         ev.changes[0].new.as_ref().unwrap().get("v"),
         Some(&Value::Text("u1-b".into()))
     );
+}
+
+#[test]
+fn try_write_domain_rollback_leaves_version_unchanged_and_publishes_nothing() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum DomainError {
+        InsufficientBalance,
+    }
+
+    let db = open(
+        "try-write",
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER);",
+    );
+    db.write(|tx| tx.execute("INSERT INTO accounts VALUES (1, 10)", []))
+        .unwrap();
+    let mut stream = db.changes();
+    let before = db.version();
+
+    // Domain rollback: SQL ran inside the transaction, then closure returned Err.
+    let outcome = db
+        .try_write(|tx| {
+            tx.execute("UPDATE accounts SET bal = bal - 50 WHERE id = 1", [])
+                .unwrap();
+            Err::<i64, _>(DomainError::InsufficientBalance)
+        })
+        .unwrap();
+    assert_eq!(outcome, Err(DomainError::InsufficientBalance));
+    assert_eq!(db.version(), before);
+    assert!(stream.try_next().is_none(), "no event published on abort");
+    let bal: i64 = db
+        .query("SELECT bal FROM accounts WHERE id = 1", (), |r| r.get(0))
+        .unwrap()
+        .rows[0];
+    assert_eq!(bal, 10, "transaction rolled back");
+
+    // Subsequent Ok commit succeeds normally and advances version by 1.
+    let committed = db
+        .try_write(|tx| {
+            tx.execute("UPDATE accounts SET bal = bal + 5 WHERE id = 1", [])
+                .unwrap();
+            Ok::<_, DomainError>(15i64)
+        })
+        .unwrap();
+    assert_eq!(committed, Ok((15, before + 1)));
+    let ev = next(&mut stream);
+    assert_eq!(ev.version, before + 1);
+    assert_eq!(ev.changes.len(), 1);
 }
