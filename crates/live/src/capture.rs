@@ -267,7 +267,7 @@ impl Capture {
                 values
                     .iter()
                     .zip(&table.pk_collations)
-                    .map(|(value, collation)| eq_key(value.as_ref(), collation))
+                    .map(|(value, collation)| eq_key(value.as_ref(), collation.builtin))
                     .collect(),
             )),
         };

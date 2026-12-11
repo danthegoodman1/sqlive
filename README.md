@@ -256,7 +256,7 @@ for event in db.changes_since(result.version)? {
 
 To index read sets yourself, first check `ReadSet::every_commit()`: when it is set,
 every commit intersects. Then read each table's `filter()` from `ReadSet::tables()`:
-either `Filter::All` or `Filter::AnyOf` conjunctions of
+`Filter::All`, `Filter::One`, or `Filter::AnyOf` (or call `Filter::conjunctions()`) of
 `Constraint { column, collation, condition }`. `Constraint::matches(row)` applies
 SQLite's comparison rules (storage class, collation, `NULL` handling) for you. An
 update counts when it changes a column the table's `columns()` list, or any column

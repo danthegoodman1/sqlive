@@ -30,20 +30,27 @@ use sqlite3_parser::{Bump, FallibleIterator};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+
+/// Lower and upper bounds of a [`Condition::Range`]. Each bound carries its
+/// value (never `NULL`) and whether it is inclusive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Range {
+    pub low: Option<(Value, bool)>,
+    pub high: Option<(Value, bool)>,
+}
 
 /// A condition on one column's value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Condition {
-    /// Equal to one of these values, none of them `NULL`.
-    OneOf(Vec<Value>),
+    /// Equal to a single non-`NULL` value.
+    Eq(Value),
+    /// Equal to one of these non-`NULL` values.
+    OneOf(Box<[Value]>),
     /// `IS value`: equal, with `NULL` matching `NULL`.
     Is(Value),
-    /// Above `low` and below `high`; each bound is inclusive when its flag
-    /// is set. Neither bound is `NULL`.
-    Range {
-        low: Option<(Value, bool)>,
-        high: Option<(Value, bool)>,
-    },
+    /// Above `low` and below `high`; boxed so small conditions stay compact.
+    Range(Box<Range>),
     IsNull,
     NotNull,
     /// No row satisfies the query's filter, as with `x = NULL` or `LIMIT 0`.
@@ -60,8 +67,8 @@ pub enum Condition {
 /// A condition on a named column, compared under `collation`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Constraint {
-    /// The column's name, in lowercase.
-    pub column: String,
+    /// The column's name, in lowercase, shared across results of the query.
+    pub column: Arc<str>,
     pub collation: Collation,
     pub condition: Condition,
 }
@@ -70,7 +77,7 @@ pub struct Constraint {
 /// result depends on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conjunction {
-    pub constraints: Vec<Constraint>,
+    pub constraints: Box<[Constraint]>,
 }
 
 /// The rows of a table a result depends on.
@@ -78,16 +85,19 @@ pub struct Conjunction {
 pub enum Filter {
     /// Any row.
     All,
+    /// Rows meeting one conjunction (the common single-occurrence case, stored
+    /// inline without a conjunction slice allocation).
+    One(Conjunction),
     /// Rows meeting at least one conjunction: one per occurrence of the
     /// table in the query.
-    AnyOf(Vec<Conjunction>),
+    AnyOf(Box<[Conjunction]>),
 }
 
 /// Orders a value within `ORDER BY` order.
 pub(crate) fn order_cmp(
     a: &Value,
     b: &Value,
-    collation: &Collation,
+    collation: Collation,
     descending: bool,
     nulls_first: bool,
 ) -> Ordering {
@@ -123,8 +133,11 @@ impl Constraint {
         if matches!(value, Value::Text(t) if t.contains('\u{FFFD}')) {
             return !matches!(self.condition, Condition::Never);
         }
-        let collation = &self.collation;
+        let collation = self.collation;
         match &self.condition {
+            Condition::Eq(target) => {
+                !matches!(value, Value::Null) && compare(value, target, collation).is_eq()
+            }
             Condition::OneOf(values) => {
                 !matches!(value, Value::Null)
                     && values.iter().any(|v| compare(value, v, collation).is_eq())
@@ -134,15 +147,15 @@ impl Constraint {
                 (Value::Null, _) | (_, Value::Null) => false,
                 _ => compare(value, target, collation).is_eq(),
             },
-            Condition::Range { low, high } => {
+            Condition::Range(range) => {
                 if matches!(value, Value::Null) {
                     return false;
                 }
-                let above = low.as_ref().is_none_or(|(bound, inclusive)| {
+                let above = range.low.as_ref().is_none_or(|(bound, inclusive)| {
                     let order = compare(value, bound, collation);
                     order.is_gt() || (*inclusive && order.is_eq())
                 });
-                let below = high.as_ref().is_none_or(|(bound, inclusive)| {
+                let below = range.high.as_ref().is_none_or(|(bound, inclusive)| {
                     let order = compare(value, bound, collation);
                     order.is_lt() || (*inclusive && order.is_eq())
                 });
@@ -177,24 +190,51 @@ impl Conjunction {
 }
 
 impl Filter {
-    /// Rows meeting any of `conjunctions`; any row when one of them is
-    /// empty.
-    pub(crate) fn any_of(mut conjunctions: Vec<Conjunction>) -> Filter {
-        if conjunctions.is_empty() || conjunctions.iter().any(|c| c.constraints.is_empty()) {
+    /// Rows meeting a single conjunction; any row when it is empty.
+    pub(crate) fn one(constraints: Vec<Constraint>) -> Filter {
+        if constraints.is_empty() {
             Filter::All
         } else {
-            // A read set outlives its query, so it keeps no spare room.
-            for conjunction in &mut conjunctions {
-                conjunction.constraints.shrink_to_fit();
-            }
-            conjunctions.shrink_to_fit();
-            Filter::AnyOf(conjunctions)
+            Filter::One(Conjunction {
+                constraints: constraints.into_boxed_slice(),
+            })
+        }
+    }
+
+    /// Rows meeting any of `conjunctions`; any row when one of them is
+    /// empty.
+    pub(crate) fn any_of(mut conjunctions: Vec<Vec<Constraint>>) -> Filter {
+        if conjunctions.is_empty() || conjunctions.iter().any(Vec::is_empty) {
+            Filter::All
+        } else if conjunctions.len() == 1 {
+            Filter::One(Conjunction {
+                constraints: conjunctions.pop().unwrap().into_boxed_slice(),
+            })
+        } else {
+            Filter::AnyOf(
+                conjunctions
+                    .into_iter()
+                    .map(|constraints| Conjunction {
+                        constraints: constraints.into_boxed_slice(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// The conjunctions this filter narrows to, or `None` for [`Filter::All`].
+    pub fn conjunctions(&self) -> Option<&[Conjunction]> {
+        match self {
+            Filter::All => None,
+            Filter::One(conjunction) => Some(std::slice::from_ref(conjunction)),
+            Filter::AnyOf(conjunctions) => Some(conjunctions),
         }
     }
 
     pub fn matches(&self, row: &Row) -> bool {
         match self {
             Filter::All => true,
+            Filter::One(conjunction) => conjunction.matches(row),
             Filter::AnyOf(conjunctions) => conjunctions.iter().any(|c| c.matches(row)),
         }
     }
@@ -203,9 +243,9 @@ impl Filter {
     /// conjunction holds a condition nothing meets, as `x = NULL` and
     /// `LIMIT 0` leave.
     pub(crate) fn admits_rows(&self) -> bool {
-        match self {
-            Filter::All => true,
-            Filter::AnyOf(conjunctions) => conjunctions.iter().any(|conjunction| {
+        match self.conjunctions() {
+            None => true,
+            Some(conjunctions) => conjunctions.iter().any(|conjunction| {
                 conjunction
                     .constraints
                     .iter()
@@ -217,12 +257,10 @@ impl Filter {
 
 impl fmt::Display for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Filter::All => f.write_str("TRUE"),
-            Filter::AnyOf(conjunctions) if conjunctions.len() == 1 => {
-                write!(f, "{}", conjunctions[0])
-            }
-            Filter::AnyOf(conjunctions) => {
+        match self.conjunctions() {
+            None => f.write_str("TRUE"),
+            Some([conjunction]) => write!(f, "{conjunction}"),
+            Some(conjunctions) => {
                 let parts: Vec<String> = conjunctions.iter().map(|c| format!("({c})")).collect();
                 f.write_str(&parts.join(" OR "))
             }
@@ -235,9 +273,10 @@ impl fmt::Display for Constraint {
         let column = &self.column;
         let collate = match self.collation {
             Collation::Binary => String::new(),
-            ref other => format!(" COLLATE {}", other.name()),
+            other => format!(" COLLATE {}", other.name()),
         };
         match &self.condition {
+            Condition::Eq(value) => write!(f, "{column}{collate} = {}", Sql(value)),
             Condition::OneOf(values) if values.len() == 1 => {
                 write!(f, "{column}{collate} = {}", Sql(&values[0]))
             }
@@ -246,16 +285,16 @@ impl fmt::Display for Constraint {
                 write!(f, "{column}{collate} IN ({})", list.join(", "))
             }
             Condition::Is(value) => write!(f, "{column}{collate} IS {}", Sql(value)),
-            Condition::Range { low, high } => {
+            Condition::Range(range) => {
                 let mut parts = Vec::new();
-                if let Some((v, inclusive)) = low {
+                if let Some((v, inclusive)) = &range.low {
                     parts.push(format!(
                         "{column}{collate} {} {}",
                         if *inclusive { ">=" } else { ">" },
                         Sql(v)
                     ));
                 }
-                if let Some((v, inclusive)) = high {
+                if let Some((v, inclusive)) = &range.high {
                     parts.push(format!(
                         "{column}{collate} {} {}",
                         if *inclusive { "<=" } else { "<" },
@@ -310,20 +349,28 @@ impl fmt::Display for Conjunction {
 /// A `LIMIT` window whose last row bounds the rows the result depends on.
 #[derive(Clone, Debug)]
 pub(crate) struct WindowPlan {
-    pub table: String,
-    pub column: String,
+    pub table: Arc<str>,
+    pub column: Arc<str>,
     pub collation: Collation,
     pub descending: bool,
     pub nulls_first: bool,
     pub limit: u64,
 }
 
+/// Per-table bound constraints, avoiding a `BTreeMap` in the common
+/// single-table case.
+#[derive(Debug, Default)]
+pub(crate) enum AnalyzedTables {
+    #[default]
+    Empty,
+    One(Arc<str>, Vec<Constraint>),
+    Many(BTreeMap<Arc<str>, Vec<Vec<Constraint>>>),
+}
+
 /// What the analysis found, with the query's parameters bound.
 #[derive(Debug, Default)]
 pub(crate) struct Analysis {
-    /// Per lowercase table name, a conjunction for each occurrence; tables
-    /// missing here are unconstrained.
-    pub tables: BTreeMap<String, Vec<Conjunction>>,
+    pub tables: AnalyzedTables,
     pub window: Option<WindowPlan>,
 }
 
@@ -332,10 +379,12 @@ pub(crate) struct Analysis {
 /// binds the plan each time the query runs.
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
-    /// Each table occurrence's lowercase name.
-    occurrences: Vec<String>,
+    /// Each table occurrence's lowercase name, shared across runs.
+    occurrences: Box<[Arc<str>]>,
+    /// Number of pending constraints per occurrence, for exact pre-sizing.
+    counts: Box<[usize]>,
     /// The conditions on the occurrences, in `WHERE` clause order.
-    pending: Vec<Pending>,
+    pending: Box<[Pending]>,
     window: Option<PendingWindow>,
 }
 
@@ -345,28 +394,44 @@ impl Plan {
     pub fn window_column(&self) -> Option<(&str, &str)> {
         self.window
             .as_ref()
-            .map(|window| (window.table.as_str(), window.column.as_str()))
+            .map(|window| (&*window.table, &*window.column))
     }
 
     /// The constraints for one run. `params` holds each parameter's value
     /// by index.
     pub fn bind(&self, params: &[Option<Value>], conn: &Connection) -> Analysis {
-        let mut conjunctions = vec![Conjunction::default(); self.occurrences.len()];
-        for pending in &self.pending {
-            if let Some(constraint) = pending.bind(params, conn) {
-                conjunctions[pending.occurrence]
-                    .constraints
-                    .push(constraint);
+        let window = self.window.as_ref().and_then(|window| window.bind(params));
+        let tables = match &*self.occurrences {
+            [] => AnalyzedTables::Empty,
+            [table] => {
+                let extra = usize::from(window.is_some());
+                let mut constraints = Vec::with_capacity(self.pending.len() + extra);
+                for pending in &self.pending {
+                    if let Some(constraint) = pending.bind(params, conn) {
+                        constraints.push(constraint);
+                    }
+                }
+                AnalyzedTables::One(table.clone(), constraints)
             }
-        }
-        let mut tables: BTreeMap<String, Vec<Conjunction>> = BTreeMap::new();
-        for (name, conjunction) in self.occurrences.iter().zip(conjunctions) {
-            tables.entry(name.clone()).or_default().push(conjunction);
-        }
-        Analysis {
-            tables,
-            window: self.window.as_ref().and_then(|window| window.bind(params)),
-        }
+            occurrences => {
+                let mut conjunctions: Vec<Vec<Constraint>> = self
+                    .counts
+                    .iter()
+                    .map(|&count| Vec::with_capacity(count))
+                    .collect();
+                for pending in &self.pending {
+                    if let Some(constraint) = pending.bind(params, conn) {
+                        conjunctions[pending.occurrence].push(constraint);
+                    }
+                }
+                let mut tables: BTreeMap<Arc<str>, Vec<Vec<Constraint>>> = BTreeMap::new();
+                for (name, constraints) in occurrences.iter().zip(conjunctions) {
+                    tables.entry(name.clone()).or_default().push(constraints);
+                }
+                AnalyzedTables::Many(tables)
+            }
+        };
+        Analysis { tables, window }
     }
 }
 
@@ -375,8 +440,8 @@ impl Plan {
 #[derive(Debug)]
 struct Pending {
     occurrence: usize,
-    /// The column's name, in lowercase.
-    column: String,
+    /// The column's name, in lowercase, shared across runs.
+    column: Arc<str>,
     collation: Collation,
     /// The column's affinity, which converts each constant.
     affinity: Affinity,
@@ -407,7 +472,7 @@ impl Pending {
                 let null = matches!(value, Value::Null);
                 match op {
                     Operator::Equals if null => Condition::Never,
-                    Operator::Equals => Condition::OneOf(vec![value]),
+                    Operator::Equals => Condition::Eq(value),
                     Operator::Is if null => Condition::IsNull,
                     Operator::Is => Condition::Is(value),
                     Operator::Less
@@ -418,22 +483,22 @@ impl Pending {
                     {
                         Condition::Never
                     }
-                    Operator::Less => Condition::Range {
+                    Operator::Less => Condition::Range(Box::new(Range {
                         low: None,
                         high: Some((value, false)),
-                    },
-                    Operator::LessEquals => Condition::Range {
+                    })),
+                    Operator::LessEquals => Condition::Range(Box::new(Range {
                         low: None,
                         high: Some((value, true)),
-                    },
-                    Operator::Greater => Condition::Range {
+                    })),
+                    Operator::Greater => Condition::Range(Box::new(Range {
                         low: Some((value, false)),
                         high: None,
-                    },
-                    Operator::GreaterEquals => Condition::Range {
+                    })),
+                    Operator::GreaterEquals => Condition::Range(Box::new(Range {
                         low: Some((value, true)),
                         high: None,
-                    },
+                    })),
                     _ => return None,
                 }
             }
@@ -445,10 +510,10 @@ impl Pending {
                         values.push(value);
                     }
                 }
-                if values.is_empty() {
-                    Condition::Never
-                } else {
-                    Condition::OneOf(values)
+                match values.len() {
+                    0 => Condition::Never,
+                    1 => Condition::Eq(values.pop().unwrap()),
+                    _ => Condition::OneOf(values.into_boxed_slice()),
                 }
             }
             Test::Between(low, high) => {
@@ -456,16 +521,16 @@ impl Pending {
                 if matches!(low, Value::Null) || matches!(high, Value::Null) {
                     Condition::Never
                 } else {
-                    Condition::Range {
+                    Condition::Range(Box::new(Range {
                         low: Some((low, true)),
                         high: Some((high, true)),
-                    }
+                    }))
                 }
             }
         };
         Some(Constraint {
             column: self.column.clone(),
-            collation: self.collation.clone(),
+            collation: self.collation,
             condition,
         })
     }
@@ -474,8 +539,8 @@ impl Pending {
 /// A window plan whose `LIMIT` and `OFFSET` are bound when the query runs.
 #[derive(Debug)]
 struct PendingWindow {
-    table: String,
-    column: String,
+    table: Arc<str>,
+    column: Arc<str>,
     collation: Collation,
     descending: bool,
     nulls_first: bool,
@@ -499,7 +564,7 @@ impl PendingWindow {
         Some(WindowPlan {
             table: self.table.clone(),
             column: self.column.clone(),
-            collation: self.collation.clone(),
+            collation: self.collation,
             descending: self.descending,
             nulls_first: self.nulls_first,
             limit,
@@ -820,8 +885,7 @@ impl Context<'_> {
     fn operand(&self, expr: &Expr<'_>) -> Option<Operand> {
         match expr {
             Expr::Collate(inner, name) => {
-                let collation = Collation::from_name(&unquote(name)?);
-                collation.is_builtin().then_some(())?;
+                let collation = Collation::from_name(&unquote(name)?)?;
                 match self.operand(inner)? {
                     Operand::Column {
                         occurrence,
@@ -898,14 +962,11 @@ impl Context<'_> {
         } else {
             column_collation.or(constant_collation)
         };
-        let collation = explicit.unwrap_or_else(|| info.collation.clone());
-        if !collation.is_builtin() {
-            return None;
-        }
+        let collation = explicit.or(info.collation)?;
         Some((
             Pending {
                 occurrence,
-                column: info.name.to_ascii_lowercase(),
+                column: Arc::from(info.name.to_ascii_lowercase()),
                 collation,
                 affinity: info.affinity,
                 test: Test::Fixed(Condition::Never),
@@ -926,7 +987,7 @@ impl Context<'_> {
         let info = &self.occurrences[occurrence].table.columns[column];
         Some(Pending {
             occurrence,
-            column: info.name.to_ascii_lowercase(),
+            column: Arc::from(info.name.to_ascii_lowercase()),
             collation: Collation::Binary,
             affinity: info.affinity,
             test: Test::Fixed(condition),
@@ -971,10 +1032,7 @@ impl Context<'_> {
                     return None;
                 };
                 let info = &self.occurrences[occurrence].table.columns[column];
-                let collation = lhs_collation.unwrap_or_else(|| info.collation.clone());
-                if !collation.is_builtin() {
-                    return None;
-                }
+                let collation = lhs_collation.or(info.collation)?;
                 let mut terms = Vec::with_capacity(list.len());
                 for item in list {
                     let Operand::Constant {
@@ -988,7 +1046,7 @@ impl Context<'_> {
                 }
                 Some(Pending {
                     occurrence,
-                    column: info.name.to_ascii_lowercase(),
+                    column: Arc::from(info.name.to_ascii_lowercase()),
                     collation,
                     affinity: info.affinity,
                     test: Test::OneOf(terms),
@@ -1314,13 +1372,18 @@ fn plan_select(
             .is_some_and(|terms| terms.iter().all(|term| is_plain_column(&term.expr))))
     .then(|| window_plan(select, columns, &context))
     .flatten();
+    let mut counts = vec![0usize; context.occurrences.len()];
+    for item in &pending {
+        counts[item.occurrence] += 1;
+    }
     Some(Plan {
         occurrences: context
             .occurrences
             .iter()
-            .map(|occurrence| occurrence.table.name.to_ascii_lowercase())
+            .map(|occurrence| Arc::from(occurrence.table.name.to_ascii_lowercase()))
             .collect(),
-        pending,
+        counts: counts.into_boxed_slice(),
+        pending: pending.into_boxed_slice(),
         window,
     })
 }
@@ -1364,10 +1427,7 @@ fn window_plan(
     };
     let table = context.occurrences[occurrence].table;
     let info = &table.columns[column];
-    let collation = collation.unwrap_or_else(|| info.collation.clone());
-    if !collation.is_builtin() {
-        return None;
-    }
+    let collation = collation.or(info.collation)?;
     let descending = first.order == Some(SortOrder::Desc);
     let nulls_first = match first.nulls {
         Some(NullsOrder::First) => true,
@@ -1375,8 +1435,8 @@ fn window_plan(
         None => !descending,
     };
     Some(PendingWindow {
-        table: table.name.to_ascii_lowercase(),
-        column: info.name.to_ascii_lowercase(),
+        table: Arc::from(table.name.to_ascii_lowercase()),
+        column: Arc::from(info.name.to_ascii_lowercase()),
         collation,
         descending,
         nulls_first,

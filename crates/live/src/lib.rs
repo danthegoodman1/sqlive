@@ -22,7 +22,7 @@ mod read_set;
 mod schema;
 
 pub use compare::{Affinity, Collation};
-pub use constraints::{Condition, Conjunction, Constraint, Filter};
+pub use constraints::{Condition, Conjunction, Constraint, Filter, Range};
 pub use db::{LiveDb, Options};
 pub use error::{Error, Result};
 pub use event::{CommitEvent, Op, Row, RowChange, Version};

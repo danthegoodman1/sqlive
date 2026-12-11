@@ -132,5 +132,123 @@ pub fn run() -> sqlive::Result<()> {
             affected / batches.len()
         );
     }
+
+    // Two-sided range subscriptions (`WHERE created_at BETWEEN ?1 AND ?2`):
+    // with an interval tree, inserting a new row past every historical window
+    // prunes the entire tree in O(log N) instead of scanning all N buckets.
+    db.write(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, body TEXT NOT NULL);
+             CREATE INDEX events_ts ON events (ts);",
+        )
+    })?;
+    let mut range_index = ReadSetIndex::new();
+    let mut range_sets: Vec<ReadSet> = Vec::with_capacity(SUBSCRIPTIONS as usize);
+    let started = Instant::now();
+    for subscription in 0..SUBSCRIPTIONS {
+        let low = i64::from(subscription) * 10;
+        let high = low + 9;
+        let read_set = db
+            .query(
+                "SELECT id, ts, body FROM events WHERE ts BETWEEN ?1 AND ?2",
+                [low, high],
+                |_| Ok(()),
+            )?
+            .read_set;
+        range_index.insert(subscription, read_set.clone());
+        range_sets.push(read_set);
+    }
+    let range_built = started.elapsed();
+
+    // Events past all ranges (0 affected) and events hitting 1 range.
+    let mut past_events: Vec<CommitEvent> = Vec::new();
+    let mut hit_events: Vec<CommitEvent> = Vec::new();
+    for i in 0..EVENTS {
+        let ((), v1) = db.write(|tx| {
+            tx.execute(
+                "INSERT INTO events (ts, body) VALUES (?1, 'past')",
+                [i64::from(SUBSCRIPTIONS) * 10 + 100 + i],
+            )
+            .map(|_| ())
+        })?;
+        past_events.push(
+            db.changes_since(v1 - 1)?
+                .try_next()
+                .expect("committed")?
+                .as_ref()
+                .clone(),
+        );
+        let ((), v2) = db.write(|tx| {
+            tx.execute(
+                "INSERT INTO events (ts, body) VALUES (?1, 'hit')",
+                [((i * 7919) % i64::from(SUBSCRIPTIONS)) * 10 + 5],
+            )
+            .map(|_| ())
+        })?;
+        hit_events.push(
+            db.changes_since(v2 - 1)?
+                .try_next()
+                .expect("committed")?
+                .as_ref()
+                .clone(),
+        );
+    }
+    let started = Instant::now();
+    let past_affected: usize = past_events
+        .iter()
+        .map(|event| range_index.affected(event).count())
+        .sum();
+    let past_elapsed = started.elapsed();
+    assert_eq!(past_affected, 0);
+
+    let started = Instant::now();
+    let hit_affected: usize = hit_events
+        .iter()
+        .map(|event| range_index.affected(event).count())
+        .sum();
+    let hit_elapsed = started.elapsed();
+    assert_eq!(hit_affected, hit_events.len());
+    assert_eq!(
+        range_sets
+            .iter()
+            .filter(|r| r.intersects(&hit_events[0]))
+            .count(),
+        1
+    );
+
+    // Re-insert churn: replacing every subscription in place with a shifted
+    // LIMIT window (same anchor `room = ?1`).
+    let mut fresh_sets: Vec<ReadSet> = Vec::with_capacity(SUBSCRIPTIONS as usize);
+    for subscription in 0..SUBSCRIPTIONS {
+        let room = i64::from(subscription) % ROOMS;
+        fresh_sets.push(db.query(QUERY, [room], |_| Ok(()))?.read_set);
+    }
+    let started = Instant::now();
+    for (subscription, rs) in fresh_sets.into_iter().enumerate() {
+        index.insert(subscription as u32, rs);
+    }
+    let reinsert_elapsed = started.elapsed();
+
+    println!(
+        "\n### Two-sided ranges ({SUBSCRIPTIONS} `BETWEEN` subscriptions, built in {range_built:.2?})\n"
+    );
+    println!("| Workload | Events per second | µs per event | Affected per event |");
+    println!("| --- | ---: | ---: | ---: |");
+    println!(
+        "| Row above all ranges | {:.0} | {:.2} | {} |",
+        per_second(past_events.len(), past_elapsed),
+        past_elapsed.as_secs_f64() * 1e6 / past_events.len() as f64,
+        past_affected / past_events.len()
+    );
+    println!(
+        "| Row inside 1 range | {:.0} | {:.2} | {} |",
+        per_second(hit_events.len(), hit_elapsed),
+        hit_elapsed.as_secs_f64() * 1e6 / hit_events.len() as f64,
+        hit_affected / hit_events.len()
+    );
+    println!(
+        "\nIn-place re-insert of {SUBSCRIPTIONS} subscriptions (same anchor): {reinsert_elapsed:.2?} ({:.0} inserts/s)",
+        per_second(SUBSCRIPTIONS as usize, reinsert_elapsed)
+    );
     Ok(())
 }

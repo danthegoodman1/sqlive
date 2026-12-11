@@ -16,10 +16,28 @@ use std::sync::Arc;
 pub struct ReadSet {
     version: Version,
     /// In order of their lowercase names.
-    tables: Box<[TableRead]>,
+    tables: Tables,
     /// The query reads something that changes without row events, so every
     /// commit counts.
     every_commit: bool,
+}
+
+/// Inline storage for the common single-table query without a slice allocation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Tables {
+    Empty,
+    One(TableRead),
+    Many(Box<[TableRead]>),
+}
+
+impl Tables {
+    pub(crate) fn as_slice(&self) -> &[TableRead] {
+        match self {
+            Tables::Empty => &[],
+            Tables::One(table) => std::slice::from_ref(table),
+            Tables::Many(tables) => tables,
+        }
+    }
 }
 
 /// One table a query reads.
@@ -36,7 +54,7 @@ pub struct TableRead {
 pub(crate) struct ColumnsRead {
     name: String,
     /// The name in lowercase, which orders a read set's tables.
-    key: String,
+    key: Arc<str>,
     /// Lowercase names of the columns read, in order.
     columns: Box<[String]>,
     /// An update to any column counts, as when a `USING` join reads
@@ -94,7 +112,7 @@ impl Recorded {
 
     pub(crate) fn finish(self) -> Arc<ColumnsRead> {
         Arc::new(ColumnsRead {
-            key: self.name.to_ascii_lowercase(),
+            key: Arc::from(self.name.to_ascii_lowercase()),
             name: self.name,
             columns: self.columns.into_iter().collect(),
             every_column: self.every_column,
@@ -106,6 +124,10 @@ impl Recorded {
 impl ColumnsRead {
     /// The table's name in lowercase.
     pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn key_arc(&self) -> &Arc<str> {
         &self.key
     }
 }
@@ -120,6 +142,11 @@ impl TableRead {
             filter
         };
         TableRead { columns, filter }
+    }
+
+    /// The table's lowercase name, shared across results of the query.
+    pub(crate) fn key_arc(&self) -> &Arc<str> {
+        self.columns.key_arc()
     }
 
     /// The table's name, as SQLite spells it.
@@ -200,14 +227,15 @@ impl ReadSet {
     /// A read set of `tables`, which come in order of their lowercase
     /// names. `every_commit` is set when the query reads something besides
     /// them that changes without row events.
-    pub(crate) fn new(version: Version, tables: Box<[TableRead]>, every_commit: bool) -> ReadSet {
+    pub(crate) fn new(version: Version, tables: Tables, every_commit: bool) -> ReadSet {
+        let slice = tables.as_slice();
         debug_assert!(
-            tables
+            slice
                 .windows(2)
                 .all(|pair| pair[0].columns.key < pair[1].columns.key)
         );
         let every_commit = every_commit
-            || tables
+            || slice
                 .iter()
                 .any(|table| changes_without_events(&table.columns.key));
         ReadSet {
@@ -230,15 +258,23 @@ impl ReadSet {
     }
 
     pub fn tables(&self) -> impl Iterator<Item = &TableRead> {
-        self.tables.iter()
+        self.tables.as_slice().iter()
     }
 
     /// The table named `name`, matched without regard to ASCII case.
     fn table(&self, name: &str) -> Option<&TableRead> {
-        self.tables
-            .binary_search_by(|table| cmp_ignoring_case(&table.columns.key, name))
-            .ok()
-            .map(|i| &self.tables[i])
+        match &self.tables {
+            Tables::Empty => None,
+            Tables::One(table) => table
+                .columns
+                .key
+                .eq_ignore_ascii_case(name)
+                .then_some(table),
+            Tables::Many(tables) => tables
+                .binary_search_by(|table| cmp_ignoring_case(&table.columns.key, name))
+                .ok()
+                .map(|i| &tables[i]),
+        }
     }
 
     /// Whether `event` may have changed the query's result. False for an
@@ -283,7 +319,7 @@ impl ReadSet {
 
 impl fmt::Display for ReadSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, table) in self.tables.iter().enumerate() {
+        for (i, table) in self.tables.as_slice().iter().enumerate() {
             if i > 0 {
                 f.write_str("; ")?;
             }
@@ -293,7 +329,7 @@ impl fmt::Display for ReadSet {
                 let columns: Vec<&str> = table.columns().collect();
                 write!(f, "{}[{}]", table.name(), columns.join(", "))?;
             }
-            if let Filter::AnyOf(_) = table.filter {
+            if !matches!(table.filter, Filter::All) {
                 write!(f, " where {}", table.filter)?;
             }
         }

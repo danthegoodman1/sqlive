@@ -86,14 +86,14 @@ MUTANTS = [
           "if let PreUpdateCase::Delete(old) = case { if old.get_query_depth() > 0 { return; } } "
           "let Some(info) = schema.table(table).cloned() else {")],
     ),
-        (
+    (
         "primary keys compare without their collation",
-        [(CAPTURE, ".map(|(value, collation)| eq_key(value.as_ref(), collation))",
-          ".map(|(value, _)| eq_key(value.as_ref(), &crate::compare::Collation::Binary))")],
+        [(CAPTURE, ".map(|(value, collation)| eq_key(value.as_ref(), collation.builtin))",
+          ".map(|(value, _)| eq_key(value.as_ref(), crate::compare::Collation::Binary))")],
     ),
     (
         "read-back ignores the key's collation",
-        [(SCHEMA, "quote(collation.name())", 'quote("BINARY")')],
+        [(SCHEMA, "quote(&collation.name)", 'quote("BINARY")')],
     ),
     (
         "shadow tables are left out of the schema",
@@ -228,7 +228,8 @@ MUTANTS = [
     ),
     (
         "RTRIM trims nothing",
-        [(COMPARE, "text[..end].to_vec()", "text.to_vec()")],
+        [(COMPARE, "fn trim_spaces(text: &[u8]) -> &[u8] { let end = text.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1); &text[..end] }",
+          "fn trim_spaces(text: &[u8]) -> &[u8] { text }")],
     ),
     (
         "integers and reals compare inexactly",
@@ -282,7 +283,7 @@ MUTANTS = [
     (
         "index equality keys skip NOCASE folding",
         [(INDEX, "self.equal.get(&eq_key(ValueRef::from(value), collation))",
-          "self.equal.get(&eq_key(ValueRef::from(value), &Collation::Binary))")],
+          "self.equal.get(&eq_key(ValueRef::from(value), Collation::Binary))")],
     ),
     (
         "index lower bounds are exclusive",
@@ -290,12 +291,13 @@ MUTANTS = [
     ),
     (
         "insert keeps the read set it replaces",
-        [(INDEX, "self.remove(&key); if read_set.every_commit() {",
-          "if self.entries.contains_key(&key) { return; } if read_set.every_commit() {")],
+        [(INDEX, "if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");",
+          "if self.by_key.contains_key(&key) { return; } if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");")],
     ),
     (
         "a row without an indexed column finds nothing",
-        [(INDEX, "found.extend(self.equal.values().flatten());", "return;")],
+        [(INDEX, "let Some(value) = value else { for bucket in self.equal.values() { bucket.extend_into(found); } for bucket in self.from.values() { bucket.extend_into(found); } for bucket in self.upto.values() { bucket.extend_into(found); } self.intervals.extend_all(found); found.extend(&self.null); return; };",
+          "let Some(value) = value else { return; };")],
     ),
     (
         "a window with NULLs first misses NULL rows",
@@ -530,13 +532,13 @@ MUTANTS = [
     # Phase 13
     (
         "the index accepts a candidate without checking its change",
-        [(INDEX, "&& self.predates(key, event) && self.entries[key].read_set.affected_by(change) {",
-          "&& self.predates(key, event) {")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.version() < event.version {")],
     ),
     (
         "the index checks a candidate against an event's first change alone",
-        [(INDEX, "&& self.predates(key, event) && self.entries[key].read_set.affected_by(change) {",
-          "&& self.predates(key, event) && self.entries[key].read_set.affected_by(&event.changes[0]) {")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.version() < event.version && read_set.affected_by(&event.changes[0]) {")],
     ),
     (
         "keys that read a whole table check only an event's first change to it",
@@ -545,11 +547,8 @@ MUTANTS = [
     ),
     (
         "the index finds read sets that already reflect an event",
-        [(INDEX, "self.entries[key].read_set.version() < event.version }", "true }")],
-    ),
-    (
-        "read sets keep their constraints' spare room",
-        [(CONSTRAINTS, "for conjunction in &mut conjunctions { conjunction.constraints.shrink_to_fit(); } conjunctions.shrink_to_fit();", "")],
+        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
+          "if read_set.affected_by(change) {")],
     ),
     # Phase 14
     (
@@ -588,7 +587,8 @@ MUTANTS = [
     ),
     (
         "a whole table reaches only the index keys that read every row",
-        [(INDEX, "self.whole.iter().chain(columns)", "self.whole.iter().chain(columns.take(0))")],
+        [(INDEX, "for &id in &self.whole { f(id); } for column in self.columns.values() {",
+          "for &id in &self.whole { f(id); } for column in self.columns.values().take(0) {")],
     ),
     # Phase 15
     (
@@ -722,6 +722,32 @@ MUTANTS = [
     (
         "node: subscription shares caller byte-array params",
         [(NODE_JS, "params = params.map(cloneParam)", "params = [...params]")],
+    ),
+    # Review Phase 3
+    (
+        "NOCASE compare skips folding",
+        [(COMPARE, "Collation::NoCase => a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase)),",
+          "Collation::NoCase => a.cmp(b),")],
+    ),
+    (
+        "interval tree misses equal upper bound",
+        [(INDEX, "if self.max_high < *value { return; }", "if self.max_high <= *value { return; }")],
+    ),
+    (
+        "interval tree skips right subtree when low equals value",
+        [(INDEX, "if self.low <= *value {", "if self.low < *value {")],
+    ),
+    (
+        "interval tree omits intervals on missing column",
+        [(INDEX, "self.intervals.extend_all(found);", "")],
+    ),
+    (
+        "in-place re-insert ignores changed anchor",
+        [(INDEX, "if same_places(&slot.read_set, &read_set) {", "if true {")],
+    ),
+    (
+        "bucket downgrade loses remaining key",
+        [(INDEX, "*self = Bucket::One(only); false", "true")],
     ),
 ]
 

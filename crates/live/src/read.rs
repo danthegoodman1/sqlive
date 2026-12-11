@@ -2,14 +2,16 @@
 //! the read set records.
 
 use crate::capture::owned;
-use crate::constraints::{self, Analysis, Condition, Constraint, Filter, Parameters, Plan};
+use crate::constraints::{
+    self, Analysis, AnalyzedTables, Condition, Constraint, Filter, Parameters, Plan,
+};
 use crate::db::{LiveDb, open_connection};
 use crate::deps::{self, Slot};
 use crate::error::{Error, Result};
 use crate::event::Version;
 use crate::hash::{ResultHash, RowHasher};
 use crate::params::{ParamValues, QueryParams};
-use crate::read_set::{ColumnsRead, ReadSet, TableRead};
+use crate::read_set::{ColumnsRead, ReadSet, TableRead, Tables};
 use crate::schema::Schema;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Statement};
@@ -458,16 +460,9 @@ impl Drop for Snapshot<'_> {
 /// its constraints allow. A `LIMIT` window also bounds the rows at
 /// `boundary`, the sort key of the row that filled it, if one did; a
 /// `LIMIT 0` result depends on no rows at all.
-fn constrain(
-    reads: &[Arc<ColumnsRead>],
-    analysis: Analysis,
-    boundary: Option<Value>,
-) -> Box<[TableRead]> {
+fn constrain(reads: &[Arc<ColumnsRead>], analysis: Analysis, boundary: Option<Value>) -> Tables {
     let mut tables = analysis.tables;
-    if let Some(plan) = analysis.window
-        && let Some(conjunctions) = tables.get_mut(&plan.table)
-        && let [conjunction] = conjunctions.as_mut_slice()
-    {
+    if let Some(plan) = analysis.window {
         let condition = match boundary {
             _ if plan.limit == 0 => Some(Condition::Never),
             // Text that converted lossily cannot bound the window exactly,
@@ -482,22 +477,64 @@ fn constrain(
             None => None,
         };
         if let Some(condition) = condition {
-            conjunction.constraints.push(Constraint {
+            let constraint = Constraint {
                 column: plan.column,
                 collation: plan.collation,
                 condition,
-            });
+            };
+            match &mut tables {
+                AnalyzedTables::One(table, constraints) if *table == plan.table => {
+                    constraints.push(constraint);
+                }
+                AnalyzedTables::Many(map) => {
+                    if let Some(conjunctions) = map.get_mut(&plan.table)
+                        && let [constraints] = conjunctions.as_mut_slice()
+                    {
+                        constraints.push(constraint);
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    reads
-        .iter()
-        .map(|read| {
-            let filter = tables
-                .remove(read.key())
-                .map_or(Filter::All, Filter::any_of);
-            TableRead::new(read.clone(), filter)
-        })
-        .collect()
+    match reads {
+        [] => Tables::Empty,
+        [read] => {
+            let filter = match tables {
+                AnalyzedTables::One(table, constraints) if &*table == read.key() => {
+                    Filter::one(constraints)
+                }
+                AnalyzedTables::Many(mut map) => {
+                    map.remove(read.key()).map_or(Filter::All, Filter::any_of)
+                }
+                _ => Filter::All,
+            };
+            Tables::One(TableRead::new(read.clone(), filter))
+        }
+        reads => {
+            let (mut single, mut many) = match tables {
+                AnalyzedTables::One(table, constraints) => (Some((table, constraints)), None),
+                AnalyzedTables::Many(map) => (None, Some(map)),
+                AnalyzedTables::Empty => (None, None),
+            };
+            let out: Box<[TableRead]> = reads
+                .iter()
+                .map(|read| {
+                    let filter = if let Some((table, _)) = &single
+                        && &**table == read.key()
+                    {
+                        Filter::one(single.take().unwrap().1)
+                    } else if let Some(map) = &mut many {
+                        map.remove(read.key()).map_or(Filter::All, Filter::any_of)
+                    } else {
+                        Filter::All
+                    };
+                    TableRead::new(read.clone(), filter)
+                })
+                .collect();
+            Tables::Many(out)
+        }
+    }
 }
 
 /// Binds every parameter `values` holds; a statement starts each run with

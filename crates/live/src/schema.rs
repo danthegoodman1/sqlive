@@ -16,8 +16,17 @@ pub(crate) struct Column {
     /// False for a `VIRTUAL` generated column.
     pub stored: bool,
     pub affinity: Affinity,
-    /// The collation the column compares with by default.
-    pub collation: Collation,
+    /// The built-in collation the column compares with by default, or `None`
+    /// for a custom collation SqLive leaves unconstrained.
+    pub collation: Option<Collation>,
+}
+
+/// The collation of a `WITHOUT ROWID` primary-key column: its built-in
+/// sequence when known, plus its SQL name for read-back queries.
+#[derive(Debug)]
+pub(crate) struct KeyCollation {
+    pub builtin: Collation,
+    pub name: String,
 }
 
 #[derive(Debug)]
@@ -36,7 +45,7 @@ pub(crate) struct Table {
     pub pk: Vec<usize>,
     /// The collation each primary-key column compares with in the key,
     /// which `PRIMARY KEY (c COLLATE ...)` can set apart from the column's.
-    pub pk_collations: Vec<Collation>,
+    pub pk_collations: Vec<KeyCollation>,
     pub without_rowid: bool,
     /// A name for the rowid that no column shadows.
     pub rowid_name: Option<&'static str>,
@@ -123,11 +132,8 @@ fn load_table(
             .column_metadata(Some("main"), name, column.as_str())
             .ok()
             .and_then(|(_, collation, ..)| {
-                collation.map(|c| Collation::from_name(&c.to_string_lossy()))
-            })
-            // A collation SqLive cannot name keeps constraints off the
-            // column.
-            .unwrap_or_else(|| Collation::Other(String::new()));
+                collation.and_then(|c| Collation::from_name(&c.to_string_lossy()))
+            });
         columns.push(Column {
             affinity: Affinity::from_declared(&declared, strict),
             collation,
@@ -168,7 +174,7 @@ fn load_table(
                     "{} = ?{} COLLATE {}",
                     quote(&columns[cid].name),
                     i + 1,
-                    quote(collation.name())
+                    quote(&collation.name)
                 )
             })
             .collect::<Vec<_>>()
@@ -205,7 +211,7 @@ fn key_collations(
     conn: &Connection,
     table: &str,
     pk: &[usize],
-) -> rusqlite::Result<Vec<Collation>> {
+) -> rusqlite::Result<Vec<KeyCollation>> {
     let index: String = conn.query_row(
         "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'",
         [table],
@@ -219,10 +225,16 @@ fn key_collations(
     Ok(pk
         .iter()
         .map(|&cid| {
-            keyed
-                .iter()
-                .find(|(c, _)| *c as usize == cid)
-                .map_or(Collation::Binary, |(_, name)| Collation::from_name(name))
+            keyed.iter().find(|(c, _)| *c as usize == cid).map_or_else(
+                || KeyCollation {
+                    builtin: Collation::Binary,
+                    name: "BINARY".to_owned(),
+                },
+                |(_, name)| KeyCollation {
+                    builtin: Collation::from_name(name).unwrap_or(Collation::Binary),
+                    name: name.clone(),
+                },
+            )
         })
         .collect())
 }
