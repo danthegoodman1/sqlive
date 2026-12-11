@@ -45,6 +45,7 @@ NODE_ROWS = "crates/node/src/rows.rs"
 NODE_DB = "crates/node/src/db.rs"
 NODE_EVENTS = "crates/node/src/events.rs"
 NODE_QUERY = "crates/node/src/query.rs"
+NODE_READ_SET = "crates/node/src/read_set.rs"
 NODE_JS = "crates/node/index.js"
 
 STEP_TIMEOUT = 900
@@ -622,8 +623,8 @@ MUTANTS = [
     ),
     (
         "node: a kept transaction reaches into a later write",
-        [(NODE_DB, "if job == 0 || self.slot.job.load(Ordering::Acquire) != job || tx.is_null() {",
-          "if job == 0 || tx.is_null() {")],
+        [(NODE_DB, "if job == 0 || self.slot.job.load(Ordering::Acquire) != job {",
+          "if job == 0 {")],
     ),
     (
         "node: a failed callback reports success to the writer",
@@ -631,8 +632,8 @@ MUTANTS = [
     ),
     (
         "node: an asynchronous write wakes no stream",
-        [(NODE_JS, "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.notify()\n    if (this.failed)",
-          "this.hub.seen = Math.max(this.hub.seen, payload)\n    if (this.failed)")],
+        [(NODE_JS, "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.endJob()\n    if (this.failed)",
+          "this.hub.seen = Math.max(this.hub.seen, payload)\n    this.hub.pending--\n    if (this.failed)")],
     ),
     (
         "node: subscriptions skip the first key an event affects",
@@ -663,7 +664,7 @@ MUTANTS = [
     ),
     (
         "node: a typed array binds one byte per element",
-        [(NODE_VALUES, "return Ok(Some(copy(data, byte_length as usize)));", "return Ok(Some(copy(data, len)));")],
+        [(NODE_VALUES, "let byte_length = len.checked_mul(elem_bytes)", "let byte_length = len.checked_mul(1)")],
     ),
     (
         "node: a vacuum may run inside a write",
@@ -698,6 +699,29 @@ MUTANTS = [
     (
         "writable_schema pragma is allowed in writes",
         [(DB, '"query_only", "writable_schema",', '"query_only", "unused_pragma",')],
+    ),
+    # Review Phase 2
+    (
+        "node: close ends streams before queued writes commit",
+        [(NODE_JS, "close() {\n    this.closing = true\n    if (this.pending === 0) {\n      this.closed = true\n      this.notify()\n    }\n  }",
+          "close() {\n    this.closed = true\n    this.notify()\n  }")],
+    ),
+    (
+        "node: ReadSetIndex splits -0 and +0 keys",
+        [(NODE_READ_SET, "if number == 0.0 { Key::Number(0.0) }", "if false && number == 0.0 { Key::Number(0.0) }")],
+    ),
+    (
+        "node: subscription query skips waking streams on catch-up",
+        [(NODE_JS, "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    this.#hub.read(result.version)\n    return result",
+          "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    return result")],
+    ),
+    (
+        "node: writeSync allows nested async writes",
+        [(NODE_JS, "const result = writing.run(active, fn, tx)", "const result = fn(tx)")],
+    ),
+    (
+        "node: subscription shares caller byte-array params",
+        [(NODE_JS, "params = params.map(cloneParam)", "params = [...params]")],
     ),
 ]
 

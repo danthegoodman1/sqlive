@@ -64,6 +64,34 @@ test('a typed array binds exactly its own bytes', async (t) => {
   assert.deepEqual(rows.map((row) => row.n), arrays.map((array) => array.byteLength))
 })
 
+test('a typed array with a shadowed byteLength binds only its true bytes', async (t) => {
+  const { db } = await withTable(t)
+  const arr = new Uint8Array([1, 2, 3, 4])
+  Object.defineProperty(arr, 'byteLength', { value: 1024 * 1024 })
+  await db.write((tx) => tx.run('INSERT INTO v VALUES (1, ?)', [arr]))
+  const { rows } = db.query('SELECT x FROM v WHERE id = 1')
+  assert.deepEqual(rows[0].x, Buffer.from([1, 2, 3, 4]))
+})
+
+test('non-plain objects are rejected as parameter containers', async (t) => {
+  const { db } = await withTable(t)
+  for (const bad of [new Uint8Array([1]), new ArrayBuffer(4), new Date(), new Map(), new Set(), /x/]) {
+    assert.throws(() => db.query('SELECT 1', bad), { name: 'TypeError' })
+  }
+})
+
+test('write and vacuum inside writeSync reject with ERR_SQLIVE_WRITE_PENDING', async (t) => {
+  const { db } = await withTable(t)
+  let nestedWrite
+  let nestedVacuum
+  db.writeSync(() => {
+    nestedWrite = db.write(() => {})
+    nestedVacuum = db.vacuum()
+  })
+  await assert.rejects(nestedWrite, { code: 'ERR_SQLIVE_WRITE_PENDING' })
+  await assert.rejects(nestedVacuum, { code: 'ERR_SQLIVE_WRITE_PENDING' })
+})
+
 test('text across many chunks comes back whole', async (t) => {
   const { db } = await withTable(t)
   // Long and non-ASCII values, past the 4,096 UTF-16 units one chunk holds.

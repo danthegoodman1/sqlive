@@ -155,6 +155,26 @@ pub(crate) unsafe fn get_string(env: sys::napi_env, value: sys::napi_value) -> R
     Ok(unsafe { String::from_utf8_unchecked(bytes) })
 }
 
+/// Byte width of each element for a Node-API typed-array kind.
+fn typed_array_element_bytes(kind: sys::napi_typedarray_type) -> Option<usize> {
+    Some(match kind {
+        sys::TypedarrayType::int8_array
+        | sys::TypedarrayType::uint8_array
+        | sys::TypedarrayType::uint8_clamped_array => 1,
+        sys::TypedarrayType::int16_array
+        | sys::TypedarrayType::uint16_array
+        // `napi_float16_array` (added in Node 24) has discriminant 11.
+        | 11 => 2,
+        sys::TypedarrayType::int32_array
+        | sys::TypedarrayType::uint32_array
+        | sys::TypedarrayType::float32_array => 4,
+        sys::TypedarrayType::float64_array
+        | sys::TypedarrayType::bigint64_array
+        | sys::TypedarrayType::biguint64_array => 8,
+        _ => return None,
+    })
+}
+
 /// The bytes of a `Buffer`, typed array, `DataView` or `ArrayBuffer`, or
 /// `None` for any other object.
 unsafe fn bytes_of(env: sys::napi_env, value: sys::napi_value) -> Result<Option<Vec<u8>>> {
@@ -176,18 +196,31 @@ unsafe fn bytes_of(env: sys::napi_env, value: sys::napi_value) -> Result<Option<
                 &mut buffer,
                 &mut offset,
             ))?;
-            // `len` counts elements. The array's own `byteLength` covers
-            // every element type, those Node-API has no name for included.
-            let mut bytes = ptr::null_mut();
-            check(sys::napi_get_named_property(
+            let elem_bytes = typed_array_element_bytes(kind).ok_or_else(|| {
+                type_error(format!("unsupported typed array element kind {kind}"))
+            })?;
+            let byte_length = len
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| Fail::Range("typed array byte length overflow".to_owned()))?;
+            // Validate against the backing ArrayBuffer's true byte length
+            // rather than reading user-shadowable JS properties.
+            let mut buf_data: *mut std::ffi::c_void = ptr::null_mut();
+            let mut buf_len = 0usize;
+            check(sys::napi_get_arraybuffer_info(
                 env,
-                value,
-                c"byteLength".as_ptr(),
-                &mut bytes,
+                buffer,
+                &mut buf_data,
+                &mut buf_len,
             ))?;
-            let mut byte_length = 0f64;
-            check(sys::napi_get_value_double(env, bytes, &mut byte_length))?;
-            return Ok(Some(copy(data, byte_length as usize)));
+            if buf_len
+                .checked_sub(offset)
+                .is_none_or(|avail| byte_length > avail)
+            {
+                return Err(Fail::Range(
+                    "typed array view extends past its backing ArrayBuffer".to_owned(),
+                ));
+            }
+            return Ok(Some(copy(data, byte_length)));
         }
         check(sys::napi_is_dataview(env, value, &mut is))?;
         if is {
@@ -316,6 +349,21 @@ pub(crate) unsafe fn params(
                 positional,
                 named: Vec::new(),
             });
+        }
+        // Reject built-in non-parameter object containers (byte buffers, Date).
+        for check_fn in [
+            sys::napi_is_typedarray,
+            sys::napi_is_arraybuffer,
+            sys::napi_is_dataview,
+            sys::napi_is_date,
+        ] {
+            let mut disallowed = false;
+            check(check_fn(env, value, &mut disallowed))?;
+            if disallowed {
+                return Err(type_error(
+                    "parameters must be an array of positional values or an object of named ones",
+                ));
+            }
         }
         let mut keys = ptr::null_mut();
         check(sys::napi_get_all_property_names(

@@ -134,16 +134,30 @@ pub fn read_set_display(env: &Env, read_set: Unknown<'_>) -> napi::Result<String
 }
 
 /// A key a `ReadSetIndex` stores a read set under: a number or a string.
+/// Numeric keys are normalized to JavaScript's SameValueZero semantics
+/// (`-0` equals `+0`, and all `NaN` payloads compare equal).
 #[derive(Clone, Debug)]
 pub(crate) enum Key {
     Number(f64),
     Text(String),
 }
 
+impl Key {
+    pub(crate) fn number(number: f64) -> Key {
+        if number == 0.0 {
+            Key::Number(0.0)
+        } else if number.is_nan() {
+            Key::Number(f64::NAN)
+        } else {
+            Key::Number(number)
+        }
+    }
+}
+
 impl From<Either<f64, String>> for Key {
     fn from(key: Either<f64, String>) -> Key {
         match key {
-            Either::A(number) => Key::Number(number),
+            Either::A(number) => Key::number(number),
             Either::B(text) => Key::Text(text),
         }
     }

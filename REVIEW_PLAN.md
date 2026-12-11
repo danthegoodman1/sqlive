@@ -110,12 +110,12 @@ Status ledger:
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 2A: Fix TypedArray `byteLength` heap over-read UB (`crates/node/src/values.rs:165-191`) | Missing: code change and shadowed-`byteLength` regression test. |
-| Incomplete | Work | 2B: Fix `Slot` acquire/release load ordering (`crates/node/src/db.rs:408-420`) | Missing: code change loading `job` before `tx`. |
-| Incomplete | Work | 2C: Defer `Hub.close()` until queued writes drain, add `hub.read` in `Live.#query`, cap `scratch` (`crates/node/index.js`) | Missing: code change and tests for close-with-queued-writes, external catch-up wakeup, and scratch cap. |
-| Incomplete | Work | 2D: Fix `-0`/`+0` index keys, `writeSync` ALS scope, non-plain `params`, deep-copied byte params, `SubscriptionResult` shape | Missing: code changes across `read_set.rs`, `values.rs`, `index.js` and regression tests. |
-| Incomplete | Test | 2E: Node tests and `scripts/mutants` entries for 2A–2D | Missing: new test cases in `crates/node/test/` and caught mutants in `scripts/mutants`. |
-| Incomplete | Gate | Phase 2 gate (`npm test`, `tsc --noEmit`, `scripts/mutants --layers node`) | Missing: clean test, typecheck, and mutant runs. |
+| Complete | Work | 2A: Fix TypedArray `byteLength` heap over-read UB (`crates/node/src/values.rs:165-191`) | `typed_array_element_bytes` + `napi_get_arraybuffer_info` bounds check in `crates/node/src/values.rs`; `a typed array with a shadowed byteLength binds only its true bytes` in `crates/node/test/basics.test.mjs`. |
+| Complete | Work | 2B: Fix `Slot` acquire/release load ordering (`crates/node/src/db.rs:408-420`) | `NativeDb::tx` loads `slot.job` (`Acquire`) before `slot.tx` (`Acquire`) in `crates/node/src/db.rs`. |
+| Complete | Work | 2C: Defer `Hub.close()` until queued writes drain, add `hub.read` in `Live.#query`, cap `scratch` (`crates/node/index.js`) | `Hub.beginJob`/`endJob`, `Live.#query` `this.#hub.read(result.version)`, `MAX_SCRATCH = 1 << 20` in `crates/node/index.js`; tests `closing while writes are queued delivers their events before ending streams` and `a subscription query that sees a newer version wakes waiting streams` in `crates/node/test/changes.test.mjs`. |
+| Complete | Work | 2D: Fix `-0`/`+0` index keys, `writeSync` ALS scope, non-plain `params`, deep-copied byte params, `SubscriptionResult` shape | `Key::number` in `crates/node/src/read_set.rs`, `checkParams`/`cloneParam`/`writing.run` in `crates/node/index.js`, non-plain checks in `crates/node/src/values.rs`; tests in `crates/node/test/{basics,changes}.test.mjs`. |
+| Complete | Test | 2E: Node tests and `scripts/mutants` entries for 2A–2D | 7 new tests in `crates/node/test/{basics,changes}.test.mjs` (46 total pass); `scripts/mutants --layers node` 8 of 8 caught. |
+| Complete | Gate | Phase 2 gate (`npm test`, `tsc --noEmit`, `scripts/mutants --layers node`) | `cargo clippy --workspace --all-targets -- -D warnings`, `npm test` (46/46 pass), `npx tsc --noEmit` clean, `scripts/mutants --layers node` (8/8 caught). |
 
 ---
 

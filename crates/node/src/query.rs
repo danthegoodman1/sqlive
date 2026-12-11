@@ -113,7 +113,7 @@ pub(crate) unsafe fn result_array(
         let [buffer, chunks, key, blobs] = rows.finish(env, scratch, extra)?;
         let read_set = match into {
             Some((index, key)) => {
-                index.inner.insert(Key::Number(key), result.read_set);
+                index.inner.insert(Key::number(key), result.read_set);
                 crate::values::undefined(env)?
             }
             None => read_set::to_js(env, result.read_set)?,

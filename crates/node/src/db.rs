@@ -406,8 +406,18 @@ impl NativeDb {
 
     /// The open transaction of write `job`, as its callback sees it.
     fn tx(&self, job: u32) -> Result<&Transaction<'static>> {
+        // Load `job` (Acquire) before `tx` (Acquire) to pair with `Slot::open`
+        // storing `tx` then `job` (Release) and `Slot::close` clearing `job`
+        // before `tx`.
+        if job == 0 || self.slot.job.load(Ordering::Acquire) != job {
+            return Err(Fail::State(
+                c"ERR_SQLIVE_TRANSACTION_ENDED",
+                "this transaction has ended; use the tx its write passed to the callback"
+                    .to_owned(),
+            ));
+        }
         let tx = self.slot.tx.load(Ordering::Acquire);
-        if job == 0 || self.slot.job.load(Ordering::Acquire) != job || tx.is_null() {
+        if tx.is_null() {
             return Err(Fail::State(
                 c"ERR_SQLIVE_TRANSACTION_ENDED",
                 "this transaction has ended; use the tx its write passed to the callback"
@@ -415,7 +425,7 @@ impl NativeDb {
             ));
         }
         // SAFETY: the writer that opened the transaction waits until the
-        // callback finishes, and `close` clears the pointer first.
+        // callback finishes, and `close` clears `job` before clearing `tx`.
         Ok(unsafe { &*tx.cast::<Transaction<'static>>() })
     }
 
