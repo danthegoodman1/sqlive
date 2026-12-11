@@ -488,7 +488,8 @@ MUTANTS = [
     ),
     (
         "parentheses hide an ORDER BY alias",
-        [(CONSTRAINTS, "if let Expr::Id(id) = bare(&first.expr)", "if let Expr::Id(id) = &first.expr")],
+        [(CONSTRAINTS, "let bare_name = match bare(&first.expr) { Expr::Id(id) => Some(id.0), Expr::Name(name) => Some(name.0), _ => None, };",
+          "let bare_name = match &first.expr { Expr::Id(id) => Some(id.0), Expr::Name(name) => Some(name.0), _ => None, };")],
     ),
     (
         "a NaN parameter stays a real",
@@ -673,6 +674,30 @@ MUTANTS = [
         "node: subscription re-runs ignore the previous hash",
         [(NODE_QUERY, "let previous = previous_hash(previous)?;\n    let mut rows = Packed::new(integers);",
           "let previous = previous_hash(previous)?.filter(|_| false);\n    let mut rows = Packed::new(integers);")],
+    ),
+    # Review Phase 1
+    (
+        "IN list accepts parenthesized RHS collation",
+        [(CONSTRAINTS, "let Operand::Constant { term, collation: None, } = self.operand(item)? else { return None; };",
+          "let Operand::Constant { term, collation: _ } = self.operand(item)? else { return None; };")],
+    ),
+    (
+        "single-quoted ORDER BY alias goes unrecognized",
+        [(CONSTRAINTS, "if bytes.len() >= 2 && bytes[0] == b'\\'' && bytes[bytes.len() - 1] == b'\\'' {",
+          "if false && bytes.len() >= 2 && bytes[0] == b'\\'' && bytes[bytes.len() - 1] == b'\\'' {")],
+    ),
+    (
+        "FTS5 keyword content table goes unrecognized",
+        [(DEPS, "let valid_value = !matches!( kind, TokenType::TK_COMMA | TokenType::TK_LP | TokenType::TK_RP | TokenType::TK_SEMI | TokenType::TK_EQ | TokenType::TK_DOT );",
+          "let valid_value = matches!(kind, TokenType::TK_ID | TokenType::TK_STRING);")],
+    ),
+    (
+        "temp table can shadow _sqlive_meta",
+        [(DB, "| AuthAction::CreateTempTable { table_name }", "")],
+    ),
+    (
+        "writable_schema pragma is allowed in writes",
+        [(DB, '"query_only", "writable_schema",', '"query_only", "unused_pragma",')],
     ),
 ]
 

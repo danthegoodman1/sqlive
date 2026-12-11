@@ -661,7 +661,7 @@ fn is_space(b: u8) -> bool {
 /// Text under numeric affinity: `Some(number)` if the text is a decimal
 /// number SQLite converts, `Some(text)` if it plainly is not a number, and
 /// `None` when it might parse in a form this function does not model.
-pub(crate) fn numeric_affinity(text: &str) -> Option<Value> {
+pub(crate) fn numeric_affinity(conn: &Connection, text: &str) -> Option<Value> {
     let bytes = text.as_bytes();
     let start = bytes
         .iter()
@@ -691,8 +691,6 @@ pub(crate) fn numeric_affinity(text: &str) -> Option<Value> {
             .ok()
             .map(Value::Integer);
     }
-    // A decimal with at most 15 significant digits converts the same way
-    // in Rust and in SQLite.
     let (mantissa, exponent) = match body.find(['e', 'E']) {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
@@ -710,7 +708,13 @@ pub(crate) fn numeric_affinity(text: &str) -> Option<Value> {
     if !well_formed || digits > 15 {
         return None;
     }
-    let value: f64 = format!("{sign}{body}").parse().ok()?;
+    // Delegate validated decimal conversion to SQLite so its `sqlite3AtoF`
+    // rounding matches on every platform (including 64-bit `long double`
+    // builds such as MSVC).
+    let value: f64 = conn
+        .prepare_cached("SELECT CAST(?1 AS REAL)")
+        .and_then(|mut cast| cast.query_row([trimmed], |row| row.get(0)))
+        .ok()?;
     value.is_finite().then_some(Value::Real(value))
 }
 
@@ -724,7 +728,7 @@ fn apply_affinity(conn: &Connection, value: Value, affinity: Affinity) -> Option
             .and_then(|mut cast| cast.query_row([r], |row| row.get::<_, String>(0)))
             .ok()
             .map(Value::Text),
-        (a, Value::Text(t)) if a.is_numeric() => numeric_affinity(&t),
+        (a, Value::Text(t)) if a.is_numeric() => numeric_affinity(conn, &t),
         (_, value) => Some(value),
     }
 }
@@ -773,6 +777,7 @@ enum Operand {
 }
 
 struct Context<'s> {
+    conn: &'s Connection,
     occurrences: Vec<Occurrence<'s>>,
     /// The outermost `LIMIT` reads `LIMIT offset, count`.
     limit_comma: bool,
@@ -849,7 +854,7 @@ impl Context<'_> {
                 self.column_operand(Some(&unquote(table.0)?), column.0)
             }
             Expr::Parenthesized(inner) if inner.len() == 1 => self.operand(&inner[0]),
-            _ => term(expr).map(|term| Operand::Constant {
+            _ => term(self.conn, expr).map(|term| Operand::Constant {
                 term,
                 collation: None,
             }),
@@ -953,27 +958,41 @@ impl Context<'_> {
                 rhs,
             } => {
                 let list = rhs.map_or(&[][..], |list| list);
-                let mut terms = Vec::new();
-                let mut target = None;
+                if list.is_empty() {
+                    // `x IN ()` matches nothing.
+                    return self.fixed(lhs, Condition::Never);
+                }
+                let Operand::Column {
+                    occurrence,
+                    column,
+                    collation: lhs_collation,
+                } = self.operand(lhs)?
+                else {
+                    return None;
+                };
+                let info = &self.occurrences[occurrence].table.columns[column];
+                let collation = lhs_collation.unwrap_or_else(|| info.collation.clone());
+                if !collation.is_builtin() {
+                    return None;
+                }
+                let mut terms = Vec::with_capacity(list.len());
                 for item in list {
-                    if matches!(item, Expr::Collate(..)) {
+                    let Operand::Constant {
+                        term,
+                        collation: None,
+                    } = self.operand(item)?
+                    else {
                         return None;
-                    }
-                    let (pending, term, flipped) = self.comparison(lhs, item)?;
-                    if flipped {
-                        return None;
-                    }
-                    target = Some(pending);
+                    };
                     terms.push(term);
                 }
-                match target {
-                    Some(mut pending) => {
-                        pending.test = Test::OneOf(terms);
-                        Some(pending)
-                    }
-                    // `x IN ()` matches nothing.
-                    None => self.fixed(lhs, Condition::Never),
-                }
+                Some(Pending {
+                    occurrence,
+                    column: info.name.to_ascii_lowercase(),
+                    collation,
+                    affinity: info.affinity,
+                    test: Test::OneOf(terms),
+                })
             }
             Expr::Between {
                 lhs,
@@ -1009,9 +1028,9 @@ fn flip(op: Operator) -> Option<Operator> {
 }
 
 /// A literal or parameter, with any signs applied to it.
-fn term(expr: &Expr<'_>) -> Option<Term> {
+fn term(conn: &Connection, expr: &Expr<'_>) -> Option<Term> {
     match expr {
-        Expr::Literal(Literal::Numeric(text)) => number(text).map(Term::Value),
+        Expr::Literal(Literal::Numeric(text)) => number(conn, text).map(Term::Value),
         Expr::Literal(Literal::String(text)) => {
             let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
             Some(Term::Value(Value::Text(inner.replace("''", "'"))))
@@ -1026,16 +1045,20 @@ fn term(expr: &Expr<'_>) -> Option<Term> {
                 .map(|blob| Term::Value(Value::Blob(blob)))
         }
         Expr::Literal(Literal::Null) => Some(Term::Value(Value::Null)),
-        Expr::Unary(UnaryOperator::Positive, inner) => Some(Term::Plus(Box::new(term(inner)?))),
-        Expr::Unary(UnaryOperator::Negative, inner) => Some(Term::Minus(Box::new(term(inner)?))),
+        Expr::Unary(UnaryOperator::Positive, inner) => {
+            Some(Term::Plus(Box::new(term(conn, inner)?)))
+        }
+        Expr::Unary(UnaryOperator::Negative, inner) => {
+            Some(Term::Minus(Box::new(term(conn, inner)?)))
+        }
         Expr::Variable(index) => index.parse().ok().map(Term::Param),
         _ => None,
     }
 }
 
 /// A numeric literal: decimal or hex integers that fit 64 bits, or decimals
-/// SQLite and Rust read alike.
-fn number(text: &str) -> Option<Value> {
+/// SQLite converts to finite reals.
+fn number(conn: &Connection, text: &str) -> Option<Value> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         return u64::from_str_radix(hex, 16)
             .ok()
@@ -1044,7 +1067,7 @@ fn number(text: &str) -> Option<Value> {
     if text.bytes().all(|b| b.is_ascii_digit()) {
         return text.parse::<i64>().ok().map(Value::Integer);
     }
-    match numeric_affinity(text)? {
+    match numeric_affinity(conn, text)? {
         number @ (Value::Integer(_) | Value::Real(_)) => Some(number),
         _ => None,
     }
@@ -1189,17 +1212,27 @@ fn bare<'a, 'b>(expr: &'a Expr<'b>) -> &'a Expr<'b> {
     }
 }
 
+/// A result alias without its quotes, including single-quoted aliases that
+/// SQLite accepts.
+fn unquote_alias(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        return Some(name[1..name.len() - 1].replace("''", "'"));
+    }
+    unquote(name)
+}
+
 fn result_alias_named(columns: &[ResultColumn<'_>], name: &str) -> bool {
     columns.iter().any(|column| match column {
         ResultColumn::Expr(_, Some(As::As(alias) | As::Elided(alias))) => {
-            unquote(alias.0).is_some_and(|a| a.eq_ignore_ascii_case(name))
+            unquote_alias(alias.0).is_some_and(|a| a.eq_ignore_ascii_case(name))
         }
         _ => false,
     })
 }
 
 /// Plans the constraints of the tables a statement reads.
-pub(crate) fn plan(numbered: &Numbered, schema: &Schema) -> Plan {
+pub(crate) fn plan(numbered: &Numbered, schema: &Schema, conn: &Connection) -> Plan {
     let bump = Bump::new();
     let mut parser = Parser::new(&bump, numbered.sql.as_bytes());
     let Ok(Some(Cmd::Stmt(Stmt::Select(select)))) = parser.next() else {
@@ -1208,10 +1241,15 @@ pub(crate) fn plan(numbered: &Numbered, schema: &Schema) -> Plan {
     if !matches!(parser.next(), Ok(None)) {
         return Plan::default();
     }
-    plan_select(select, schema, numbered.limit_comma).unwrap_or_default()
+    plan_select(select, schema, conn, numbered.limit_comma).unwrap_or_default()
 }
 
-fn plan_select(select: &Select<'_>, schema: &Schema, limit_comma: bool) -> Option<Plan> {
+fn plan_select(
+    select: &Select<'_>,
+    schema: &Schema,
+    conn: &Connection,
+    limit_comma: bool,
+) -> Option<Plan> {
     if select.with.is_some() || select.body.compounds.is_some() {
         return None;
     }
@@ -1244,6 +1282,7 @@ fn plan_select(select: &Select<'_>, schema: &Schema, limit_comma: bool) -> Optio
         return None;
     }
     let context = Context {
+        conn,
         occurrences: occurrences(from, schema)?,
         limit_comma,
     };
@@ -1298,15 +1337,20 @@ fn window_plan(
     } else {
         (&clause.expr, clause.offset.as_ref())
     };
-    let count = term(count)?;
+    let count = term(context.conn, count)?;
     let offset = match offset {
-        Some(offset) => Some(term(offset)?),
+        Some(offset) => Some(term(context.conn, offset)?),
         None => None,
     };
     // SQLite resolves a bare name in ORDER BY to a result alias first, and
     // looks through parentheses and `COLLATE` to find the name.
-    if let Expr::Id(id) = bare(&first.expr)
-        && result_alias_named(columns, &unquote(id.0)?)
+    let bare_name = match bare(&first.expr) {
+        Expr::Id(id) => Some(id.0),
+        Expr::Name(name) => Some(name.0),
+        _ => None,
+    };
+    if let Some(name) = bare_name
+        && result_alias_named(columns, &unquote(name)?)
     {
         return None;
     }

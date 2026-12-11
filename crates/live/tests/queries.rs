@@ -678,3 +678,44 @@ fn a_full_text_query_whose_content_is_a_view_sees_every_commit() {
     assert_ne!(before.rows, db.query(sql, (), values).unwrap().rows);
     assert!(before.read_set.intersects(&event));
 }
+
+#[test]
+fn an_external_content_query_with_a_keyword_table_name_depends_on_it() {
+    let db = open(
+        "content-keyword",
+        "CREATE TABLE key (id INTEGER PRIMARY KEY, body TEXT);
+         CREATE VIRTUAL TABLE Docs USING fts5 (body, content = key, content_rowid = id);
+         INSERT INTO key VALUES (1, 'hello');
+         INSERT INTO Docs (rowid, body) VALUES (1, 'hello');",
+    );
+    let sql = "SELECT body FROM docs WHERE docs MATCH 'hello'";
+    let before = db.query(sql, (), values).unwrap();
+    assert!(
+        before
+            .read_set
+            .tables()
+            .any(|t| t.name().eq_ignore_ascii_case("key")),
+        "{}",
+        before.read_set
+    );
+    assert!(!before.read_set.every_commit(), "{}", before.read_set);
+    let event = commit(&db, "UPDATE key SET body = 'hello there'");
+    assert_ne!(before.rows, db.query(sql, (), values).unwrap().rows);
+    assert!(before.read_set.intersects(&event), "{}", before.read_set);
+}
+
+#[test]
+fn a_contentless_full_text_table_keeps_shadow_table_read_sets() {
+    let db = open(
+        "contentless",
+        "CREATE TABLE other (x);
+         CREATE VIRTUAL TABLE f USING fts5 (body, content = '');",
+    );
+    let read_set = db
+        .query("SELECT rowid FROM f WHERE f MATCH 'milk'", (), ints)
+        .unwrap()
+        .read_set;
+    assert!(!read_set.every_commit(), "{read_set}");
+    assert!(!read_set.intersects(&commit(&db, "INSERT INTO other VALUES (1)")));
+    assert!(read_set.intersects(&commit(&db, "INSERT INTO f (body) VALUES ('buy milk')")));
+}

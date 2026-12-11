@@ -81,8 +81,14 @@ struct Writer {
 }
 
 /// Statements a `write` closure may not run: they would end the transaction
-/// early, change durability, or reach another database.
-const GUARDED_PRAGMAS: [&str; 4] = ["journal_mode", "synchronous", "locking_mode", "query_only"];
+/// early, change durability, bypass schema tracking, or reach another database.
+const GUARDED_PRAGMAS: [&str; 5] = [
+    "journal_mode",
+    "synchronous",
+    "locking_mode",
+    "query_only",
+    "writable_schema",
+];
 
 impl LiveDb {
     /// Opens or creates a database with the default [`Options`].
@@ -114,12 +120,12 @@ impl LiveDb {
         // that moves without a commit, as `VACUUM` moves it, shows.
         conn.execute_batch(&format!(
             "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS {META_TABLE} (
+             CREATE TABLE IF NOT EXISTS main.{META_TABLE} (
                  id INTEGER PRIMARY KEY CHECK (id = 0),
                  version INTEGER NOT NULL,
                  schema INTEGER NOT NULL
              );
-             INSERT OR IGNORE INTO {META_TABLE}
+             INSERT OR IGNORE INTO main.{META_TABLE}
                  VALUES (0, 0, (SELECT schema_version FROM pragma_schema_version));
              COMMIT;"
         ))?;
@@ -249,14 +255,22 @@ impl LiveDb {
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
         schema_changed: bool,
     ) -> Result<(T, Version)> {
-        let result = self.attempt(writer, f, schema_changed);
-        if !writer.conn.is_autocommit()
-            && writer.conn.execute_batch("ROLLBACK").is_err()
-            && !writer.conn.is_autocommit()
-        {
-            self.doubt(writer);
+        struct CleanUp<'a> {
+            db: &'a LiveDb,
+            writer: &'a mut Writer,
         }
-        result
+        impl Drop for CleanUp<'_> {
+            fn drop(&mut self) {
+                if !self.writer.conn.is_autocommit()
+                    && self.writer.conn.execute_batch("ROLLBACK").is_err()
+                    && !self.writer.conn.is_autocommit()
+                {
+                    self.db.doubt(self.writer);
+                }
+            }
+        }
+        let guard = CleanUp { db: self, writer };
+        self.attempt(guard.writer, f, schema_changed)
     }
 
     fn attempt<T>(
@@ -476,10 +490,25 @@ fn install_guard(conn: &mut Connection, internal: Arc<AtomicBool>) -> rusqlite::
             | AuthAction::Delete { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::DropTable { table_name }
+            | AuthAction::DropTempTable { table_name }
+            | AuthAction::CreateTempTable { table_name }
+            | AuthAction::CreateView {
+                view_name: table_name,
+            }
+            | AuthAction::CreateTempView {
+                view_name: table_name,
+            }
+            | AuthAction::DropView {
+                view_name: table_name,
+            }
+            | AuthAction::DropTempView {
+                view_name: table_name,
+            }
             | AuthAction::AlterTable { table_name, .. }
             | AuthAction::CreateTrigger { table_name, .. }
             | AuthAction::CreateTempTrigger { table_name, .. }
             | AuthAction::CreateIndex { table_name, .. }
+            | AuthAction::CreateTempIndex { table_name, .. }
                 if meta(table_name) =>
             {
                 Authorization::Deny
@@ -499,9 +528,11 @@ fn install_guard(conn: &mut Connection, internal: Arc<AtomicBool>) -> rusqlite::
 }
 
 pub(crate) fn read_version(conn: &Connection) -> rusqlite::Result<Version> {
-    conn.prepare_cached(&format!("SELECT version FROM {META_TABLE} WHERE id = 0"))?
-        .query_row([], |r| r.get::<_, i64>(0))
-        .map(|v| v as Version)
+    conn.prepare_cached(&format!(
+        "SELECT version FROM main.{META_TABLE} WHERE id = 0"
+    ))?
+    .query_row([], |r| r.get::<_, i64>(0))
+    .map(|v| v as Version)
 }
 
 /// What `_sqlive_meta` records about the last commit.
@@ -513,7 +544,7 @@ struct Meta {
 
 fn read_meta(conn: &Connection) -> rusqlite::Result<Meta> {
     conn.prepare_cached(&format!(
-        "SELECT version, schema FROM {META_TABLE} WHERE id = 0"
+        "SELECT version, schema FROM main.{META_TABLE} WHERE id = 0"
     ))?
     .query_row([], |r| {
         Ok(Meta {
@@ -529,7 +560,7 @@ fn read_meta(conn: &Connection) -> rusqlite::Result<Meta> {
 /// its index entries, while the changes are still recorded.
 fn bump_version(conn: &Connection, schema: i64) -> rusqlite::Result<Version> {
     conn.prepare_cached(&format!(
-        "UPDATE {META_TABLE} SET version = version + 1, schema = ?1 WHERE id = 0 RETURNING version"
+        "UPDATE main.{META_TABLE} SET version = version + 1, schema = ?1 WHERE id = 0 RETURNING version"
     ))?
     .query_row([schema], |r| r.get::<_, i64>(0))
     .map(|v| v as Version)

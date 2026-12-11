@@ -492,3 +492,90 @@ fn a_read_set_keeps_no_spare_room_for_its_constraints() {
     };
     assert_eq!((rooms.len(), rooms.capacity()), (2, 3));
 }
+
+#[test]
+fn in_list_with_parenthesized_rhs_collation_never_under_reports() {
+    let db = open(
+        "in-collate",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE);
+         INSERT INTO t (c) VALUES ('z');",
+    );
+    let rs = read_set(
+        &db,
+        "SELECT id, c FROM t WHERE c IN ('a', ('b' COLLATE BINARY))",
+        (),
+    );
+    assert_eq!(rs.to_string(), "t[c, id]");
+    let insert_upper = commit(&db, "INSERT INTO t (c) VALUES ('A')");
+    assert!(
+        rs.intersects(&insert_upper),
+        "SQLite uses LHS NOCASE for IN, so 'A' matches: {rs}"
+    );
+    let nested = read_set(
+        &db,
+        "SELECT id, c FROM t WHERE c IN ('a', (('b' COLLATE BINARY)))",
+        (),
+    );
+    assert_eq!(nested.to_string(), "t[c, id]");
+    // Plain IN without RHS collation remains constrained under NOCASE.
+    let plain = read_set(&db, "SELECT id, c FROM t WHERE c IN ('a', 'b')", ());
+    assert!(plain.to_string().contains("c COLLATE NOCASE IN"), "{plain}");
+    assert!(!plain.intersects(&commit(&db, "INSERT INTO t (c) VALUES ('q')")));
+}
+
+#[test]
+fn single_quoted_and_keyword_order_by_aliases_bound_no_window() {
+    for (ddl, sql) in [
+        (
+            "CREATE TABLE t (a, b); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+            "SELECT b AS 'a', a AS x FROM t ORDER BY a LIMIT 2",
+        ),
+        (
+            "CREATE TABLE t (a, b); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+            "SELECT b AS 'a', a AS x FROM t ORDER BY (a) LIMIT 2",
+        ),
+        (
+            "CREATE TABLE t (\"left\", b); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+            "SELECT b AS \"left\", \"left\" AS x FROM t ORDER BY \"left\" LIMIT 2",
+        ),
+        (
+            "CREATE TABLE t (\"key\", b); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+            "SELECT b AS key, key AS x FROM t ORDER BY key LIMIT 2",
+        ),
+    ] {
+        let db = open("alias-edge", ddl);
+        let pairs =
+            |row: &sqlive::rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
+        let before = db.query(sql, (), pairs).unwrap();
+        assert!(
+            !before.read_set.to_string().contains(" where "),
+            "{sql}: {}",
+            before.read_set
+        );
+        let event = commit(&db, "INSERT INTO t VALUES (100, 5), (0, 500)");
+        let after = db.query(sql, (), pairs).unwrap();
+        assert_ne!(before.rows, after.rows, "{sql}");
+        assert!(before.read_set.intersects(&event), "{sql}");
+    }
+}
+
+#[test]
+fn numeric_affinity_delegates_decimals_and_exponents_to_sqlite() {
+    let db = open(
+        "numeric-affinity",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL);",
+    );
+    for (param, insert_val) in [
+        ("1.5", "1.5"),
+        ("1e2", "100.0"),
+        ("1e-5", "0.00001"),
+        ("3.14159265358979", "3.14159265358979"),
+    ] {
+        let rs = read_set(&db, "SELECT id FROM t WHERE x = ?1", [param]);
+        assert!(rs.to_string().contains("where x = "), "{param}: {rs}");
+        let hit = commit(&db, &format!("INSERT INTO t (x) VALUES ({insert_val})"));
+        assert!(rs.intersects(&hit), "{param}: {rs}");
+        let miss = commit(&db, "INSERT INTO t (x) VALUES (999.25)");
+        assert!(!rs.intersects(&miss), "{param}: {rs}");
+    }
+}

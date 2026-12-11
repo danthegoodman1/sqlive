@@ -42,10 +42,13 @@ pub enum Shape {
     /// A full-text table: its index, its vocabulary, rows it reads through
     /// a view, or a join with it by column name.
     FullText,
+    /// `IN (...)` with parenthesized `COLLATE`, and single-quoted `ORDER BY`
+    /// result aliases.
+    InAndAlias,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 7] = [
+    pub const ALL: [Shape; 8] = [
         Shape::Qualified,
         Shape::BareNames,
         Shape::OrderByName,
@@ -53,6 +56,7 @@ impl Shape {
         Shape::Nan,
         Shape::EngineState,
         Shape::FullText,
+        Shape::InAndAlias,
     ];
 }
 
@@ -65,6 +69,7 @@ pub struct Shapes {
     nan: Prng,
     engine_state: Prng,
     full_text: Prng,
+    in_and_alias: Prng,
 }
 
 impl Shapes {
@@ -76,6 +81,7 @@ impl Shapes {
             nan: Prng::stream(seed, "live query nan"),
             engine_state: Prng::stream(seed, "live query engine state"),
             full_text: Prng::stream(seed, "live query full text"),
+            in_and_alias: Prng::stream(seed, "live query in and alias"),
         }
     }
 
@@ -89,14 +95,18 @@ impl Shapes {
             self.nan.chance(0.03),
             self.engine_state.chance(0.02),
             self.full_text.chance(0.15),
+            self.in_and_alias.chance(0.05),
         ];
         match (chosen, &schema.full_text) {
             ([true, ..], _) => bare_names(&mut self.bare_names, schema),
             ([_, true, ..], _) => order_by_name(&mut self.order_by_names, schema),
             ([_, _, true, ..], _) => named_join(&mut self.named_joins, schema),
             ([_, _, _, true, ..], _) => nan(&mut self.nan, schema),
-            ([_, _, _, _, true, _], _) => engine_state(&mut self.engine_state),
-            ([.., true], Some(tables)) => full_text(&mut self.full_text, schema, tables),
+            ([_, _, _, _, true, ..], _) => engine_state(&mut self.engine_state),
+            ([_, _, _, _, _, true, _], Some(tables)) => {
+                full_text(&mut self.full_text, schema, tables)
+            }
+            ([.., true], _) => in_and_alias(&mut self.in_and_alias, schema),
             _ => query,
         }
     }
@@ -694,5 +704,50 @@ fn full_text(prng: &mut Prng, schema: &SchemaSpec, tables: &FullText) -> QuerySp
         ordered,
         open: 0,
         shape: Shape::FullText,
+    }
+}
+
+/// Parenthesized `COLLATE` inside `IN (...)` and single-quoted result aliases
+/// in `ORDER BY ... LIMIT`.
+fn in_and_alias(prng: &mut Prng, schema: &SchemaSpec) -> QuerySpec {
+    let table = &schema.tables[prng.index(schema.tables.len())];
+    let count = table.columns.len();
+    if prng.chance(0.5) {
+        let column = &table.columns[prng.index(count)];
+        let a = value(prng, column, table.strict);
+        let b = value(prng, column, table.strict);
+        let collate = *prng.pick(&["BINARY", "NOCASE", "RTRIM"]);
+        let sql = format!(
+            "SELECT a.* FROM {} AS a WHERE a.{} IN (?, (? COLLATE {collate}))",
+            table.name, column.name
+        );
+        QuerySpec {
+            sql,
+            params: vec![a, b],
+            ordered: false,
+            open: 0,
+            shape: Shape::InAndAlias,
+        }
+    } else {
+        let sorted = prng.index(count);
+        let shown = (sorted + 1 + prng.index(count - 1)) % count;
+        let (sorted, shown) = (&table.columns[sorted].name, &table.columns[shown].name);
+        let mut terms = vec![format!(
+            "{sorted}{}",
+            *prng.pick(&["", " DESC", " NULLS LAST"])
+        )];
+        terms.extend(tiebreak(table, "a"));
+        let sql = format!(
+            "SELECT a.{shown} AS '{sorted}', a.{sorted} AS other FROM {} AS a ORDER BY {} LIMIT ?",
+            table.name,
+            terms.join(", ")
+        );
+        QuerySpec {
+            sql,
+            params: vec![Value::Integer(prng.range(1..=6) as i64)],
+            ordered: true,
+            open: 0,
+            shape: Shape::InAndAlias,
+        }
     }
 }

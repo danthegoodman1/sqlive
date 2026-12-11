@@ -127,7 +127,7 @@ impl Reader {
             .conn()
             .prepare_cached(
                 "SELECT version, (SELECT schema_version FROM pragma_schema_version)
-                 FROM _sqlive_meta WHERE id = 0",
+                 FROM main._sqlive_meta WHERE id = 0",
             )?
             .query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         self.still_open()?;
@@ -175,7 +175,7 @@ impl Reader {
         let planned = constraints::number_parameters(sql)
             .filter(|n| n.agrees(&statement))
             .map(|numbered| {
-                let plan = constraints::plan(&numbered, &self.schema);
+                let plan = constraints::plan(&numbered, &self.schema, conn);
                 (numbered.parameters, plan)
             });
         let boundary_column = planned

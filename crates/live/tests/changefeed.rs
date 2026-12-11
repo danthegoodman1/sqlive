@@ -633,3 +633,46 @@ fn the_log_drops_its_oldest_events_past_its_byte_budget() {
         "a stream that fell behind the budget lags"
     );
 }
+
+#[test]
+fn a_closure_cannot_shadow_meta_with_temp_or_enable_writable_schema() {
+    let db = open("temp-meta", "CREATE TABLE t (id INTEGER PRIMARY KEY);");
+    for statement in [
+        "CREATE TEMP TABLE _sqlive_meta (id INTEGER PRIMARY KEY, version INTEGER, schema INTEGER)",
+        "CREATE TEMP VIEW _sqlive_meta AS SELECT 0 AS id, 999 AS version, 0 AS schema",
+        "PRAGMA writable_schema = ON",
+    ] {
+        assert!(
+            db.write(|tx| tx.execute_batch(statement)).is_err(),
+            "{statement} should be refused"
+        );
+    }
+    let before = db.version();
+    let ((), version) = db
+        .write(|tx| tx.execute_batch("INSERT INTO t VALUES (1)"))
+        .unwrap();
+    assert_eq!(version, before + 1);
+}
+
+#[test]
+fn a_panic_inside_write_rolls_back_and_leaves_the_writer_usable() {
+    let db = open("panic-write", "CREATE TABLE t (id INTEGER PRIMARY KEY);");
+    let before = db.version();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = db.write::<()>(|tx| {
+            tx.execute_batch("INSERT INTO t VALUES (1)")?;
+            panic!("boom");
+        });
+    }));
+    assert!(caught.is_err());
+    assert_eq!(db.version(), before);
+    let rows: i64 = db
+        .query("SELECT count(*) FROM t", (), |r| r.get(0))
+        .unwrap()
+        .rows[0];
+    assert_eq!(rows, 0);
+    let ((), version) = db
+        .write(|tx| tx.execute_batch("INSERT INTO t VALUES (2)"))
+        .unwrap();
+    assert_eq!(version, before + 1);
+}
