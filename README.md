@@ -5,8 +5,9 @@ columns, and key ranges the result depends on. Every committed write emits a
 **commit event** listing the rows it changed, with old and new values.
 `read_set.intersects(&event)` tells you which queries to re-run.
 
-SqLive reports what changed and what each query depends on. Your app tracks
-subscriptions and pushes updates to clients.
+Use the [TypeScript SDK](packages) to expose named queries and mutations to
+web clients, or use SqLive's read sets and commit events to build your own
+subscription layer.
 
 Every phase in [`PLAN.md`](PLAN.md) is built and tested. SqLive is young and its API
 may change.
@@ -296,6 +297,27 @@ since the query ran. If you already checked later commits, save the last version
 you checked together with the read set and follow from that version. For example,
 a query run at version 10 can resume at 12 if commits 11 and 12 both missed it.
 If the stream reports `Lagged`, re-run the query and use its new read set.
+
+## TypeScript SDK
+
+The [server SDK](packages/server) runs named queries in a read snapshot and
+mutations in a write transaction. It exposes a Fetch handler and a Node adapter
+for HTTP and WebSocket subscriptions. The [browser client](packages/client)
+can infer its types from the app through a type-only import.
+
+```ts
+import { createClient } from '@danthegoodman/sqlive-client'
+import type { ChatApi } from './app.js'
+
+const client = createClient<ChatApi>({ url: location.origin })
+const stop = client.subscribe('recent', { room: 7 }, messages => {
+  console.log(messages.map(m => m.body))
+}, console.error)
+await client.mutate('post', { room: 7, body: 'Hello' })
+```
+
+See the [runnable example and shared types](packages/README.md) for setup,
+including a separate contract that both client and server can type-check.
 
 ## Node.js
 
@@ -777,12 +799,15 @@ itself, through `node:sqlite`.
 
 Once CI passes on the tip of `main`, the [release workflow](.github/workflows/release.yml)
 checks each product against its last release tag. The original `vX.Y.Z` tags
-provide the starting point for both products.
+provide the starting point for the Rust crate and native bindings. The
+[first SDK release](packages/README.md#release-setup) seeds the SDK tags.
 
 | Change | Release tags |
 | --- | --- |
 | Rust engine or a dependency it builds | `rust-vX.Y.Z` and `node-vX.Y.Z` |
 | Node binding, native build or Node-only dependency | `node-vX.Y.Z` |
+| TypeScript server or client | `server-vX.Y.Z` or `client-vX.Y.Z` respectively |
+| Shared wire protocol | `protocol-vX.Y.Z`, `client-vX.Y.Z` and `server-vX.Y.Z` |
 | Only docs, tests, benchmarks, examples or CI | None |
 
 The Node package and all six platform packages share one npm version. The

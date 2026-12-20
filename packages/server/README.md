@@ -1,0 +1,59 @@
+# @danthegoodman/sqlive-server
+
+Expose named SQLite queries and mutations to a [typed browser client](https://github.com/danthegoodman1/sqlive/tree/main/packages/client).
+Use Node 22.12 or later and install `@danthegoodman/sqlive` alongside this package.
+
+```ts
+import { LiveDb } from '@danthegoodman/sqlive'
+import { defineApp, query, type ApiOf } from '@danthegoodman/sqlive-server'
+import { createServer } from '@danthegoodman/sqlive-server/node'
+
+const db = new LiveDb('app.db')
+const ping = query({
+  args: () => null,
+  handler: ({ db }) => db.query<{ value: number }>('SELECT 1 AS value'),
+})
+const app = defineApp({ db, queries: { ping }, mutations: {} })
+export type Api = ApiOf<typeof app>
+createServer(app).listen(3000, '127.0.0.1')
+```
+
+See [the complete example](https://github.com/danthegoodman1/sqlive/tree/main/packages)
+for mutations and sharing a contract with the client.
+
+## Execution
+
+- A synchronous parser function or schema with `parse(value)` validates arguments.
+  Throw to reject input. Only JSON values can cross the wire. Convert blobs,
+  bigints and dates explicitly and return `null` for an empty result.
+- A synchronous query receives `{ db, request }`. Each `db.query<Row>(sql, params)`
+  returns rows and records its dependencies on the same SQLite snapshot. Keep
+  queries deterministic and use this reader for every database dependency.
+- A mutation receives `{ tx, request }` in a write transaction. It may be async.
+  A thrown error or invalid result rolls back. Return only after your writes finish.
+- The app indexes all reads on one change stream. It refreshes dependencies
+  even if the data stays equal. Lag causes a fresh evaluation of every live query.
+  `app.evaluate(name, args, request)` returns data, version and native read sets for
+  trusted in-process callers. Read sets can contain bound parameters.
+- The app owns its subscriptions. Call `app.close()` on shutdown and close the
+  HTTP server and database separately.
+
+## HTTP and WebSockets
+
+Only named operations are exposed. Validate permissions in every handler using
+`request`. Subscriptions receive the original upgrade request on each evaluation.
+Throw `new PublicError(code, message, status)` to expose a controlled error.
+Unexpected errors reach `onError` and return a generic error to the client.
+
+Use `app.fetch(request)` with a Fetch-compatible host. Supply a separate `fetch`
+option to `defineApp` for other paths, for example a Hono app's `fetch` handler.
+The Node adapter handles WebSocket upgrades and checks browser origins.
+Set `createServer(app, { origin: 'https://chat.example.com' })` behind a TLS proxy.
+A custom host must authenticate upgrades, check origins, and pass text messages
+and disconnects to the peer returned by `app.openSocket(request, { send, close })`.
+The Node adapter limits inbound calls and messages to 1 MiB and the app limits
+each socket to 256 active subscriptions.
+
+This runtime keeps subscriptions in the process hosting the database. Restarted
+clients resubscribe for a fresh result. Durable cache publication and tenant
+routing belong to the deployment layer.

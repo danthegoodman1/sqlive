@@ -22,7 +22,7 @@ test('automatic bumps follow commit markers and explicit overrides', () => {
 
 // Use a real Git history and a dependency-free workspace. Cargo can update
 // both local package versions without contacting a registry.
-function fixture(t) {
+function fixture(t, bootstrapped = true) {
   const root = mkdtempSync(join(tmpdir(), 'sqlive-version-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
@@ -46,6 +46,10 @@ function fixture(t) {
   for (const file of ['package.json', 'package-lock.json', 'npm']) {
     cpSync(join(node, file), join(root, 'crates/node', file), { recursive: true })
   }
+  const sdk = fileURLToPath(new URL('../packages', import.meta.url))
+  for (const file of ['protocol/package.json', 'client/package.json', 'server/package.json', 'package-lock.json']) {
+    cpSync(join(sdk, file), join(root, 'packages', file))
+  }
   const version = JSON.parse(readFileSync(join(node, 'package.json'), 'utf8')).version
   writeFileSync(join(root, 'Cargo.toml'), `[workspace]
 resolver = "3"
@@ -56,6 +60,7 @@ version = "${version}"
   execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: root })
   commit('Initial release')
   git('tag', `v${version}`)
+  if (bootstrapped) git('tag', 'sdk-v0.1.0')
   function change(path, message, data = message) {
     const file = join(root, path)
     mkdirSync(join(file, '..'), { recursive: true })
@@ -77,7 +82,8 @@ test('an engine change releases both products and retries reuse the committed se
   const next = nextVersion(version, '', 'minor')
   const plan = { rust: next, node: next }
   assert.deepEqual(prepare('', root), plan)
-  assert.deepEqual(checkVersions(root), plan)
+  assert.equal(checkVersions(root).rust, next)
+  assert.equal(checkVersions(root).node, next)
   const lock = readFileSync(join(root, 'Cargo.lock'), 'utf8')
   for (const name of ['sqlive-rs', 'sqlive-node']) {
     assert.ok(lock.includes(`name = "${name}"\nversion = "${next}"`))
@@ -97,7 +103,8 @@ test('a binding change advances only npm, and later engine bumps start from sepa
   change('crates/node/index.d.ts', 'feat: types #minor')
   const node = nextVersion(version, '', 'minor')
   assert.deepEqual(prepare('', root), { node })
-  assert.deepEqual(checkVersions(root), { rust: version, node })
+  assert.equal(checkVersions(root).rust, version)
+  assert.equal(checkVersions(root).node, node)
   release({ node })
   change('crates/live/src/lib.rs', 'fix: read')
   assert.deepEqual(prepare('', root), { rust: nextVersion(version, ''), node: nextVersion(node, '') })
@@ -148,4 +155,37 @@ test('drift within a product stops a release', (t) => {
   const { root } = fixture(t)
   writeFileSync(join(root, 'crates/live/Cargo.toml'), '[package]\nversion = "1.0.0"\n')
   assert.throws(() => checkVersions(root), /inherit/)
+})
+
+test('SDK components advance independently and protocol changes update both dependents', t => {
+  const { root, change, release } = fixture(t)
+  const initial = checkVersions(root)
+  const client = nextVersion(initial.client, '')
+  change('packages/client/src/index.ts', 'fix: reconnect')
+  assert.deepEqual(prepare('', root), { client })
+  release({ client })
+  const server = nextVersion(initial.server, '')
+  change('packages/server/src/index.ts', 'fix: transaction')
+  assert.deepEqual(prepare('', root), { server })
+  release({ server })
+  change('packages/test/types.ts', 'docs #major')
+  assert.equal(prepare('', root), undefined)
+  change('packages/protocol/src/index.ts', 'feat: new messages #minor')
+  const expected = {
+    protocol: nextVersion(initial.protocol, '', 'minor'),
+    client: nextVersion(client, '', 'minor'),
+    server: nextVersion(server, '', 'minor'),
+  }
+  assert.deepEqual(prepare('', root), expected)
+  assert.deepEqual(checkVersions(root), { ...initial, ...expected })
+  release(expected)
+  assert.deepEqual(prepare('auto', root), expected)
+})
+
+test('before npm bootstrap, SDK changes cannot block or bump the existing packages', t => {
+  const { root, change, version } = fixture(t, false)
+  change('packages/server/src/index.ts', 'initial server')
+  assert.equal(prepare('', root), undefined)
+  change('crates/node/index.js', 'binding fix')
+  assert.deepEqual(prepare('', root), { node: nextVersion(version, '') })
 })

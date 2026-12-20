@@ -1,0 +1,18 @@
+{
+  "name": "@danthegoodman/sqlive-protocol",
+  "version": "0.1.0",
+  "description": "Shared API contracts and wire format for SqLive clients and servers",
+  "main": "./dist/index.js",
+  "author": "Dan Goodman",
+  "license": "(MIT OR Apache-2.0)",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danthegoodman1/sqlive.git",
+    "directory": "packages/protocol"
+  }
+}

@@ -81,7 +81,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Prepare npm trusted publishing
-        if: steps.release.outputs.node
+        if: steps.release.outputs.node || steps.release.outputs.sdk
         run: npm install -g npm@11.12.1
 
       - name: Record release versions
@@ -90,6 +90,7 @@ jobs:
           TARGETS: ${{ steps.release.outputs.targets }}
         run: |
           git add Cargo.toml Cargo.lock crates/node/package{,-lock}.json crates/node/npm/*/package.json
+          git add packages/package-lock.json packages/{client,server,protocol}/package.json
           if ! git diff --cached --quiet; then
             git diff --cached --check
             git config user.name 'github-actions[bot]'
@@ -100,6 +101,14 @@ jobs:
       - name: Verify Rust package
         if: steps.crate.outputs.publish == 'true'
         run: cargo publish --dry-run --locked -p sqlive-rs
+
+      - name: Build and verify SDK packages
+        if: steps.release.outputs.sdk
+        working-directory: packages
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm pack --workspaces --dry-run
 
       - name: Stage the tested native addons
         if: steps.release.outputs.node
@@ -129,6 +138,12 @@ jobs:
         if: steps.release.outputs.node
         working-directory: crates/node
         run: node scripts/release.mjs publish
+
+      - name: Publish selected SDK packages in dependency order
+        if: steps.release.outputs.sdk
+        env:
+          TARGETS: ${{ steps.release.outputs.targets }}
+        run: node scripts/release-sdk.mjs publish "$TARGETS"
 
       - name: Tag published packages
         if: steps.release.outputs.targets
