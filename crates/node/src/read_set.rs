@@ -53,9 +53,7 @@ unsafe fn from_js<'a>(env: sys::napi_env, value: sys::napi_value) -> Result<&'a 
         let mut tagged = false;
         let status = sys::napi_check_object_type_tag(env, value, &TAG, &mut tagged);
         if status != sys::Status::napi_ok || !tagged {
-            return Err(Fail::Type(
-                "expected a ReadSet from a query result".to_owned(),
-            ));
+            return Err(Fail::Type("expected a ReadSet".to_owned()));
         }
         let mut data = ptr::null_mut();
         check(sys::napi_get_value_external(env, value, &mut data))?;
@@ -83,6 +81,20 @@ pub struct TableRead {
     pub every_column: bool,
     /// The rows the result depends on, as SQL; `TRUE` for every row.
     pub filter: String,
+}
+
+#[napi]
+pub fn read_set_serialize(env: &Env, read_set: Unknown<'_>) -> napi::Result<Buffer> {
+    with(env, read_set, sqlive::ReadSet::to_bytes).map(Buffer::from)
+}
+
+#[napi(ts_return_type = "unknown")]
+pub fn read_set_deserialize(env: &Env, bytes: &[u8]) -> napi::Result<crate::events::Raw> {
+    let raw = env.raw();
+    let read_set = sqlive::ReadSet::from_bytes(bytes).map_err(|e| raise(raw, e.into()))?;
+    unsafe { to_js(raw, read_set) }
+        .map(crate::events::Raw)
+        .map_err(|fail| raise(raw, fail))
 }
 
 #[napi]

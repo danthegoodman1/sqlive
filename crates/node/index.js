@@ -1,7 +1,7 @@
 'use strict'
 
 const { AsyncLocalStorage } = require('node:async_hooks')
-const { inspect } = require('node:util')
+const { inspect, types } = require('node:util')
 const native = require('./binding.js')
 
 const { NativeDb, NativeIndex, CommitEvent } = native
@@ -185,7 +185,7 @@ function toResult(parts) {
   }
 }
 
-// Read sets. Each wraps a native handle; only query results make them.
+// Read sets. Each wraps a native handle from a query or a saved read set.
 
 const kToken = Symbol('sqlive.readSet')
 let handleOf
@@ -196,14 +196,24 @@ class ReadSet {
 
   static {
     handleOf = (readSet) => {
-      if (!(readSet instanceof ReadSet)) throw new TypeError('expected a ReadSet from a query result')
+      if (!(readSet instanceof ReadSet)) throw new TypeError('expected a ReadSet')
       return readSet.#handle
     }
   }
 
   constructor(token, handle) {
-    if (token !== kToken) throw new TypeError('read sets come from query results')
+    if (token !== kToken) throw new TypeError('use a query result or ReadSet.deserialize()')
     this.#handle = handle
+  }
+
+  serialize() {
+    return native.readSetSerialize(this.#handle)
+  }
+
+  static deserialize(bytes) {
+    if (!types.isUint8Array(bytes)) throw new TypeError('expected a Uint8Array')
+    // Snapshot the view so even a shared backing buffer cannot change under Rust.
+    return new ReadSet(kToken, native.readSetDeserialize(new Uint8Array(bytes)))
   }
 
   /** The snapshot version the query read. */

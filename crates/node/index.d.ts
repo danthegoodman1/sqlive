@@ -222,6 +222,10 @@ export interface TableRead {
 /** The tables, columns and rows a query result depends on, as of the snapshot version it read. */
 export declare class ReadSet {
   private constructor()
+  /** Encodes this read set, including its snapshot version and bound values. */
+  serialize(): Buffer
+  /** Restores saved bytes. Throws ERR_SQLIVE_INVALID_READ_SET for invalid or unsupported encodings. */
+  static deserialize(bytes: Uint8Array): ReadSet
   readonly version: number
   /** Every commit after the version intersects. */
   readonly everyCommit: boolean
@@ -256,6 +260,7 @@ export type ErrorCode =
   | 'ERR_SQLIVE_FUTURE_VERSION'
   | 'ERR_SQLIVE_ROLLED_BACK'
   | 'ERR_SQLIVE_SNAPSHOT_ENDED'
+  | 'ERR_SQLIVE_INVALID_READ_SET'
   | 'ERR_SQLIVE_UNSUPPORTED'
   | 'ERR_SQLIVE_CLOSED'
   | 'ERR_SQLIVE_TRANSACTION_ENDED'

@@ -13,8 +13,9 @@ pub use db::{NativeDb, OpenOptions};
 pub use events::{ChangeStream, CommitEvent};
 pub use query::NativeSnapshot;
 pub use read_set::{
-    NativeIndex, TableRead, read_set_display, read_set_every_commit, read_set_intersects,
-    read_set_reads_rows_of, read_set_tables, read_set_version,
+    NativeIndex, TableRead, read_set_deserialize, read_set_display, read_set_every_commit,
+    read_set_intersects, read_set_reads_rows_of, read_set_serialize, read_set_tables,
+    read_set_version,
 };
 
 use std::sync::{Mutex, MutexGuard};

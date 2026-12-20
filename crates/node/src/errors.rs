@@ -157,6 +157,9 @@ unsafe fn live(env: sys::napi_env, error: sqlive::Error) -> napi::Result<sys::na
             sqlive::Error::SnapshotEnded => {
                 create(env, Kind::Error, c"ERR_SQLIVE_SNAPSHOT_ENDED", &message)
             }
+            sqlive::Error::InvalidReadSet => {
+                create(env, Kind::Error, c"ERR_SQLIVE_INVALID_READ_SET", &message)
+            }
             sqlive::Error::Unsupported(_) => {
                 create(env, Kind::Error, c"ERR_SQLIVE_UNSUPPORTED", &message)
             }

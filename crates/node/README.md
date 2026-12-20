@@ -181,6 +181,28 @@ Keys are numbers or strings. `index.delete(key)` drops one.
 A read set also has `version`, `everyCommit`, `tables` (each `{ name, columns,
 everyColumn, filter }`), `readsRowsOf(table)` and `toString()`.
 
+### Save and restore read sets
+
+```js
+import { ReadSet } from '@danthegoodman/sqlive'
+
+const bytes = result.readSet.serialize()
+const restored = ReadSet.deserialize(bytes)
+index.insert(subscriptionId, restored)
+```
+
+`serialize()` returns a `Buffer`. `ReadSet.deserialize(bytes)` accepts a `Uint8Array`
+or `Buffer` in the same versioned format as Rust's `ReadSet::to_bytes()`. The
+restored read set works with `intersects` and `ReadSetIndex` without the original
+connection. `toJSON()` is for inspection.
+
+Store the bytes privately. They can contain parameter values and window
+boundaries. Save the result or its hash separately. Only reuse a read set for
+the same database, query and parameters. Follow `db.changesSince(restored.version)`
+or start at the last commit you already checked against it. The event log lives
+in memory, so a restart can leave a gap. Re-query on `ERR_SQLIVE_LAGGED` or
+`ERR_SQLIVE_INVALID_READ_SET`.
+
 ### Errors
 
 Errors carry a `code`: SQLite's name for a SQLite failure, such as
@@ -192,6 +214,7 @@ Errors carry a `code`: SQLite's name for a SQLite failure, such as
 | `ERR_SQLIVE_FUTURE_VERSION` | `changesSince` asked for a version past `latest` |
 | `ERR_SQLIVE_ROLLED_BACK` | SQLite rolled a write back after an error, so nothing committed |
 | `ERR_SQLIVE_SNAPSHOT_ENDED` | SQLite ended a snapshot's read transaction; start a new one |
+| `ERR_SQLIVE_INVALID_READ_SET` | Invalid bytes or an unknown read set format version |
 | `ERR_SQLIVE_UNSUPPORTED` | A query that writes, or a database SqLive cannot follow |
 | `ERR_SQLIVE_PARAMETERS` | Too few or too many positional values, or a name the statement lacks |
 | `ERR_SQLIVE_TRANSACTION_ENDED` | A `tx` used after its callback finished |

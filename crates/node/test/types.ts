@@ -1,5 +1,5 @@
 // Type-checked by `npm run typecheck`, never run.
-import { LiveDb, ReadSetIndex, type CommitEvent, type QueryResult, type SqliveError } from '@danthegoodman/sqlive'
+import { LiveDb, ReadSet, ReadSetIndex, type CommitEvent, type QueryResult, type SqliveError } from '@danthegoodman/sqlive'
 
 interface Todo {
   id: number
@@ -21,7 +21,8 @@ async function example(): Promise<void> {
   const again = db.rerun('SELECT id, title, done FROM todos WHERE list_id = ?', [5], first.hash)
   const changed: boolean = !again.unchanged
   const index = new ReadSetIndex<number>()
-  index.insert(1, first.readSet)
+  const bytes: Uint8Array = first.readSet.serialize()
+  index.insert(1, ReadSet.deserialize(bytes))
   for await (const event of db.changesSince(first.version)) {
     const keys: number[] = index.affected(event)
     const e: CommitEvent = event
