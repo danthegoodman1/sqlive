@@ -320,8 +320,8 @@ await client.mutate('post', { room: 7, body: 'Hello' })
 ```
 
 The [two chat demos](packages/example/README.md) share one app. Live chat
-keeps SQLite open. [Cached chat](packages/example/cache/README.md) serves
-WebSocket subscribers from a file or S3 while the SQLite worker is offline.
+keeps SQLite open. [Cached chat](packages/example/cache/README.md) saves
+snapshots to a file or S3 and serves subscribers from memory while SQLite is offline.
 The [SDK guide](packages/README.md) also shows how to share a contract
 that both client and server can type-check.
 

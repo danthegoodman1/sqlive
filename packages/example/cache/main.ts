@@ -12,10 +12,10 @@ const { SQLIVE_CACHE_GET_URL: getUrl, SQLIVE_CACHE_PUT_URL: putUrl } = process.e
 if (Boolean(getUrl) !== Boolean(putUrl)) throw new Error('Provide both cache URLs or neither')
 const dir = mkdtempSync(join(tmpdir(), 'sqlive-cache-'))
 const store = getUrl && putUrl ? s3Store(getUrl, putUrl) : fileStore(join(dir, 'cache.json'))
-const app = gateway(join(dir, 'chat.db'), store)
-const server = createServer(app)
+let server: ReturnType<typeof createServer> | undefined
 try {
-  if (await store.get() !== undefined) throw new Error('Use a fresh object for this temporary database')
+  const app = await gateway(join(dir, 'chat.db'), store)
+  server = createServer(app)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const address = server.address()
@@ -30,16 +30,16 @@ try {
         client.subscribe('recent', args, rows => stream.enqueue(rows), error => stream.error(error))
       },
     }).getReader()
-    console.log('Subscribed from storage, SQLite still offline', (await updates.read()).value, app.stats)
+    console.log('Subscribed from memory, SQLite still offline', (await updates.read()).value, app.stats)
     await client.mutate('post', { room: 8, body: 'Other room' })
     console.log('Unrelated write, query skipped', app.stats)
     await client.mutate('post', { ...args, body: 'Hello SqLive' })
     console.log('Live update', (await updates.read()).value, app.stats)
-    console.log('Read back from storage', await client.query('recent', args), app.stats)
+    console.log('Read back from memory', await client.query('recent', args), app.stats)
   } finally {
     client.close()
   }
 } finally {
-  server.close()
+  server?.close()
   rmSync(dir, { recursive: true, force: true })
 }

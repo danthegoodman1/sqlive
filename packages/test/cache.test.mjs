@@ -12,7 +12,10 @@ import { fileStore } from '../example/dist/cache/store.js'
 test('100 subscribers use one stored query while the SQLite worker is offline', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'sqlive-cache-test-'))
   const path = join(dir, 'pages.json')
-  const app = gateway(join(dir, 'chat.db'), fileStore(path))
+  const store = fileStore(path)
+  const get = t.mock.method(store, 'get')
+  const database = join(dir, 'chat.db')
+  const app = await gateway(database, store)
   const server = createServer(app).listen(0, '127.0.0.1')
   await once(server, 'listening')
   const url = 'http://127.0.0.1:' + server.address().port
@@ -47,13 +50,25 @@ test('100 subscribers use one stored query while the SQLite worker is offline', 
   assert.deepEqual(cache.pages[JSON.stringify(room)].data, expected)
   assert.deepEqual(await writer.query('recent', room), expected)
   assert.deepEqual(app.stats, { wakes: 3, hits: 101, evaluations: 2 })
+  assert.equal(get.mock.callCount(), 1, 'only startup needs a GET')
+
+  app.close()
+  const restored = await gateway(database, store)
+  const reply = await restored.fetch(new Request(url + '/_sqlive/query', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'recent', args: room }),
+  }))
+  assert.deepEqual(await reply.json(), { data: expected, version: cache.version })
+  assert.equal(get.mock.callCount(), 2)
+  assert.deepEqual(restored.stats, { wakes: 0, hits: 1, evaluations: 0 })
+  restored.close()
 })
 
 test('a failed cache upload forces the next read to catch up from SQLite', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'sqlive-cache-test-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const store = fileStore(join(dir, 'pages.json'))
-  const app = gateway(join(dir, 'chat.db'), store)
+  const app = await gateway(join(dir, 'chat.db'), store)
   function call(path, name, args) {
     return app.fetch(new Request('http://localhost/_sqlive/' + path, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, args }),

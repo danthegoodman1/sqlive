@@ -665,7 +665,7 @@ Status ledger:
 | Complete | Work | Named queries, transactional mutations and subscriptions | `packages/example` runs the typed client against a temporary SQLite database over HTTP and WebSocket. |
 | Complete | Test | Inferred and shared contracts | `packages/test/contracts.ts` and the separate browser project check operation names, arguments and results, including expected compile errors. |
 | Complete | Example | Cached chat with SQLite offline | `packages/example/cache` uses a file or a private S3 object. Verified both locally, including presigned URLs against MinIO. |
-| Complete | Test | Cache hits and selective refresh | `packages/test/cache.test.mjs` connects 100 subscribers without waking SQLite, catches the mutant `cached chat refreshes unrelated rooms` and checks recovery from a failed upload. |
+| Complete | Test | Cache hits and selective refresh | `packages/test/cache.test.mjs` checks one GET per gateway across 100 subscribers and two writes, restores a saved snapshot without waking SQLite, catches the mutant `cached chat refreshes unrelated rooms` and checks recovery from a failed upload. |
 | Complete | Test | Zod defaults and transforms | `packages/test/schemas.ts` catches the mutant `SDK clients require parsed query arguments`. The chat example uses Zod 4. The packed server and client also ran with a plain parser in a project without Zod. |
 | Complete | Test | Subscription correctness | Seeded transactions compare live answers to fresh SQL. The SDK tests catch the mutant `unchanged SDK results keep stale read sets`. |
 | Complete | Test | Selective releases | Git fixtures cover SDK-only changes, dependent protocol bumps, the bootstrap boundary and retry behavior. |

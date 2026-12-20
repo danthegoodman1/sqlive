@@ -29,8 +29,8 @@ See [both chat demos](example/README.md) to run either example on its own.
 ## Cached chat with SQLite offline
 
 The [second demo](example/cache/README.md) runs the same queries and mutations
-with a separate SQLite worker. The gateway can serve new subscribers from a
-temporary file or S3 while the worker is stopped. After setup, run it from
+with a separate SQLite worker. The gateway restores its cache from a temporary
+file or S3 once at startup and serves subscribers from memory. After setup, run it from
 `packages/`.
 
 ```sh

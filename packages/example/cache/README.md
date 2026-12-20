@@ -25,9 +25,10 @@ room 7 again. The counters are cumulative.
 | Post to room 7 | 3 | 1 | 2 |
 | Read room 7 again | 3 | 2 | 2 |
 
-**Subscribing leaves `wakes` at 1.** The [gateway](gateway.ts) serves the
-initial rows from storage after the first worker exits. The final read returns
-the same `Hello SqLive` message delivered over the WebSocket.
+**Subscribing leaves `wakes` at 1.** The [gateway](gateway.ts) loads the
+snapshot once at startup and keeps the last successful upload in memory.
+Subscriptions, both posts and the final read need no further GETs. The final
+read returns the same `Hello SqLive` message delivered over the WebSocket.
 
 ## Request sequence
 
@@ -38,15 +39,15 @@ the WebSocket open through both writes.
 ```mermaid
 sequenceDiagram
     accTitle: Cached chat with three SQLite worker starts
-    accDescr: A cold read and two writes each start a worker. Subscribing and reading the final result use storage only. The room 7 post triggers a refresh and a WebSocket update.
+    accDescr: One GET at startup. A cold read and two writes each start a worker. The gateway serves subscribers and the final read from memory. The room 7 post triggers a refresh and a WebSocket update.
     participant C as Chat client
     participant G as Gateway
     participant S as File or S3
     participant W as SQLite worker
 
+    G->>S: Load snapshot at startup
+    S-->>G: Empty on first run
     C->>G: HTTP query for room 7
-    G->>S: Load snapshot
-    S-->>G: Cache miss
     G->>+W: Query room 7
     W-->>-G: Rows and read sets
     G->>S: Save snapshot
@@ -54,22 +55,16 @@ sequenceDiagram
 
     C->>G: Subscribe over WebSocket
     Note over W: Offline
-    G->>S: Load snapshot
-    S-->>G: Cached snapshot
-    G-->>C: Initial rows over WebSocket
+    G-->>C: Initial rows from memory
 
     C->>G: HTTP post to room 8
-    G->>S: Load snapshot
-    S-->>G: Rows and read sets
-    G->>+W: Commit and check read sets
+    G->>+W: Commit and check saved read sets
     W-->>-G: Room 7 unaffected
     G->>S: Save new version, same rows
     G-->>C: HTTP response
 
     C->>G: HTTP post to room 7
-    G->>S: Load snapshot
-    S-->>G: Rows and read sets
-    G->>+W: Commit and check read sets
+    G->>+W: Commit and check saved read sets
     Note over W: Rerun room 7 query
     W-->>-G: Updated rows and read sets
     G->>S: Save updated snapshot
@@ -79,9 +74,7 @@ sequenceDiagram
 
     C->>G: HTTP query for room 7
     Note over W: Offline
-    G->>S: Load snapshot
-    S-->>G: Cached snapshot
-    G-->>C: Hello SqLive
+    G-->>C: Hello SqLive from memory
 ```
 
 ## How the cache stays current
@@ -93,8 +86,9 @@ commit. The room 8 post wakes SQLite but skips the room 7 query. The room 7
 post reruns it. The gateway saves the updated snapshot before notifying clients.
 
 The [integration tests](../../test/cache.test.mjs) check that 100 subscribers
-connect without another worker start and that a failed upload forces the
-next read to catch up from SQLite.
+share one startup GET and that a new gateway can restore the saved rows and
+version with one GET while SQLite stays offline. If an upload fails, the
+next read catches up from SQLite before serving cached rows.
 
 ## Use S3 or MinIO
 
