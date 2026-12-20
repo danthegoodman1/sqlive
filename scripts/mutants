@@ -840,6 +840,10 @@ MUTANTS = [
         [("crates/live/src/read_set/template.rs", "Values::Pair(*a, *b)", "Values::Pair(*b, *a)")],
     ),
     (
+        "a watch retains the wrong number of dependencies",
+        [("packages/server/src/subscriptions.ts", "if (watch.count !== readSets.length)", "if (watch.count === 0)")],
+    ),
+    (
         "unchanged SDK results keep stale read sets",
         [("packages/server/src/subscriptions.ts", "const serialized = encode(data)",
           "const serialized = encode(data)\n      if (watch.last === serialized) return")],

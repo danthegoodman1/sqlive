@@ -43,6 +43,13 @@ function setup(t, settings = {}) {
           return db.query('SELECT body FROM messages WHERE id = ?', [room])[0].body
         },
       }),
+      selected: query({
+        args: any,
+        handler({ db }) {
+          const [{ room }] = db.query('SELECT room FROM selector')
+          return room ? db.query('SELECT body FROM messages WHERE id = ?', [room])[0].body : null
+        },
+      }),
       restricted: query({
         args: any,
         handler({ request }) {
@@ -167,6 +174,28 @@ test('equal outputs replace dependencies and follow the newly selected row', asy
   db.writeSync(tx => tx.exec("UPDATE messages SET body = 'ignored'"))
   await tick()
   assert.equal(updates.length, 2)
+})
+
+test('a watch can grow and shrink its read count without taking another watch’s keys', async t => {
+  const { app, db } = setup(t)
+  db.writeSync(tx => tx.exec('UPDATE selector SET room = 0'))
+  const selected = subscribe(app, 'selected', null)
+  const fixed = subscribe(app, 'message', { room: 2 })
+  for (const sql of [
+    'UPDATE selector SET room = 1',
+    "UPDATE messages SET body = 'first' WHERE id = 1",
+    'UPDATE selector SET room = 0',
+    "UPDATE messages SET body = 'second' WHERE id = 2",
+    'UPDATE selector SET room = 2',
+  ]) {
+    db.writeSync(tx => tx.exec(sql))
+    await tick()
+  }
+  selected.peer.close()
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'third' WHERE id = 2"))
+  await tick()
+  assert.deepEqual(selected.updates.map(m => m.data), [null, 'same', 'first', null, 'second'])
+  assert.deepEqual(fixed.updates.map(m => m.data), ['same', 'second', 'third'])
 })
 
 test('unrelated commits skip reruns, lag catches up, and close stops all work', async t => {
