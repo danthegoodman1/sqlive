@@ -387,7 +387,7 @@ Measured on an Intel Core Ultra 9 285 (24 cores) with a Micron 2 TB NVMe drive
 live on the drive unless noted, since every commit waits for fsync.
 
 ```console
-cargo run --release -p sqlive-bench [writes|queries|index|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|memory]
 cargo build --release -p chat-example
 target/release/chat-load [ROOMS] [VIEWERS] [POSTS_PER_SECOND] [SECONDS]
 ```
@@ -511,6 +511,31 @@ ten of its room, so the cost per change stays level:
 A change reaches a read set through an equality or a bound on one of the table's
 columns. A read set with neither, such as a full scan, is reached by every change to
 its table, and is checked against them until one affects it.
+
+### Time windows
+
+When the index uses a range on `ts`, it combines bounds on that column under
+the same collation. Both `ts >= ?1 AND ts < ?2` and `ts BETWEEN ?1 AND ?2` use
+the interval tree. A new timestamp above all the windows can skip the entire
+tree. The full filter still checks whether each endpoint is inclusive.
+
+`sqlive-bench ranges` follows disjoint windows, alternating commits that put
+each row in a different window with commits that fall beyond every window.
+It checks the exact subscription keys, re-runs affected queries, and replaces
+their read sets. Each run inserts 400 rows and measures the average time per
+commit, including the write. These are the medians of three runs with
+`ts >= ?1 AND ts < ?2`, using the same benchmark on `9fec683` and after the change.
+
+| Storage | Windows | Rows per commit | Before | With both bounds indexed |
+| --- | ---: | ---: | ---: | ---: |
+| tmpfs | 10,000 | 1 | 179 µs | 13.7 µs |
+| tmpfs | 100,000 | 1 | 3.91 ms | 12.1 µs |
+| NVMe | 100,000 | 1 | 8.88 ms | 4.25 ms |
+| NVMe | 100,000 | 20 | 80.3 ms | 4.49 ms |
+
+The one-time cost of querying and indexing 100,000 half-open windows on
+tmpfs rose from 134 ms to 145 ms. On disk, one durable commit still takes
+about 4 ms, so the speedup is larger when several rows share that commit.
 
 ### Memory
 
@@ -666,7 +691,7 @@ so browsers reconnect at once, and then exits.
 cargo test --workspace
 cargo run --release -p sqlive-sim [-- SEED] [--seeds N]
 scripts/mutants
-cargo run --release -p sqlive-bench [writes|queries|index|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|memory]
 
 cd crates/node
 npm ci && npm run build

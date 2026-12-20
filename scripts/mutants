@@ -739,6 +739,11 @@ MUTANTS = [
         [(INDEX, "self.intervals.extend_all(found);", "")],
     ),
     (
+        "interval bounds mix collations",
+        [(INDEX, "term.collation != collation || term.column != anchor.column",
+          "term.column != anchor.column")],
+    ),
+    (
         "in-place re-insert ignores changed anchor",
         [(INDEX, "if same_places(&slot.read_set, &read_set) {", "if true {")],
     ),

@@ -1,12 +1,12 @@
 //! An index of read sets that finds the ones an event may affect without
 //! testing each one.
 //!
-//! Each conjunction of a table's filter registers under one anchor
-//! constraint: an equality goes in a map keyed by SQLite's equality key under
-//! its collation, a one-sided bound goes in a map ordered by SQLite's
-//! comparison, a two-sided range goes in an augmented interval tree pruned by
-//! subtree maximum upper bound, and a table without a usable constraint goes
-//! in the table's bucket.
+//! Each conjunction of a table's filter registers under one column and
+//! collation, or in the table's bucket if no constraint is usable. Equalities
+//! use SQLite's equality keys. Bounds on the same column and collation
+//! combine into a range. One-sided ranges use ordered maps and two-sided
+//! ranges use an interval tree pruned by the maximum upper bound of each
+//! subtree.
 //!
 //! Internally, each entry owns a compact `u32` slot id so every bucket stores
 //! 4-byte ids instead of duplicating keys, candidate verification is an `O(1)`
@@ -159,8 +159,9 @@ impl Ord for Ordered {
     }
 }
 
-/// Augmented AVL interval tree keyed by `low`, storing `max_high` per subtree
-/// so stabbing queries prune ranges whose upper bound falls below the value.
+/// Augmented AVL interval tree keyed by `(low, high)`. Keeping both bounds
+/// in the node avoids a separate map allocation for every distinct low.
+/// The subtree maximum prunes ranges whose upper bound falls below the value.
 #[derive(Default)]
 struct IntervalTree {
     root: Option<Box<IntervalNode>>,
@@ -168,7 +169,8 @@ struct IntervalTree {
 
 struct IntervalNode {
     low: Ordered,
-    highs: BTreeMap<Ordered, Bucket>,
+    high: Ordered,
+    bucket: Bucket,
     max_high: Ordered,
     height: u8,
     left: Option<Box<IntervalNode>>,
@@ -177,11 +179,10 @@ struct IntervalNode {
 
 impl IntervalNode {
     fn new(low: Ordered, high: Ordered, id: u32) -> Box<IntervalNode> {
-        let mut highs = BTreeMap::new();
-        highs.insert(high.clone(), Bucket::One(id));
         Box::new(IntervalNode {
             low,
-            highs,
+            high: high.clone(),
+            bucket: Bucket::One(id),
             max_high: high,
             height: 1,
             left: None,
@@ -196,23 +197,14 @@ impl IntervalNode {
     fn update(&mut self) {
         self.height =
             1 + Self::height(self.left.as_deref()).max(Self::height(self.right.as_deref()));
-        let mut max_high = self
-            .highs
-            .last_key_value()
-            .expect("node has at least one interval")
-            .0
-            .clone();
-        if let Some(left) = &self.left
-            && left.max_high > max_high
-        {
-            max_high = left.max_high.clone();
+        let mut max_high = &self.high;
+        if let Some(left) = &self.left {
+            max_high = max_high.max(&left.max_high);
         }
-        if let Some(right) = &self.right
-            && right.max_high > max_high
-        {
-            max_high = right.max_high.clone();
+        if let Some(right) = &self.right {
+            max_high = max_high.max(&right.max_high);
         }
-        self.max_high = max_high;
+        self.max_high.clone_from(max_high);
     }
 
     fn balance_factor(&self) -> i16 {
@@ -267,7 +259,7 @@ impl IntervalNode {
         let Some(mut node) = node else {
             return Self::new(low, high, id);
         };
-        match low.cmp(&node.low) {
+        match (&low, &high).cmp(&(&node.low, &node.high)) {
             Ordering::Less => {
                 node.left = Some(Self::insert(node.left.take(), low, high, id));
                 Self::rebalance(node)
@@ -277,11 +269,7 @@ impl IntervalNode {
                 Self::rebalance(node)
             }
             Ordering::Equal => {
-                node.highs
-                    .entry(high)
-                    .and_modify(|bucket| bucket.insert(id))
-                    .or_insert(Bucket::One(id));
-                node.update();
+                node.bucket.insert(id);
                 node
             }
         }
@@ -294,7 +282,7 @@ impl IntervalNode {
         id: u32,
     ) -> Option<Box<IntervalNode>> {
         let mut node = node?;
-        match low.cmp(&node.low) {
+        match (low, high).cmp(&(&node.low, &node.high)) {
             Ordering::Less => {
                 node.left = Self::remove(node.left.take(), low, high, id);
                 Some(Self::rebalance(node))
@@ -304,15 +292,7 @@ impl IntervalNode {
                 Some(Self::rebalance(node))
             }
             Ordering::Equal => {
-                let empty_bucket = node
-                    .highs
-                    .get_mut(high)
-                    .is_some_and(|bucket| bucket.remove(id));
-                if empty_bucket {
-                    node.highs.remove(high);
-                }
-                if !node.highs.is_empty() {
-                    node.update();
+                if !node.bucket.remove(id) {
                     return Some(node);
                 }
                 match (node.left.take(), node.right.take()) {
@@ -351,8 +331,8 @@ impl IntervalNode {
             left.stab(value, out);
         }
         if self.low <= *value {
-            for (_, bucket) in self.highs.range(value..) {
-                bucket.extend_into(out);
+            if self.high >= *value {
+                self.bucket.extend_into(out);
             }
             if let Some(right) = &self.right {
                 right.stab(value, out);
@@ -364,9 +344,7 @@ impl IntervalNode {
         if let Some(left) = &self.left {
             left.extend_all(out);
         }
-        for bucket in self.highs.values() {
-            bucket.extend_into(out);
-        }
+        self.bucket.extend_into(out);
         if let Some(right) = &self.right {
             right.extend_all(out);
         }
@@ -376,9 +354,7 @@ impl IntervalNode {
         if let Some(left) = &self.left {
             left.for_each(f);
         }
-        for bucket in self.highs.values() {
-            bucket.for_each(&mut *f);
-        }
+        self.bucket.for_each(&mut *f);
         if let Some(right) = &self.right {
             right.for_each(f);
         }
@@ -417,15 +393,65 @@ impl IntervalTree {
     }
 }
 
+/// Index the tightest bounds on the first range's column, including a
+/// filled LIMIT window in the same ordering. An explicit range rejects
+/// NULL even if the window sorts NULLs first. The index includes both
+/// endpoints and the full filter checks strict inequalities on lookup.
+fn range_place(anchor: &Constraint, terms: &[Constraint]) -> Place {
+    let collation = anchor.collation;
+    let mut low = None;
+    let mut high = None;
+    for term in terms {
+        if term.collation != collation || term.column != anchor.column {
+            continue;
+        }
+        let (lower, upper) = match &term.condition {
+            Condition::Range(range) => (
+                range.low.as_ref().map(|(v, _)| v),
+                range.high.as_ref().map(|(v, _)| v),
+            ),
+            Condition::Window {
+                boundary,
+                descending,
+                ..
+            } if !matches!(boundary, Value::Null) => {
+                if *descending {
+                    (Some(boundary), None)
+                } else {
+                    (None, Some(boundary))
+                }
+            }
+            _ => continue,
+        };
+        if let Some(v) = lower
+            && low.is_none_or(|old| compare(v, old, collation).is_gt())
+        {
+            low = Some(v);
+        }
+        if let Some(v) = upper
+            && high.is_none_or(|old| compare(v, old, collation).is_lt())
+        {
+            high = Some(v);
+        }
+    }
+    let column = (anchor.column.clone(), collation);
+    let ordered = |value: &Value| Ordered {
+        value: value.clone(),
+        collation,
+    };
+    match (low, high) {
+        (Some(lo), Some(hi)) => Place::Interval(column, ordered(lo), ordered(hi)),
+        (Some(lo), None) => Place::From(column, ordered(lo)),
+        (None, Some(hi)) => Place::Upto(column, ordered(hi)),
+        (None, None) => Place::Whole,
+    }
+}
+
 /// Where one conjunction registers: under its first equality on a value,
 /// else its first `IS NULL`, else its first bound, else the whole table.
 /// `None` when the conjunction matches no row.
 fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
     let column = |constraint: &Constraint| (constraint.column.clone(), constraint.collation);
-    let ordered = |constraint: &Constraint, value: &Value| Ordered {
-        value: value.clone(),
-        collation: constraint.collation,
-    };
     let mut bounded = None;
     let mut null = None;
     for constraint in &conjunction.constraints {
@@ -449,30 +475,18 @@ fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
             Condition::IsNull if null.is_none() => {
                 null = Some(vec![Place::Equal(column(constraint), EqKey::Null)]);
             }
-            Condition::Range(range) if bounded.is_none() => {
-                bounded = match (&range.low, &range.high) {
-                    (Some((low, _)), Some((high, _))) => Some(vec![Place::Interval(
-                        column(constraint),
-                        ordered(constraint, low),
-                        ordered(constraint, high),
-                    )]),
-                    (Some((low, _)), None) => Some(vec![Place::From(
-                        column(constraint),
-                        ordered(constraint, low),
-                    )]),
-                    (None, Some((high, _))) => Some(vec![Place::Upto(
-                        column(constraint),
-                        ordered(constraint, high),
-                    )]),
-                    (None, None) => None,
-                };
+            Condition::Range(_) if bounded.is_none() => {
+                bounded = Some(vec![range_place(constraint, &conjunction.constraints)]);
             }
             Condition::Window {
                 boundary,
                 descending,
                 nulls_first,
             } if bounded.is_none() && !matches!(boundary, Value::Null) => {
-                let bound = ordered(constraint, boundary);
+                let bound = Ordered {
+                    value: boundary.clone(),
+                    collation: constraint.collation,
+                };
                 let mut window = vec![if *descending {
                     Place::From(column(constraint), bound)
                 } else {
@@ -957,11 +971,52 @@ impl ColumnIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Range;
 
     fn ord(n: i64) -> Ordered {
         Ordered {
             value: Value::Integer(n),
             collation: Collation::Binary,
+        }
+    }
+
+    #[test]
+    fn separate_bounds_register_as_one_interval() {
+        let from = |n| {
+            Condition::Range(Box::new(Range {
+                low: Some((Value::Integer(n), true)),
+                high: None,
+            }))
+        };
+        let upto = |n| {
+            Condition::Range(Box::new(Range {
+                low: None,
+                high: Some((Value::Integer(n), false)),
+            }))
+        };
+        let window = |n, descending| Condition::Window {
+            boundary: Value::Integer(n),
+            descending,
+            nulls_first: true,
+        };
+        for conditions in [
+            vec![from(10), upto(20)],
+            vec![upto(20), from(10)],
+            vec![from(0), upto(30), from(10), upto(20)],
+            vec![from(10), window(20, false)],
+            vec![upto(20), window(10, true)],
+        ] {
+            let constraints = conditions
+                .into_iter()
+                .map(|condition| Constraint {
+                    column: "ts".into(),
+                    collation: Collation::Binary,
+                    condition,
+                })
+                .collect();
+            let places = places(&Conjunction { constraints }).unwrap();
+            assert!(matches!(places.as_slice(), [Place::Interval(_, low, high)]
+                if *low == ord(10) && *high == ord(20)));
         }
     }
 
@@ -973,7 +1028,7 @@ mod tests {
         let (rh, rm) = verify_avl(node.right.as_deref());
         assert!((i16::from(lh) - i16::from(rh)).abs() <= 1, "unbalanced");
         assert_eq!(node.height, 1 + lh.max(rh));
-        let mut expected_max = node.highs.last_key_value().unwrap().0.clone();
+        let mut expected_max = node.high.clone();
         if let Some(m) = lm
             && m > expected_max
         {
