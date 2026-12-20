@@ -1,14 +1,8 @@
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import { isCall, isCommand, paths, type Call, type Result } from '@danthegoodman/sqlive-protocol'
 import type { Socket } from '@danthegoodman/sqlive-server'
-import type { ObjectStore } from './store.js'
-import type { Cache, WorkerReply } from './worker.js'
+import type { Hypervisor } from './hypervisor.js'
+import type { Cache } from './worker.js'
 
-const run = promisify(execFile)
-const worker = fileURLToPath(new URL('worker.js', import.meta.url))
 const failure = { error: { code: 'invalid_args', message: 'Invalid chat request' } }
 
 // Only public rows and their version cross the gateway.
@@ -16,15 +10,11 @@ function snapshot(cache: Cache, key: string) {
   return { data: cache.pages[key]!.data, version: cache.version }
 }
 
-export async function gateway(database: string, store: ObjectStore) {
-  // This gateway is the only writer. Restore once, then keep the last saved snapshot.
-  const stored = await store.get()
-  if (stored !== undefined && !existsSync(database)) throw new Error('Use a fresh object for this temporary database')
-  let cache: Cache = stored === undefined ? { version: 0, pages: {} } : JSON.parse(stored)
+export function gateway(host: Hypervisor) {
   const listeners = new Set<(key: string, result: Result) => void>()
   const stats = { wakes: 0, hits: 0, evaluations: 0 }
 
-  // One writer orders cache fills, subscription snapshots and commits.
+  // Order cache fills, subscription snapshots and commits for this gateway.
   let tail = Promise.resolve()
   function ordered<T>(work: () => Promise<T>) {
     const next = tail.then(work)
@@ -32,31 +22,22 @@ export async function gateway(database: string, store: ObjectStore) {
     return next
   }
 
-  // A failed PUT may have left a committed write ahead of the stored version.
-  let needsRefresh = false
   async function access(call: Call) {
     const key = JSON.stringify(call.args)
-    if (call.name === 'recent' && !needsRefresh && cache.pages[key]) {
+    const cache = host.published
+    if (call.name === 'recent' && cache?.pages[key]) {
       stats.hits++
       return snapshot(cache, key)
     }
 
     stats.wakes++
-    needsRefresh = true
-    const task = run(process.execPath, [worker, database])
-    task.child.stdin!.end(JSON.stringify({ cache, call }))
-    // execFile resolves after the database process exits.
-    const { stdout } = await task
-    const result: WorkerReply = JSON.parse(stdout)
-    await store.put(JSON.stringify(result.cache))
-    cache = result.cache
-    needsRefresh = false
+    const result = await host.wake(call)
     stats.evaluations += result.updated.length
     for (const id of result.updated) {
-      const page = snapshot(cache, id)
+      const page = snapshot(result.cache, id)
       for (const send of listeners) send(id, page)
     }
-    return result.reply ?? snapshot(cache, key)
+    return result.reply ?? snapshot(result.cache, key)
   }
 
   return {

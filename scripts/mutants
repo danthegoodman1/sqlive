@@ -845,6 +845,12 @@ MUTANTS = [
         [("packages/example/cache/worker.ts", "cache.version !== before", "cache.version !== db.version")],
     ),
     (
+        "hypervisor publishes before storage confirms the upload",
+        [("packages/example/cache/hypervisor.ts",
+          "await store.put(JSON.stringify(result.cache))\n      cache = result.cache\n      needsRefresh = false",
+          "cache = result.cache\n      needsRefresh = false\n      await store.put(JSON.stringify(result.cache))")],
+    ),
+    (
         "SDK clients require parsed query arguments",
         [("packages/server/src/operations.ts", "Query<infer I, infer O, any> ? Operation<I, O>",
           "Query<any, infer O, infer Parsed> ? Operation<Parsed, O>")],
