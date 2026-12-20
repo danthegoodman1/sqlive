@@ -47,7 +47,7 @@ fn query(rng: &mut Rng) -> (String, Vec<Value>) {
         params.push(value(rng));
         format!("?{}", params.len())
     };
-    let filter = match rng.below(12) {
+    let filter = match rng.below(15) {
         0..=2 => format!("{column} = {}", param(rng)),
         3 => format!("{column} IN ({}, {})", param(rng), param(rng)),
         4 => format!("{column} > {}", param(rng)),
@@ -57,6 +57,14 @@ fn query(rng: &mut Rng) -> (String, Vec<Value>) {
         8 => format!("{column} = {} COLLATE NOCASE", param(rng)),
         9 => format!("{column} = {} OR {column} IS NULL", param(rng)),
         10 => format!("{column} IS NOT NULL AND a = {}", param(rng)),
+        11 => format!("a = {} AND b IS {}", param(rng), param(rng)),
+        12 => format!("b = {} COLLATE RTRIM AND c = {}", param(rng), param(rng)),
+        13 => format!(
+            "c IS {} AND a = {} AND b = {}",
+            param(rng),
+            param(rng),
+            param(rng)
+        ),
         _ => "1".to_owned(),
     };
     let tail = match rng.below(4) {
@@ -465,4 +473,149 @@ fn reinsert_churn_and_bucket_transitions_match_brute_force() {
         let got: Vec<u32> = index.affected(&event).collect();
         assert_eq!(got, expected, "room={room}, ts={ts}");
     }
+}
+
+#[test]
+fn compound_keys_recheck_both_images_and_unknown_columns() -> sqlive::Result<()> {
+    let db = common::open(
+        "index-compound",
+        "CREATE TABLE t (a, b TEXT COLLATE NOCASE, c TEXT COLLATE RTRIM, v AS (a + 1));",
+    );
+    let queries = [
+        "SELECT * FROM t WHERE a = 1.0 AND b = 'A' AND c IS 'r '",
+        "SELECT * FROM t WHERE a = 2 AND b = 'b' AND c = 's'",
+        "SELECT * FROM t WHERE a = 1 AND b = 'z'",
+        "SELECT * FROM t WHERE b = 'z' AND a = 1",
+        "SELECT * FROM t WHERE a = 1 AND v = 100",
+        "SELECT * FROM t WHERE v = 100 AND a = 2",
+        "SELECT * FROM t WHERE a = 1 AND b = 'A' AND c > 'z'",
+        "SELECT * FROM t WHERE a = 1 AND b = 'A' UNION ALL SELECT * FROM t WHERE a = 2 AND b = 'b'",
+    ];
+    let mut index = ReadSetIndex::new();
+    let mut brute = BTreeMap::new();
+    for (key, sql) in queries.iter().enumerate() {
+        let rs = db.query(sql, (), |_| Ok(()))?.read_set;
+        index.insert(key, ReadSet::from_bytes(&rs.to_bytes())?);
+        brute.insert(key, rs);
+    }
+    for (sql, expected) in [
+        ("INSERT INTO t VALUES (1, 'a', 'r')", vec![0, 4, 7]),
+        ("UPDATE t SET a=2, b='B', c='s  '", vec![0, 1, 4, 5, 7]),
+        (
+            "UPDATE t SET a=1, b=CAST(x'ff' AS TEXT), c='r'",
+            vec![0, 1, 2, 3, 4, 5, 7],
+        ),
+        ("DELETE FROM t", vec![0, 2, 3, 4, 7]),
+    ] {
+        let event = commit(&db, sql, &[]);
+        let hits = brute
+            .iter()
+            .filter(|(_, rs)| rs.intersects(&event))
+            .map(|(&k, _)| k)
+            .collect::<Vec<_>>();
+        assert_eq!(hits, expected, "{sql}");
+        assert_eq!(index.affected(&event).collect::<Vec<_>>(), hits, "{sql}");
+    }
+    // Drop multiple compound registrations, then reuse those slots.
+    for key in [7, 1, 0] {
+        index.remove(&key);
+    }
+    index.insert(0, db.query("SELECT 1", (), |_| Ok(()))?.read_set);
+    let whole = CommitEvent {
+        version: db.version() + 1,
+        schema_changed: false,
+        changes: vec![],
+        whole_tables: vec!["T".into()],
+    };
+    assert_eq!(index.affected(&whole).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
+    Ok(())
+}
+
+#[test]
+fn projection_changes_invalidate_the_shared_column_check() -> sqlive::Result<()> {
+    let db = common::open(
+        "index-projection",
+        "CREATE TABLE t(tenant, room, title, seen); INSERT INTO t VALUES (1, 2, 'x', 0);",
+    );
+    for suffix in ["", " WHERE tenant=1", " WHERE tenant=1 AND room=2"] {
+        let read = |column: &str| {
+            db.query(&format!("SELECT {column} FROM t{suffix}"), (), |_| Ok(()))
+                .unwrap()
+                .read_set
+        };
+        let mut index = ReadSetIndex::new();
+        let title = read("title");
+        for id in (0..150).rev() {
+            index.insert(id, title.clone());
+        }
+        let unseen = commit(&db, "UPDATE t SET seen=seen+1", &[]);
+        assert_eq!(index.affected(&unseen).count(), 0);
+        index.insert(57, read("seen"));
+        assert_eq!(index.affected(&unseen).count(), 0);
+        let seen = commit(&db, "UPDATE t SET seen=seen+1", &[]);
+        assert_eq!(index.affected(&seen).collect::<Vec<_>>(), [57]);
+        let both = commit(&db, "UPDATE t SET title=title||'x', seen=seen+1", &[]);
+        assert!(index.affected(&both).eq(0..150));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_large_suffix_can_match_after_trimming() -> sqlive::Result<()> {
+    let db = common::open("index-rtrim", "CREATE TABLE t(k, body TEXT COLLATE RTRIM)");
+    let long = format!("x{}", " ".repeat(8192));
+    let mut index = ReadSetIndex::new();
+    for (key, value) in ["x", "y", &long].iter().enumerate() {
+        index.insert(
+            key,
+            db.query(
+                "SELECT k FROM t WHERE k=1 AND body=?1",
+                [*value],
+                |_| Ok(()),
+            )?
+            .read_set,
+        );
+    }
+    let insert = commit(&db, "INSERT INTO t VALUES(1, ?1)", &[Value::Text(long)]);
+    assert_eq!(index.affected(&insert).collect::<Vec<_>>(), [0, 2]);
+    let insert = commit(&db, "INSERT INTO t VALUES(1, 'x')", &[]);
+    assert_eq!(index.affected(&insert).collect::<Vec<_>>(), [0, 2]);
+    Ok(())
+}
+
+#[test]
+fn large_buckets_check_later_rows_and_flush_on_a_change_of_key() -> sqlive::Result<()> {
+    let db = common::open(
+        "index-groups",
+        "CREATE TABLE t(room, n, body, seen);
+         INSERT INTO t VALUES (1,1,'a',0), (1,2,'b',0), (1,3,'c',0), (2,4,'d',0), (1,5,'e',0);",
+    );
+    let mut index = ReadSetIndex::new();
+    for id in 0..200 {
+        let room = 1 + id % 2;
+        let from = 1 + id % 6;
+        let read = db.query(
+            "SELECT body FROM t WHERE room=? AND n>=?",
+            [room, from],
+            |_| Ok(()),
+        )?;
+        index.insert(id, read.read_set);
+    }
+    let event = commit_all(
+        &db,
+        &[
+            ("UPDATE t SET seen=1 WHERE n=1".into(), vec![]),
+            (
+                "UPDATE t SET body='new' WHERE n BETWEEN 2 AND 4".into(),
+                vec![],
+            ),
+            ("UPDATE t SET room=2 WHERE n=5".into(), vec![]),
+        ],
+    );
+    let expected: Vec<_> = (0..200)
+        .filter(|id| index.get(id).unwrap().intersects(&event))
+        .collect();
+    assert!(!expected.is_empty() && expected.len() < index.len());
+    assert_eq!(index.affected(&event).collect::<Vec<_>>(), expected);
+    Ok(())
 }

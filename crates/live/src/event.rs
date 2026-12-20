@@ -66,22 +66,45 @@ pub enum Op {
     Delete,
 }
 
+/// One layout shared by the old and new rows of a table. For wide
+/// tables, keep a permutation for binary search without moving values.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RowColumns {
+    pub names: Box<[String]>,
+    ordered: Box<[usize]>,
+}
+
+impl RowColumns {
+    pub fn new(names: Box<[String]>) -> Self {
+        let mut ordered = if names.len() > 16 {
+            (0..names.len()).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        ordered.sort_unstable_by(|&a, &b| crate::schema::cmp_ignoring_case(&names[a], &names[b]));
+        Self {
+            names,
+            ordered: ordered.into_boxed_slice(),
+        }
+    }
+}
+
 /// A row's stored columns, in table order. `VIRTUAL` generated columns are
 /// left out, since SQLite computes them on read.
 #[derive(Clone, PartialEq)]
 pub struct Row {
-    columns: Arc<[String]>,
+    columns: Arc<RowColumns>,
     values: Vec<Value>,
 }
 
 impl Row {
-    pub(crate) fn new(columns: Arc<[String]>, values: Vec<Value>) -> Row {
-        debug_assert_eq!(columns.len(), values.len());
+    pub(crate) fn new(columns: Arc<RowColumns>, values: Vec<Value>) -> Row {
+        debug_assert_eq!(columns.names.len(), values.len());
         Row { columns, values }
     }
 
     pub fn columns(&self) -> &[String] {
-        &self.columns
+        &self.columns.names
     }
 
     pub fn values(&self) -> &[Value] {
@@ -91,13 +114,34 @@ impl Row {
     /// The value of a column, matched without regard to ASCII case, as SQL
     /// identifiers are.
     pub fn get(&self, column: &str) -> Option<&Value> {
-        self.index(column).map(|i| &self.values[i])
+        self.index_from(column, &mut 0).map(|i| &self.values[i])
     }
 
-    pub(crate) fn index(&self, column: &str) -> Option<usize> {
-        self.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(column))
+    /// A read set visits column names in sorted order. Try the next
+    /// name first so a wide projection can walk the layout in one pass.
+    pub(crate) fn index_from(&self, column: &str, next: &mut usize) -> Option<usize> {
+        let order = &self.columns.ordered;
+        if order.is_empty() {
+            return self
+                .columns()
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(column));
+        }
+        if let Some(&i) = order.get(*next)
+            && self.columns.names[i].eq_ignore_ascii_case(column)
+        {
+            *next += 1;
+            return Some(i);
+        }
+        let i = order
+            .binary_search_by(|&i| crate::schema::cmp_ignoring_case(&self.columns.names[i], column))
+            .ok()?;
+        *next = i + 1;
+        Some(order[i])
+    }
+
+    pub(crate) fn shares_layout(&self, other: &Row) -> bool {
+        Arc::ptr_eq(&self.columns, &other.columns)
     }
 
     /// The memory the row's values hold. Every row of a table shares its
@@ -145,7 +189,7 @@ fn literal(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 impl fmt::Debug for Row {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("{")?;
-        for (i, (column, value)) in self.columns.iter().zip(&self.values).enumerate() {
+        for (i, (column, value)) in self.columns().iter().zip(&self.values).enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }

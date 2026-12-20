@@ -2,6 +2,7 @@
 
 use rusqlite::types::{ToSqlOutput, Value};
 use rusqlite::{Statement, ToSql};
+use std::collections::BTreeMap;
 
 /// A query's parameters, read out as values so a read set can record the
 /// keys a query asked for.
@@ -22,11 +23,32 @@ impl Default for ParamValues {
     }
 }
 
+/// Values in SQLite slot order, borrowed until the query plan is bound.
+/// Only named parameters need a separate ordering.
+pub(crate) enum Bound<'a> {
+    Positional(&'a [Value]),
+    Named(Vec<&'a Value>),
+}
+
+impl Bound<'_> {
+    /// Only copy values used by a constraint. SQLite binds NaN as NULL.
+    pub fn value(&self, index: usize) -> Option<Value> {
+        let value = match self {
+            Bound::Positional(values) => values.get(index)?,
+            Bound::Named(values) => *values.get(index)?,
+        };
+        Some(match value {
+            Value::Real(real) if real.is_nan() => Value::Null,
+            other => other.clone(),
+        })
+    }
+}
+
 impl ParamValues {
     /// Binds every value to a statement whose parameters are unbound (all
     /// `NULL`), resolving bare named keys against `:`, `@`, and `$` prefixes.
     pub fn bind(&self, statement: &mut Statement<'_>) -> rusqlite::Result<()> {
-        self.bind_with_dirty(statement, false)
+        self.bind_with_dirty(statement, false, None).map(drop)
     }
 
     /// Binds every value to `statement`. When `dirty_params` is set and
@@ -36,7 +58,8 @@ impl ParamValues {
         &self,
         statement: &mut Statement<'_>,
         dirty_params: bool,
-    ) -> rusqlite::Result<()> {
+        names: Option<&BTreeMap<String, usize>>,
+    ) -> rusqlite::Result<Bound<'_>> {
         let expected = statement.parameter_count();
         match self {
             ParamValues::Positional(values) => {
@@ -49,6 +72,7 @@ impl ParamValues {
                 for (i, value) in values.iter().enumerate() {
                     statement.raw_bind_parameter(i + 1, value)?;
                 }
+                Ok(Bound::Positional(values))
             }
             ParamValues::Named(values) => {
                 if dirty_params {
@@ -56,13 +80,26 @@ impl ParamValues {
                         statement.raw_bind_parameter(i, Value::Null)?;
                     }
                 }
+                // A planned query uses the very same slots to bind its
+                // constraints. Public bind and unplanned SQL need no list.
+                let mut slots = if names.is_some() {
+                    vec![&Value::Null; expected]
+                } else {
+                    Vec::new()
+                };
                 for (name, value) in values {
-                    let index = resolve_parameter_index(statement, name)?;
+                    let index = match names.and_then(|names| names.get(name)) {
+                        Some(&index) => index,
+                        None => resolve_parameter_index(statement, name)?,
+                    };
                     statement.raw_bind_parameter(index, value)?;
+                    if names.is_some() {
+                        slots[index - 1] = value;
+                    }
                 }
+                Ok(Bound::Named(slots))
             }
         }
-        Ok(())
     }
 
     pub(crate) fn is_named(&self) -> bool {

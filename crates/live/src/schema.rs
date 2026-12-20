@@ -2,6 +2,7 @@
 //! affinities, collations, and how to address a row.
 
 use crate::compare::{Affinity, Collation};
+use crate::event::RowColumns;
 use rusqlite::Connection;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -41,7 +42,7 @@ pub(crate) struct Table {
     /// Every column, in `cid` order.
     pub columns: Vec<Column>,
     /// Names of the stored columns: the layout of a [`crate::Row`].
-    pub stored: Arc<[String]>,
+    pub stored: Arc<RowColumns>,
     /// The `cid` of each stored column.
     pub stored_cids: Vec<usize>,
     /// The `cid`s of the primary key, in key order.
@@ -68,7 +69,7 @@ impl Table {
         self.select_batch.get_or_init(|| {
             let rowid = self.rowid_name.expect("rowid table");
             let list = self
-                .stored
+                .stored.names
                 .iter()
                 .map(|c| quote(c))
                 .collect::<Vec<_>>()
@@ -107,6 +108,13 @@ pub(crate) fn lowercase(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Orders names as their lowercase forms order.
+pub(crate) fn cmp_ignoring_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .cmp(b.bytes().map(|b| b.to_ascii_lowercase()))
+}
+
 impl Schema {
     pub fn table(&self, name: &str) -> Option<&Arc<Table>> {
         self.tables.get(lowercase(name).as_ref())
@@ -133,8 +141,18 @@ impl Schema {
             .collect::<rusqlite::Result<_>>()?;
         let mut tables = BTreeMap::new();
         let mut by_index = Vec::with_capacity(names.len());
+        let mut info = conn.prepare(
+            "SELECT cid, name, type, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid",
+        )?;
         for (index, (name, without_rowid, strict)) in names.into_iter().enumerate() {
-            let table = Arc::new(load_table(conn, &name, index, without_rowid, strict)?);
+            let table = Arc::new(load_table(
+                conn,
+                &mut info,
+                &name,
+                index,
+                without_rowid,
+                strict,
+            )?);
             tables.insert(name.to_ascii_lowercase(), table.clone());
             by_index.push(table);
         }
@@ -148,13 +166,12 @@ impl Schema {
 
 fn load_table(
     conn: &Connection,
+    info: &mut rusqlite::Statement<'_>,
     name: &str,
     index: usize,
     without_rowid: bool,
     strict: bool,
 ) -> rusqlite::Result<Table> {
-    let mut info = conn
-        .prepare("SELECT cid, name, type, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid")?;
     let rows: Vec<(usize, String, String, i64, i64)> = info
         .query_map([name], |r| {
             Ok((
@@ -193,7 +210,7 @@ fn load_table(
         Vec::new()
     };
     let stored_cids: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].stored).collect();
-    let stored: Arc<[String]> = stored_cids
+    let stored: Box<[String]> = stored_cids
         .iter()
         .map(|&i| columns[i].name.clone())
         .collect();
@@ -238,7 +255,7 @@ fn load_table(
         name: Arc::from(name),
         index,
         columns,
-        stored,
+        stored: Arc::new(RowColumns::new(stored)),
         stored_cids,
         pk,
         pk_collations,

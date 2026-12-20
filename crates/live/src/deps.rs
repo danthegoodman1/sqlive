@@ -6,6 +6,7 @@
 //! bytecode opens, and every column of each counts.
 
 use crate::read_set::Recorded;
+use crate::schema::Schema;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
 use sqlite3_parser::lexer::Scanner;
@@ -91,8 +92,31 @@ const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "json
 pub(crate) fn resolve(
     conn: &Connection,
     sql: &str,
+    schema: &Schema,
     views: &BTreeSet<String>,
     explains: bool,
+    reads: &mut Reads,
+) -> rusqlite::Result<bool> {
+    // The snapshot already knows every ordinary and shadow table.
+    // Only other names need the catalog and module queries.
+    let special: Vec<_> = reads
+        .values()
+        .filter(|read| schema.table(read.name()).is_none())
+        .map(|read| read.name().to_owned())
+        .collect();
+    let mut every_commit = !special.is_empty() && resolve_special(conn, special, reads)?;
+    if !explains && joins_by_name(sql, views) {
+        every_commit |= !add_opened(conn, sql, reads)?;
+        for read in reads.values_mut() {
+            read.record_every_column();
+        }
+    }
+    Ok(every_commit)
+}
+
+fn resolve_special(
+    conn: &Connection,
+    names: Vec<String>,
     reads: &mut Reads,
 ) -> rusqlite::Result<bool> {
     let mut kind = conn.prepare_cached(
@@ -107,7 +131,6 @@ pub(crate) fn resolve(
         "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
     )?;
     let mut every_commit = false;
-    let names: Vec<String> = reads.values().map(|t| t.name().to_owned()).collect();
     for name in names {
         let key = name.to_ascii_lowercase();
         let found = kind
@@ -161,12 +184,6 @@ pub(crate) fn resolve(
                 let is_function = module.query_row([&name], |r| r.get::<_, i64>(0))? > 0;
                 every_commit |= is_function && !PURE_FUNCTIONS.contains(&key.as_str());
             }
-        }
-    }
-    if !explains && joins_by_name(sql, views) {
-        every_commit |= !add_opened(conn, sql, reads)?;
-        for read in reads.values_mut() {
-            read.record_every_column();
         }
     }
     Ok(every_commit)
