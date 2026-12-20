@@ -616,7 +616,7 @@ impl Live {
                 &mut self.summary.subscriptions,
             )?;
         }
-        self.sync_index();
+        self.sync_index()?;
         self.check_reflected()?;
         let latest = db.version();
         let oracle = self.oracle.as_ref().expect("open");
@@ -747,7 +747,7 @@ impl Live {
 
     /// Indexes each subscription's held read set, replacing older ones and
     /// removing those no subscription holds.
-    fn sync_index(&mut self) {
+    fn sync_index(&mut self) -> Result<(), String> {
         let mut held: BTreeMap<u64, &sqlive::ReadSet> = BTreeMap::new();
         for subscription in &self.subscriptions {
             if let Some(h) = &subscription.held {
@@ -761,16 +761,29 @@ impl Live {
             .copied()
             .collect();
         for id in gone {
-            self.indexed.remove(&id);
-            self.index.remove(&id);
+            let expected = self.indexed.remove(&id).unwrap();
+            if self.index.remove(&id).as_ref() != Some(&expected) {
+                return Err(format!(
+                    "index removed the wrong read set for subscription {id}"
+                ));
+            }
         }
         // A newer read set replaces the indexed one in place.
         for (id, read_set) in held {
             if self.indexed.get(&id).map(sqlive::ReadSet::version) != Some(read_set.version()) {
-                self.index.insert(id, read_set.clone());
+                // Rebuild independently as a gateway would. Compare the
+                // complete encoding, including each bound value's type and bits.
+                let bytes = read_set.to_bytes();
+                let restored = sqlive::ReadSet::from_bytes(&bytes)
+                    .map_err(|e| format!("index decoding read set {id}: {e}"))?;
+                self.index.insert(id, restored);
+                if self.index.get_owned(&id).map(|set| set.to_bytes()) != Some(bytes) {
+                    return Err(format!("index changed the read set for subscription {id}"));
+                }
                 self.indexed.insert(id, read_set.clone());
             }
         }
+        Ok(())
     }
 
     /// With faults off, brings every subscription up to date and checks it.

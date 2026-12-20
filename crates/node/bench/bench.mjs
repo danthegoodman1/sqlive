@@ -3,6 +3,7 @@
 // index.
 //
 //     npm run bench [-- writes|queries|index|scaling]
+//     node --expose-gc bench/bench.mjs restored
 //
 // Databases live in target/bench at the repository root, on disk, since
 // every commit waits for fsync; `SQLIVE_BENCH_DIR` moves them. Run with
@@ -12,7 +13,8 @@
 import { mkdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { LiveDb, ReadSetIndex } from '../index.mjs'
+import { setImmediate } from 'node:timers/promises'
+import { LiveDb, ReadSet, ReadSetIndex } from '../index.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const which = process.argv[2]
@@ -312,6 +314,42 @@ function scaling() {
   }
 }
 
+// Native allocations are outside V8's heap. Let temporary JS wrappers and
+// their native handles be finalized before sampling the process RSS.
+async function restored() {
+  if (!global.gc) throw new Error('Run this benchmark with --expose-gc')
+  async function rss() {
+    for (let i = 0; i < 3; i++) {
+      global.gc()
+      await setImmediate()
+    }
+    return process.memoryUsage().rss
+  }
+  const db = new LiveDb(join(freshDir('restored'), 'bench.db'))
+  db.writeSync(tx => tx.exec('CREATE TABLE messages(id INTEGER PRIMARY KEY, user_id INTEGER, body TEXT)'))
+  const snapshot = db.snapshot()
+  const index = new ReadSetIndex()
+  const users = 1_000_000
+  const warmup = 2_000
+  let before
+  for (let id = 1; id <= warmup + users; id++) {
+    const { readSet } = snapshot.query('SELECT id, body FROM messages WHERE user_id = ?', [id])
+    index.insert(id, ReadSet.deserialize(readSet.serialize()))
+    if (id % 1000 === 0) await setImmediate()
+    if (id === warmup) before = await rss()
+  }
+  const bytes = await rss() - before
+  snapshot.close()
+  const stream = db.changes()
+  const selected = users / 2
+  db.writeSync(tx => tx.run('INSERT INTO messages(user_id) VALUES (?)', [selected]))
+  const hits = index.affected(stream.tryNext())
+  if (index.size !== users + warmup || hits.length !== 1 || hits[0] !== selected) throw new Error('Wrong subscriptions')
+  db.close()
+  console.log(`${users} distinct restored queries, RSS grew by ${bytes} bytes (${Math.round(bytes / users)} bytes each)`)
+}
+
+if (which === 'restored') await restored()
 if (runs('writes')) await writes()
 if (runs('queries')) await queries()
 if (runs('index')) await index()

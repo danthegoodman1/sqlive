@@ -2,6 +2,7 @@
 //! have changed it.
 
 mod codec;
+pub(crate) mod template;
 
 use crate::constraints::Filter;
 use crate::event::{CommitEvent, Op, RowChange, Version};
@@ -177,11 +178,15 @@ impl TableRead {
     }
 
     /// Whether a change to a column we read reaches the filter.
-    pub(crate) fn matches_rows(&self, change: &RowChange) -> bool {
+    fn matches_rows<'a>(
+        &'a self,
+        change: &RowChange,
+        bind: impl Fn(&'a Value) -> &'a Value + Copy,
+    ) -> bool {
         [&change.old, &change.new]
             .into_iter()
             .flatten()
-            .any(|row| self.filter.matches(row))
+            .any(|row| self.filter.matches_with(row, bind))
     }
 }
 
@@ -324,13 +329,21 @@ impl ReadSet {
 
     /// Whether one row change may have changed the query's result.
     pub fn affected_by(&self, change: &RowChange) -> bool {
+        self.affected_by_with(change, std::convert::identity)
+    }
+
+    fn affected_by_with<'a>(
+        &'a self,
+        change: &RowChange,
+        bind: impl Fn(&'a Value) -> &'a Value + Copy,
+    ) -> bool {
         let Some(table) = self.table(&change.table) else {
             return false;
         };
         if change.op == Op::Update && !table.columns.reads_changed_column(change) {
             return false;
         }
-        table.matches_rows(change)
+        table.matches_rows(change, bind)
     }
 }
 

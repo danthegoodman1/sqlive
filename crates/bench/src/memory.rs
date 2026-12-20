@@ -4,7 +4,7 @@
 //! own heap.
 
 use crate::{BODY, CHATS, QUERY, fill, fresh_dir, heap, peak, reset_peak, sqlite_heap};
-use sqlive::{LiveDb, Options, ReadSetIndex};
+use sqlive::{LiveDb, Options, ReadSet, ReadSetIndex};
 
 const ROOMS: i64 = 10_000;
 const SUBSCRIPTIONS: u32 = 100_000;
@@ -13,7 +13,7 @@ const EVENTS: usize = 4_096;
 /// Rows each bulk transaction writes.
 const BULK: i64 = 200_000;
 
-fn megabytes(bytes: usize) -> f64 {
+fn mebibytes(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
@@ -22,6 +22,53 @@ fn status_kb(field: &str) -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with(field))?;
     line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// One independently restored read set per user, with no shared query
+/// metadata surviving the trip through the wire format.
+pub fn restored() -> sqlive::Result<()> {
+    const USERS: u32 = 1_000_000;
+    const SQL: &str = "SELECT id, body FROM messages WHERE user_id = ?";
+    let dir = fresh_dir("restored");
+    let db = LiveDb::open(dir.join("bench.db").to_string_lossy())?;
+    db.write(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY, user_id INTEGER, body TEXT)",
+        )
+    })?;
+    let snapshot = db.snapshot()?;
+    let encoded = |id: u32| {
+        snapshot
+            .query(SQL, [i64::from(id)], |_| Ok(()))
+            .map(|q| q.read_set.to_bytes())
+    };
+    let first = encoded(0)?;
+    let rss = status_kb("VmRSS:");
+    let before = heap();
+    let mut index = ReadSetIndex::new();
+    for id in 0..USERS {
+        index.insert(id, ReadSet::from_bytes(&encoded(id)?)?);
+    }
+    let bytes = heap() - before;
+    let resident = rss
+        .zip(status_kb("VmRSS:"))
+        .map(|(a, b)| b.saturating_sub(a) * 1024);
+    assert_eq!(index.len(), USERS as usize);
+    assert_eq!(index.get_owned(&0).unwrap().to_bytes(), first);
+    drop(snapshot);
+    let mut stream = db.changes();
+    let selected = USERS / 2;
+    db.write(|tx| tx.execute("INSERT INTO messages(user_id) VALUES (?)", [selected]))?;
+    let event = stream.try_next().expect("insert committed")?;
+    assert!(index.affected(&event).eq([selected]));
+    println!(
+        "{USERS} distinct restored queries, {bytes} bytes of Rust heap ({} bytes each)",
+        bytes / USERS as usize
+    );
+    if let Some(bytes) = resident {
+        println!("RSS grew by {bytes} bytes");
+    }
+    Ok(())
 }
 
 pub fn run() -> sqlive::Result<()> {
@@ -67,23 +114,23 @@ pub fn run() -> sqlive::Result<()> {
     println!("| Held | Count | Rust heap | Per item |");
     println!("| --- | ---: | ---: | ---: |");
     println!(
-        "| Chat-query read sets, held alone | {SUBSCRIPTIONS} | {:.1} MB | {} bytes |",
-        megabytes(read_set_bytes),
+        "| Chat-query read sets, held alone | {SUBSCRIPTIONS} | {:.1} MiB | {} bytes |",
+        mebibytes(read_set_bytes),
         read_set_bytes / SUBSCRIPTIONS as usize
     );
     println!(
-        "| Chat-query read sets in a `ReadSetIndex` | {SUBSCRIPTIONS} | {:.1} MB | {} bytes |",
-        megabytes(index_bytes),
+        "| Chat-query read sets in a `ReadSetIndex` | {SUBSCRIPTIONS} | {:.1} MiB | {} bytes |",
+        mebibytes(index_bytes),
         index_bytes / SUBSCRIPTIONS as usize
     );
     println!(
-        "| Retained events, each inserting one chat | {EVENTS} | {:.1} MB | {} bytes |",
-        megabytes(log_bytes),
+        "| Retained events, each inserting one chat | {EVENTS} | {:.1} MiB | {} bytes |",
+        mebibytes(log_bytes),
         log_bytes / EVENTS
     );
     println!(
-        "\nSQLite's heap: {:.1} MB. Process RSS: {:.0} MB (peak {:.0} MB).",
-        megabytes(sqlite_heap() as usize),
+        "\nSQLite's heap: {:.1} MiB. Process RSS: {:.0} MiB (peak {:.0} MiB).",
+        mebibytes(sqlite_heap() as usize),
         status_kb("VmRSS:").unwrap_or(0) as f64 / 1024.0,
         status_kb("VmHWM:").unwrap_or(0) as f64 / 1024.0
     );
@@ -105,9 +152,9 @@ pub fn run() -> sqlive::Result<()> {
     ] {
         let (peak, left) = bulk(options)?;
         println!(
-            "| {label} | {:.1} MB | {:.1} MB |",
-            megabytes(peak),
-            megabytes(left)
+            "| {label} | {:.1} MiB | {:.1} MiB |",
+            mebibytes(peak),
+            mebibytes(left)
         );
     }
     Ok(())
