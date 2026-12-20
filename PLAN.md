@@ -686,3 +686,12 @@ Status ledger:
 | Complete | Test | Remote matching and replication | `crates/live/tests/commit_events.rs` and `crates/node/test/changes.test.mjs` cover typed rows, invalidations, independent indexes and damaged bytes. The simulator matches decoded events against the original commits and checks replicas against SQLite dumps. |
 | Complete | Guide | [Scaling WebSocket gateways](docs/gateways.md) | Rendered both sequence diagrams and ran the TypeScript snippet in two independent processes after removing the writer's database. Verified selective refresh, duplicates, replay gaps and stale snapshots. |
 | Complete | Gate | Local checks | `scripts/check 10000`, Node's TypeScript check and the Node 22 suite with 20 seeds passed. The simulator caught `decoded update swaps the old and new rows`. |
+
+## Subscription memory and snapshot identity
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Share read set templates inside each index | Entries retain typed values and versions. The simulator restores each indexed set from bytes and checks the encoding after insertion and the value on removal. An index test forces a collision between text and an integer. |
+| Complete | Benchmark | A million distinct user IDs | The Rust and Node `restored` benchmarks check that a write matches exactly one subscription. Rust heap per entry fell from 471 bytes at `c1d0ccd` to 144 bytes. |
+| Complete | Work | Reduce SDK and gateway subscription overhead | SDK tests vary the number of reads per evaluation. Gateway tests cover shared listeners, disconnects during refresh and bounded retention of one-off reads. |
+| Complete | Example | Key snapshots by SQL and arguments | File and MinIO checks verify the object path. Tests cover changes to SQL, argument types, defaults and presigned paths. |

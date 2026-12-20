@@ -5,11 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { LiveDb } from '@danthegoodman/sqlive'
 import { createClient } from '@danthegoodman/sqlive-client'
 import { createServer } from '@danthegoodman/sqlive-server/node'
+import { recentParams, recentSql } from '../example/dist/app.js'
 import { gateway } from '../example/dist/cache/gateway.js'
 import { hypervisor } from '../example/dist/cache/hypervisor.js'
-import { fileStore } from '../example/dist/cache/store.js'
+import { recentQuery, snapshotKey } from '../example/dist/cache/key.js'
+import { fileStore, objectName, s3Store } from '../example/dist/cache/store.js'
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'sqlive-cache-test-'))
@@ -50,6 +53,87 @@ async function watch(app, room, onUpdate) {
   await initial.promise
   return updates
 }
+
+test('object names bind the exact SQL, operation and ordered parameters after validation', async t => {
+  const { key } = recentQuery({ room: 7 })
+  assert.equal(key, recentQuery({ limit: 50, room: 7 }).key)
+  assert.equal(key, snapshotKey('recent', recentSql, [7, 50]))
+  assert.notEqual(key, recentQuery({ room: 8 }).key)
+  assert.notEqual(key, recentQuery({ room: 7, limit: 49 }).key)
+  assert.notEqual(key, snapshotKey('other', recentSql, [7, 50]))
+  const changed = snapshotKey('recent', recentSql.replace('DESC', 'ASC'), [7, 50])
+  assert.notEqual(key, changed)
+  assert.notEqual(snapshotKey('q', "SELECT 'a b'", []), snapshotKey('q', "SELECT 'a  b'", []))
+  assert.notEqual(snapshotKey('q', 'SELECT ?', [7]), snapshotKey('q', 'SELECT ?', ['7']))
+  assert.throws(() => snapshotKey('q', 'SELECT ?', [NaN]), TypeError)
+
+  const { app, store } = await setup(t)
+  await read(app, 7)
+  await app.drain()
+  assert.equal(store.get.mock.calls[0].arguments[0], key)
+  assert.equal(store.put.mock.calls[0].arguments[0].key, key)
+  assert.equal(await store.get(changed), undefined)
+  const url = 'https://example.org/bucket/generation/' + objectName(key)
+  assert.throws(() => s3Store(changed, url, url), /Presign/)
+  assert.throws(() => s3Store(key, url, url.replace('generation', 'other')), /Presign/)
+  const signed = s3Store(key, url + '?get', url + '?put')
+  await assert.rejects(signed.get(changed), /No presigned URL/)
+  await assert.rejects(signed.put({ key: changed }), /No presigned URL/)
+  app.close()
+})
+
+test('one-off reads evict the oldest idle query and leave active rooms alone', async t => {
+  const { app, host, database, store } = await setup(t)
+  const db = new LiveDb(database)
+  t.after(() => db.close())
+  db.writeSync(tx => tx.exec('CREATE TABLE messages (id INTEGER PRIMARY KEY, room INTEGER, body TEXT)'))
+  host.refresh = async ({ args }) => {
+    const { rows, version, readSet } = db.query(recentSql, recentParams(args))
+    return { data: rows, version, readSet: readSet.serialize().toString('base64') }
+  }
+  await watch(app, 1)
+  for (let i = 2; i <= 130; i++) await read(app, i)
+  assert.equal(store.get.mock.callCount(), 130)
+  await read(app, 1)
+  await read(app, 3)
+  assert.equal(store.get.mock.callCount(), 130)
+  await read(app, 2)
+  assert.equal(store.get.mock.callCount(), 131)
+  app.close()
+})
+
+test('the last unsubscribe drops the local query even during a refresh', async t => {
+  const { app, store, host } = await setup(t)
+  const messages = []
+  const peer = app.openSocket(new Request('http://localhost'), {
+    send: text => messages.push(JSON.parse(text)), close: () => assert.fail('Unexpected close'),
+  })
+  const subscribe = id => peer.message(JSON.stringify({ type: 'subscribe', id, name: 'recent', args: { room: 7 } }))
+  subscribe(1)
+  subscribe(2)
+  await app.drain()
+  peer.message(JSON.stringify({ type: 'unsubscribe', id: 1 }))
+  await app.drain()
+  await post(app, 7, 'first')
+  await app.drain()
+  assert.deepEqual(messages.map(m => m.id), [1, 2, 2])
+  peer.message(JSON.stringify({ type: 'unsubscribe', id: 2 }))
+  await app.drain()
+  subscribe(3)
+  await app.drain()
+  assert.equal(store.get.mock.callCount(), 2)
+  assert.equal(host.stats.evaluations, 2)
+
+  const refresh = host.refresh
+  host.refresh = (...args) => { peer.close(); return refresh(...args) }
+  await post(app, 7, 'second')
+  await app.drain()
+  assert.deepEqual(messages.map(m => m.id), [1, 2, 2, 3])
+  assert.equal((await read(app, 7)).data[0].body, 'second')
+  assert.equal(store.get.mock.callCount(), 3)
+  assert.equal(host.stats.evaluations, 3)
+  app.close()
+})
 
 test('100 subscribers share one lazy GET, and only the matching commit refreshes the query', async t => {
   const { app, store, start } = await setup(t)

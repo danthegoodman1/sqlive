@@ -17,10 +17,23 @@ and [tests two independent gateway indexes](../packages/test/cache.test.mjs).
 
 ## Subscribe while the writer sleeps
 
-Authorize each subscription. Key snapshots by tenant, database generation,
-query revision, validated arguments and authorization scope. A generation
-identifies one history of the database. Change it after restoring a backup.
-Clients with the same key on one gateway share a single cached result.
+Authorize each subscription. Scope the object prefix to the tenant, database,
+generation and authorization scope. A generation identifies one history of
+the database. Change it after restoring a backup.
+
+Within that prefix, the [chat example](../packages/example/cache/key.ts)
+hashes a versioned JSON array of the operation name, exact SQL text and
+validated arguments in binding order. Applying defaults before hashing
+makes equivalent calls share a result. Changing the projection or ordering
+changes the key even when the parameters stay the same. A read set alone
+cannot identify the result. Two queries can read the same columns and
+produce different rows.
+
+For a handler with multiple statements, include all the SQL and any other
+inputs that affect the result. Include a handler revision for transformations
+outside SQL. Keep this definition available to the gateway so a cache hit
+can be identified without starting SQLite. Use the same scoped identity
+for local results, refresh requests and storage.
 
 On a local miss, start buffering live notifications **before** loading the
 snapshot. The snapshot contains the rows, serialized read sets and the last

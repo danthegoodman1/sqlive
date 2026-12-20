@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Call } from '@danthegoodman/sqlive-protocol'
 import { fanout, serial, type Notice } from './fanout.js'
+import type { RecentQuery } from './key.js'
 import type { ObjectStore } from './store.js'
 import type { Mutation, Page } from './worker.js'
 
@@ -96,16 +97,17 @@ export async function hypervisor(database: string, put: ObjectStore['put']) {
 
   // Concurrent gateways can share one evaluation. Keep no catalog of cached queries.
   const running = new Map<string, Promise<Page>>()
-  async function refresh(key: string, minimum: number): Promise<Page> {
+  async function refresh(query: RecentQuery, minimum: number): Promise<Page> {
+    const { key, args } = query
     const pending = running.get(key)
     if (pending) {
       const page = await pending
       if (page.version >= minimum) return page
-      return refresh(key, minimum)
+      return refresh(query, minimum)
     }
     const work = writer.run(async () => {
       stats.evaluations++
-      const page = await invoke<Page>({ name: 'recent', args: JSON.parse(key) })
+      const page = await invoke<Page>({ name: 'recent', args })
       if (page.version < minimum) throw new Error('SQLite is behind the requested version')
       snapshots.enqueue(() => put({ ...page, generation, key }))
       return page

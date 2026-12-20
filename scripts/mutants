@@ -840,6 +840,10 @@ MUTANTS = [
         [("crates/live/src/read_set/template.rs", "Values::Pair(*a, *b)", "Values::Pair(*b, *a)")],
     ),
     (
+        "snapshot key ignores the SQL statement",
+        [("packages/example/cache/key.ts", "[1, name, sql, params]", "[1, name, params]")],
+    ),
+    (
         "a watch retains the wrong number of dependencies",
         [("packages/server/src/subscriptions.ts", "if (watch.count !== readSets.length)", "if (watch.count === 0)")],
     ),
