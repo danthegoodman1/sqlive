@@ -241,8 +241,8 @@ MUTANTS = [
     ),
     (
         "window bounds exclude ties",
-        [(CONSTRAINTS, "order_cmp(value, boundary, collation, *descending, *nulls_first).is_le(),",
-          "order_cmp(value, boundary, collation, *descending, *nulls_first).is_lt(),")],
+        [(CONSTRAINTS, "order_cmp(value, bind(boundary), collation, *descending, *nulls_first).is_le(),",
+          "order_cmp(value, bind(boundary), collation, *descending, *nulls_first).is_lt(),")],
     ),
     (
         "only new rows are checked",
@@ -285,8 +285,8 @@ MUTANTS = [
     # Phase 6
     (
         "index equality keys skip NOCASE folding",
-        [(INDEX, "self.equal.get(&eq_key(ValueRef::from(value), collation))",
-          "self.equal.get(&eq_key(ValueRef::from(value), Collation::Binary))")],
+        [(INDEX, "self.equal.get(&hash_equality(value, collation, None))",
+          "self.equal.get(&hash_equality(value, Collation::Binary, None))")],
     ),
     (
         "index lower bounds are exclusive",
@@ -294,8 +294,8 @@ MUTANTS = [
     ),
     (
         "insert keeps the read set it replaces",
-        [(INDEX, "let entry = match self.by_key.entry(key) {",
-          "if self.by_key.contains_key(&key) { return; } let entry = match self.by_key.entry(key) {")],
+        [(INDEX, "let (id, key) = match self.by_key.entry(key) {",
+          "if self.by_key.contains_key(&key) { return; } let (id, key) = match self.by_key.entry(key) {")],
     ),
     (
         "a row without an indexed column finds nothing",
@@ -746,7 +746,7 @@ MUTANTS = [
     ),
     (
         "in-place re-insert ignores changed anchor",
-        [(INDEX, "if same_places(&slot.read_set, &read_set) {", "if true {")],
+        [(INDEX, "same_places(shape, values, &read_set)", "true")],
     ),
     (
         "bucket downgrade loses remaining key",
@@ -834,6 +834,18 @@ MUTANTS = [
     (
         "a missing compound suffix finds no candidates",
         [(INDEX, "for (_, bucket) in buckets.range((key, 0)..=(key, u64::MAX)) { bucket.extend_into(found); }", "")],
+    ),
+    (
+        "template swaps the two integer bindings",
+        [("crates/live/src/read_set/template.rs", "Values::Pair(*a, *b)", "Values::Pair(*b, *a)")],
+    ),
+    (
+        "snapshot key ignores the SQL statement",
+        [("packages/example/cache/key.ts", "[1, name, sql, params]", "[1, name, params]")],
+    ),
+    (
+        "a watch retains the wrong number of dependencies",
+        [("packages/server/src/subscriptions.ts", "if (watch.count !== readSets.length)", "if (watch.count === 0)")],
     ),
     (
         "unchanged SDK results keep stale read sets",

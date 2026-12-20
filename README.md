@@ -256,7 +256,15 @@ for event in db.changes_since(result.version)? {
 }
 ```
 
-- `insert` replaces a key's read set; `remove` drops it when the client leaves.
+- `insert` replaces a key's read set. `remove` drops it when the client leaves.
+- The index shares a template for read sets with the same tables, columns and
+  filter structure, including read sets restored from bytes. Each entry keeps
+  its own version and typed filter values. Matching checks those values directly.
+  The last removal frees the template. This is local to the index and requires
+  no SQL text or changes to the saved format.
+- Use `contains_key` to check membership or `get_owned` to get a copy. The
+  borrowed Rust `get` keeps an expanded copy in the index until that entry is
+  replaced or removed.
 - A query added while the loop runs can execute `db.query(...)` outside the loop's lock
   and then, once the lock is held, call `db.intersects_since(&result.read_set, followed)`
   when the follower has already moved past `result.version` (re-querying only if an
@@ -468,7 +476,7 @@ Measured on an Intel Core Ultra 9 285 (24 cores) with a Micron 2 TB NVMe drive
 live on the drive unless noted, since every commit waits for fsync.
 
 ```console
-cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory|restored]
 cargo build --release -p chat-example
 target/release/chat-load [ROOMS] [VIEWERS] [POSTS_PER_SECOND] [SECONDS]
 ```
@@ -631,7 +639,7 @@ for most of the remaining time on the NVMe drive.
 | tmpfs, tenant first | 6,290.6 | 61.7 |
 | tmpfs, room first | 61.6 | 59.6 |
 
-In a separate Rust heap measurement, the index and read sets used 235 bytes
+Before template sharing, the index and read sets used 235 bytes
 per subscription for both predicate orders. At `e388028` they used 232 bytes
 with tenant first and 237 bytes with room first.
 
@@ -662,16 +670,26 @@ about 4 ms, so the speedup is larger when several rows share that commit.
 
 ### Memory
 
-Rust heap measured with a counting allocator; SQLite's heap with
-`sqlite3_memory_used`.
+The `restored` benchmark measures a million distinct subscriptions for
+`SELECT id, body FROM messages WHERE user_id = ?`. Each user has a unique
+integer ID. Each read set is serialized and independently decoded before
+insertion. The benchmark verifies that a write reaches exactly one user.
+With `u32` keys the Rust index used **144 bytes per user**, down from 471
+at `c1d0ccd`. This excludes result rows, sockets and the serialized bytes.
+The Node version reports process RSS growth with numeric keys, which
+includes allocator and runtime overhead.
+
+The `memory` benchmark measures 100,000 chat subscriptions across 10,000
+rooms. It uses a counting allocator for Rust and `sqlite3_memory_used` for
+SQLite.
 
 | Held | Count | Rust heap | Per item |
 | --- | ---: | ---: | ---: |
-| Chat-query read sets, held alone | 100,000 | 37.2 MB | 390 bytes |
-| Chat-query read sets in a `ReadSetIndex` | 100,000 | 99.3 MB | 1,041 bytes |
-| Retained events, each inserting one chat | 4,096 | 1.7 MB | 433 bytes |
+| Chat-query read sets, held alone | 100,000 | 16.8 MiB | 176 bytes |
+| Chat-query read sets in a `ReadSetIndex` | 100,000 | 12.1 MiB | 126 bytes |
+| Retained events, each inserting one chat | 4,096 | 1.6 MiB | 404 bytes |
 
-SQLite's own heap, page caches included, held 4.2 MB. A result hash adds 32 bytes per
+SQLite's own heap, page caches included, held 4.2 MiB. A result hash adds 32 bytes per
 subscription.
 
 Bulk writes are where events grow. One transaction inserts 200,000 chats, and three
@@ -679,18 +697,14 @@ more update every one of them:
 
 | Options | Peak Rust heap | Left in the log |
 | --- | ---: | ---: |
-| Default: 10,000 rows of a table in an event, 64 MiB of events | 3.0 MB | 4 events, under 1 KB |
-| Every row listed (`table_changes: usize::MAX`) | 216 MB | 97 MB |
-| Every row listed and no log budget (`log_bytes: usize::MAX`) | 374 MB | 353 MB |
+| Default (10,000 rows of a table in an event, 64 MiB of events) | 2.7 MiB | 4 events, under 1 KiB |
+| Every row listed (`table_changes: usize::MAX`) | 197.1 MiB | 91.6 MiB |
+| Every row listed and no log budget (`log_bytes: usize::MAX`) | 344.4 MiB | 330.4 MiB |
 
 With the defaults, each of the four events names `chats` in `whole_tables`. With every
-row listed, an update's event takes 97 MB, and the log keeps it, as its newest event,
+row listed, an update's event takes 91.6 MiB, and the log keeps it, as its newest event,
 though it passes the 64 MiB budget. The cap counts rows, so an app whose rows are
 large sets a lower one.
-
-A query text's tables and columns live once on each reader connection, and every read
-set the text returns shares them. A read set holds its own filter: here the room and
-the window's bound.
 
 ### Chat server under load
 
@@ -814,12 +828,13 @@ so browsers reconnect at once, and then exits.
 cargo test --workspace
 cargo run --release -p sqlive-sim [-- SEED] [--seeds N]
 scripts/mutants
-cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory|restored]
 
 cd crates/node
 npm ci && npm run build
 npm test
 npm run bench [-- writes|queries|index|scaling]
+node --expose-gc bench/bench.mjs restored
 ```
 
 The simulator runs SQLite on a deterministic in-memory VFS with injected faults and

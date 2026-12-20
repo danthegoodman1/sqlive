@@ -9,8 +9,13 @@ export interface ObjectStore {
   put(snapshot: Snapshot): Promise<void>
 }
 
+export function objectName(key: string) {
+  if (!/^[a-zA-Z0-9_-]{43}$/.test(key)) throw new Error('Invalid snapshot key')
+  return key + '.json'
+}
+
 export function fileStore(directory: string): ObjectStore {
-  const path = (key: string) => join(directory, Buffer.from(key).toString('base64url') + '.json')
+  const path = (key: string) => join(directory, objectName(key))
   return {
     async get(key) {
       try { return JSON.parse(await readFile(path(key), 'utf8')) }
@@ -28,6 +33,12 @@ export function fileStore(directory: string): ObjectStore {
 
 // The demo's presigned URLs grant access to just one query object.
 export function s3Store(key: string, getUrl: string, putUrl: string): ObjectStore {
+  const read = new URL(getUrl)
+  const write = new URL(putUrl)
+  const name = objectName(key)
+  if (read.origin !== write.origin || read.pathname !== write.pathname || !read.pathname.endsWith('/' + name)) {
+    throw new Error('Presign GET and PUT for the same object ending in /' + name)
+  }
   return {
     async get(requested) {
       if (requested !== key) throw new Error('No presigned URL for this query')

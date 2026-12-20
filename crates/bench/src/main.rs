@@ -1,9 +1,9 @@
 //! SqLive's benchmarks: write throughput, query latency, the read-set
 //! index, and memory per subscription and per retained event.
 //!
-//!     cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
+//!     cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory|restored]
 //!
-//! With no argument, every benchmark runs. Databases live in
+//! With no argument, all but the million-user restored benchmark run. Databases live in
 //! `target/bench`, on disk, since every commit waits for fsync;
 //! `SQLIVE_BENCH_DIR` moves them.
 
@@ -123,9 +123,11 @@ pub fn fill(tx: &Transaction<'_>, rooms: i64) -> sqlive::rusqlite::Result<()> {
 
 fn main() -> sqlive::Result<()> {
     let which = std::env::args().nth(1);
-    if which.as_deref() == Some("memory") {
-        // Before any allocation, so every block is counted both ways.
+    if matches!(which.as_deref(), Some("memory" | "restored")) {
         COUNTING.store(true, Ordering::Relaxed);
+        if which.as_deref() == Some("restored") {
+            return memory::restored();
+        }
         return memory::run();
     }
     if std::env::var_os("SQLIVE_BENCH_MEMSTATUS").is_some_and(|value| value == "0") {

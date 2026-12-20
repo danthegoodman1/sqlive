@@ -4,16 +4,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClient } from '@danthegoodman/sqlive-client'
 import { createServer } from '@danthegoodman/sqlive-server/node'
-import { recentArgs, type ChatApi, type Message } from '../app.js'
+import type { ChatApi, Message } from '../app.js'
 import { gateway } from './gateway.js'
 import { hypervisor } from './hypervisor.js'
-import { fileStore, s3Store } from './store.js'
+import { recentQuery } from './key.js'
+import { fileStore, objectName, s3Store } from './store.js'
 
+const args = { room: 7 }
+const { key } = recentQuery(args)!
+if (process.argv.includes('--key')) {
+  console.log(objectName(key))
+  process.exit(0)
+}
 const { SQLIVE_CACHE_GET_URL: getUrl, SQLIVE_CACHE_PUT_URL: putUrl } = process.env
 if (Boolean(getUrl) !== Boolean(putUrl)) throw new Error('Provide both cache URLs or neither')
+const s3 = getUrl && putUrl ? s3Store(key, getUrl, putUrl) : undefined
 const dir = mkdtempSync(join(tmpdir(), 'sqlive-cache-'))
-const args = { room: 7 }
-const store = getUrl && putUrl ? s3Store(JSON.stringify(recentArgs.parse(args)), getUrl, putUrl) : fileStore(dir)
+const store = s3 ?? fileStore(dir)
 let server: ReturnType<typeof createServer> | undefined
 try {
   const host = await hypervisor(join(dir, 'chat.db'), store.put)

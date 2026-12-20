@@ -10,11 +10,15 @@ export interface Message {
 const room = z.object({ room: z.number().int().positive() })
 export const recentArgs = room.extend({ limit: z.number().int().min(1).max(50).default(50) })
 
+// Both SQLite and the snapshot cache use this exact statement and binding order.
+export const recentSql = 'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?'
+export function recentParams({ room, limit }: z.output<typeof recentArgs>) {
+  return [room, limit]
+}
+
 const recent = query({
   args: recentArgs,
-  handler: ({ db }, { room, limit }) => db.query<Message>(
-    'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?', [room, limit],
-  ),
+  handler: ({ db }, args) => db.query<Message>(recentSql, recentParams(args)),
 })
 
 const post = mutation({

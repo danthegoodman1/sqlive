@@ -132,6 +132,39 @@ fn commit_all(db: &LiveDb, statements: &[(String, Vec<Value>)]) -> CommitEvent {
 }
 
 #[test]
+fn colliding_equality_keys_still_check_the_original_values() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // Binary text uses its hash and an integer uses its bits. Force a shared
+    // bucket across storage classes without depending on any particular hash.
+    let mut h = DefaultHasher::new();
+    "dan".hash(&mut h);
+    let number = Value::Integer(h.finish() as i64);
+    let text = Value::Text("dan".into());
+    let db = common::open("index-collision", "CREATE TABLE t(x)");
+    let select = |value: &Value| {
+        let set = db
+            .query("SELECT x FROM t WHERE x = ?", vec![value.clone()], |_| {
+                Ok(())
+            })
+            .unwrap()
+            .read_set;
+        ReadSet::from_bytes(&set.to_bytes()).unwrap()
+    };
+    let mut index = ReadSetIndex::new();
+    index.insert(1, select(&number));
+    index.insert(2, select(&text));
+    let insert =
+        |value: &Value| commit(&db, "INSERT INTO t VALUES (?)", std::slice::from_ref(value));
+    assert_eq!(index.affected(&insert(&text)).collect::<Vec<_>>(), [2]);
+    assert_eq!(index.affected(&insert(&number)).collect::<Vec<_>>(), [1]);
+    index.insert(1, select(&text));
+    assert_eq!(index.affected(&insert(&number)).count(), 0);
+    assert_eq!(index.affected(&insert(&text)).collect::<Vec<_>>(), [1, 2]);
+    index.remove(&2);
+    assert_eq!(index.affected(&insert(&text)).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
 fn affected_matches_testing_every_read_set() {
     let db = common::open(
         "index",

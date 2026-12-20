@@ -13,6 +13,7 @@ use napi_derive::napi;
 use std::cmp::Ordering;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 /// Marks the externals that hold a `sqlive::ReadSet`.
 const TAG: sys::napi_type_tag = sys::napi_type_tag {
@@ -151,7 +152,8 @@ pub fn read_set_display(env: &Env, read_set: Unknown<'_>) -> napi::Result<String
 #[derive(Clone, Debug)]
 pub(crate) enum Key {
     Number(f64),
-    Text(String),
+    // The index keeps a key in both its lookup map and its result slot.
+    Text(Arc<str>),
 }
 
 impl Key {
@@ -170,7 +172,7 @@ impl From<Either<f64, String>> for Key {
     fn from(key: Either<f64, String>) -> Key {
         match key {
             Either::A(number) => Key::number(number),
-            Either::B(text) => Key::Text(text),
+            Either::B(text) => Key::Text(text.into()),
         }
     }
 }
@@ -179,7 +181,7 @@ impl From<Key> for Either<f64, String> {
     fn from(key: Key) -> Either<f64, String> {
         match key {
             Key::Number(number) => Either::A(number),
-            Key::Text(text) => Either::B(text),
+            Key::Text(text) => Either::B(text.to_string()),
         }
     }
 }
@@ -251,14 +253,14 @@ impl NativeIndex {
 
     #[napi]
     pub fn has(&self, key: Either<f64, String>) -> bool {
-        self.inner.get(&key.into()).is_some()
+        self.inner.contains_key(&key.into())
     }
 
     #[napi(ts_return_type = "unknown")]
     pub fn get(&self, env: &Env, key: Either<f64, String>) -> napi::Result<crate::events::Raw> {
         let raw = env.raw();
-        let value = match self.inner.get(&key.into()) {
-            Some(read_set) => unsafe { to_js(raw, read_set.clone()) },
+        let value = match self.inner.get_owned(&key.into()) {
+            Some(read_set) => unsafe { to_js(raw, read_set) },
             None => unsafe { crate::values::undefined(raw) },
         };
         value

@@ -10,7 +10,9 @@ interface Watch {
   evaluate(): Evaluation
   send(result: Result): void
   fail(error: unknown): void
-  keys: number[]
+  // All reads from one evaluation occupy a contiguous range in the index.
+  first: number
+  count: number
   last?: string
 }
 
@@ -28,18 +30,19 @@ export class Subscriptions {
   }
 
   subscribe(evaluate: Watch['evaluate'], send: Watch['send'], fail: Watch['fail']): () => void {
-    const watch: Watch = { evaluate, send, fail, keys: [] }
+    const watch: Watch = { evaluate, send, fail, first: 0, count: 0 }
     this.watches.add(watch)
     this.refresh(watch)
     return () => this.remove(watch)
   }
 
   private clearKeys(watch: Watch) {
-    for (const key of watch.keys) {
+    for (let i = 0; i < watch.count; i++) {
+      const key = watch.first + i
       this.index.delete(key)
       this.owners.delete(key)
     }
-    watch.keys = []
+    watch.count = 0
   }
 
   private remove(watch: Watch) {
@@ -56,14 +59,16 @@ export class Subscriptions {
     try {
       const { version, data, readSets } = watch.evaluate()
       const serialized = encode(data)
-      // Even an unchanged result can depend on a different set of rows.
-      this.clearKeys(watch)
-      for (const readSet of readSets) {
-        const key = ++this.nextKey
-        this.index.insert(key, readSet)
-        this.owners.set(key, watch)
-        watch.keys.push(key)
+      // Reuse the same IDs when possible. Even an unchanged result can
+      // depend on a different set of rows, so always replace the read sets.
+      if (watch.count !== readSets.length) {
+        this.clearKeys(watch)
+        watch.first = this.nextKey
+        watch.count = readSets.length
+        this.nextKey += watch.count
+        for (let i = 0; i < watch.count; i++) this.owners.set(watch.first + i, watch)
       }
+      for (const [i, set] of readSets.entries()) this.index.insert(watch.first + i, set)
       if (!this.stream) this.follow(this.db.changesSince(version))
       if (watch.last !== serialized) {
         watch.last = serialized
@@ -80,7 +85,7 @@ export class Subscriptions {
     try {
       for await (const event of stream) {
         if (this.stream !== stream) return
-        // Collect first. Rerunning a query replaces all of its keys.
+        // Collect first. Rerunning a query can change its number of reads.
         const affected = new Set(this.index.affected(event).map(key => this.owners.get(key)!))
         for (const watch of affected) this.refresh(watch)
       }

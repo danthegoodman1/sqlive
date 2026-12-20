@@ -43,6 +43,20 @@ The room 7 post uses two short-lived workers. One commits the write. The
 other runs only after a gateway sees a matching subscription. Concurrent
 refreshes of the same query share one evaluation.
 
+## What identifies a snapshot?
+
+The [cache key](key.ts) uses the [same SQL and parameters](../app.ts)
+that SQLite receives. The gateway validates the request, applies defaults
+and encodes a JSON array containing the key format version, operation name,
+exact SQL text and positional arguments. The filename is the base64url
+SHA-256 digest of those bytes followed by `.json`. The gateway and
+hypervisor use that same key in memory, on disk and in S3.
+
+For example, `{ room: 7 }` and `{ limit: 50, room: 7 }` both bind
+`[7, 50]`. Changing the limit, switching the SQL from `DESC` to `ASC`,
+or changing the selected columns produces a different object. Even SQL
+whitespace is preserved so string literals keep their exact meaning.
+
 ## Request sequence
 
 There are no snapshot GETs at boot or on either post. The gateway makes
@@ -112,8 +126,9 @@ work during shutdown with `app.drain()`.
 Each stored query has its own version and serialized read set. A new
 gateway checks commits since that version, including any that arrived
 during the GET. If the history has a gap or the result could have changed,
-the gateway requests a fresh evaluation. An inactive query can stay in
-storage until the next read.
+the gateway requests a fresh evaluation. When the last subscriber leaves,
+the gateway drops its local entry and read set. It also keeps up to 128
+one-off HTTP reads. The remote snapshots remain available for later reads.
 
 The hypervisor marks a small local checkpoint pending before a mutation.
 It clears the marker after ordered publication catches up. On an unclean
@@ -125,12 +140,23 @@ reports exhausted retries at shutdown.
 
 ## Use S3 or MinIO
 
-Set `SQLIVE_CACHE_GET_URL` and `SQLIVE_CACHE_PUT_URL` to presigned URLs
-for the same fresh private object and run the command above. This pair
-covers room 7 with the default limit. Room 8 has no subscribers and needs
-no snapshot. The first GET should return 404. Use a new key on each run
-because the demo creates a new database and leaves the remote object for
-inspection. Read sets can contain query parameters.
+Print the required filename for room 7 with the default limit. This
+command exits before opening a database.
+
+```sh
+npm --prefix packages run --silent example:cache -- --key
+```
+
+Choose a fresh private prefix for each run because the demo creates a new
+database. Presign GET and PUT for the same endpoint and object under that
+prefix, with the printed filename as the last path segment. Set
+`SQLIVE_CACHE_GET_URL` and `SQLIVE_CACHE_PUT_URL` and run the demo as
+above. The first GET should return 404.
+
+The URL pair grants access to one query. Sign a new pair if you change
+its SQL or arguments. Room 8 has no subscribers and needs no snapshot.
+The demo leaves the object for inspection. Keep it private because the
+read set can contain parameter values.
 
 See [Scaling WebSocket gateways](../../../docs/gateways.md) for the
 production design, including tenant isolation, durable delivery and

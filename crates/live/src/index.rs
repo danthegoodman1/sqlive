@@ -16,12 +16,16 @@
 use crate::compare::{Collation, EqKey, compare, eq_key};
 use crate::constraints::{Condition, Conjunction, Constraint};
 use crate::event::{CommitEvent, Op, Row, RowChange};
-use crate::read_set::{ReadSet, TableRead};
+use crate::read_set::{
+    ReadSet, TableRead,
+    template::{Indexed, Templates, resolve},
+};
 use crate::schema::lowercase;
 use rusqlite::types::{Value, ValueRef};
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::identity;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -29,6 +33,7 @@ use std::sync::Arc;
 pub struct ReadSetIndex<K> {
     by_key: BTreeMap<K, u32>,
     slots: Vec<Option<Slot<K>>>,
+    templates: Templates,
     free: Vec<u32>,
     /// Slot ids whose read set every commit affects.
     every_commit: BTreeSet<u32>,
@@ -38,14 +43,14 @@ pub struct ReadSetIndex<K> {
 
 struct Slot<K> {
     key: K,
-    read_set: ReadSet,
+    read_set: Indexed,
 }
 
 /// One registration within a table's index.
 #[derive(Clone, PartialEq, Eq)]
 enum Place {
     Whole,
-    Equal(ColumnKey, EqKey),
+    Equal(ColumnKey, u64),
     Compound(Box<[ColumnKey]>, (u64, u64)),
     From(ColumnKey, Ordered),
     Upto(ColumnKey, Ordered),
@@ -56,11 +61,15 @@ enum Place {
 /// A lowercase column name and the collation its conditions compare with.
 type ColumnKey = (Arc<str>, Collation);
 
-/// Compact bucket of slot ids: avoids allocating a `BTreeSet` when only one
-/// read set sits under a key (as with per-user or per-id subscriptions).
+/// Keep singleton buckets small even when the same index also has large
+/// groups. Only shared keys pay for a tree and its root.
 enum Bucket {
     One(u32),
-    Many(BTreeSet<u32>),
+    #[allow(
+        clippy::box_collection,
+        reason = "only shared buckets need space for the BTreeSet header"
+    )]
+    Many(Box<BTreeSet<u32>>),
 }
 
 impl Bucket {
@@ -71,7 +80,7 @@ impl Bucket {
                 let mut set = BTreeSet::new();
                 set.insert(*existing);
                 set.insert(id);
-                *self = Bucket::Many(set);
+                *self = Bucket::Many(Box::new(set));
             }
             Bucket::Many(set) => {
                 set.insert(id);
@@ -107,7 +116,7 @@ impl Bucket {
         match self {
             Bucket::One(id) => f(*id),
             Bucket::Many(set) => {
-                for &id in set {
+                for &id in set.iter() {
                     f(id);
                 }
             }
@@ -131,15 +140,16 @@ struct TableIndex {
 }
 
 struct ColumnIndex {
-    /// Conditions an equal value may meet.
-    equal: BTreeMap<EqKey, Bucket>,
+    /// The same fixed-size equality keys as compound lookups. A collision
+    /// only adds candidates: matching always rechecks the original values.
+    equal: BTreeMap<u64, Bucket>,
     /// Conditions a value at or above the bound may meet.
     from: BTreeMap<Ordered, Bucket>,
     /// Conditions a value at or below the bound may meet.
     upto: BTreeMap<Ordered, Bucket>,
     /// Two-sided range conditions `[low, high]`, pruned by subtree max `high`.
     intervals: IntervalTree,
-    /// Conditions a `NULL` may meet, beyond those under `EqKey::Null`.
+    /// Conditions a `NULL` may meet beyond its equality bucket.
     null: BTreeSet<u32>,
 }
 
@@ -409,7 +419,11 @@ impl IntervalTree {
 /// filled LIMIT window in the same ordering. An explicit range rejects
 /// NULL even if the window sorts NULLs first. The index includes both
 /// endpoints and the full filter checks strict inequalities on lookup.
-fn range_place(anchor: &Constraint, terms: &[Constraint]) -> Place {
+fn range_place<'a>(
+    anchor: &Constraint,
+    terms: &'a [Constraint],
+    bind: impl Fn(&'a Value) -> &'a Value,
+) -> Place {
     let collation = anchor.collation;
     let mut low = None;
     let mut high = None;
@@ -419,18 +433,18 @@ fn range_place(anchor: &Constraint, terms: &[Constraint]) -> Place {
         }
         let (lower, upper) = match &term.condition {
             Condition::Range(range) => (
-                range.low.as_ref().map(|(v, _)| v),
-                range.high.as_ref().map(|(v, _)| v),
+                range.low.as_ref().map(|(v, _)| bind(v)),
+                range.high.as_ref().map(|(v, _)| bind(v)),
             ),
             Condition::Window {
                 boundary,
                 descending,
                 ..
-            } if !matches!(boundary, Value::Null) => {
+            } if !matches!(bind(boundary), Value::Null) => {
                 if *descending {
-                    (Some(boundary), None)
+                    (Some(bind(boundary)), None)
                 } else {
-                    (None, Some(boundary))
+                    (None, Some(bind(boundary)))
                 }
             }
             _ => continue,
@@ -501,20 +515,24 @@ enum Places {
 /// Where one conjunction registers: under its single-valued equalities
 /// (e.g. tenant, room and user), or the values of a leading IN list,
 /// else its first `IS NULL`, else its first bound, else the whole table.
-fn places(conjunction: &Conjunction) -> Places {
+fn places<'a>(
+    conjunction: &'a Conjunction,
+    bind: impl Fn(&'a Value) -> &'a Value + Copy,
+) -> Places {
     let column = |constraint: &Constraint| (constraint.column.clone(), constraint.collation);
     let mut bounded = None;
     let mut null = None;
     for (i, constraint) in conjunction.constraints.iter().enumerate() {
-        let key = |value: &Value| eq_key(ValueRef::from(value), constraint.collation);
+        let key = |value: &Value| hash_equality(value, constraint.collation, None);
         match &constraint.condition {
             Condition::Never => return Places::Skip,
             Condition::Eq(value) | Condition::Is(value) => {
+                let value = bind(value);
                 let mut others = conjunction.constraints[i + 1..]
                     .iter()
                     .filter_map(|other| match &other.condition {
-                        Condition::Eq(value) | Condition::Is(value) if small_key(value) => {
-                            Some((other, value))
+                        Condition::Eq(value) | Condition::Is(value) if small_key(bind(value)) => {
+                            Some((other, bind(value)))
                         }
                         _ => None,
                     })
@@ -541,26 +559,30 @@ fn places(conjunction: &Conjunction) -> Places {
                 return Places::Several(
                     values
                         .iter()
-                        .map(|value| Place::Equal(column(constraint), key(value)))
+                        .map(|value| Place::Equal(column(constraint), key(bind(value))))
                         .collect(),
                 );
             }
             Condition::IsNull if null.is_none() => {
-                null = Some(Places::One(Place::Equal(column(constraint), EqKey::Null)));
+                null = Some(Places::One(Place::Equal(
+                    column(constraint),
+                    key(&Value::Null),
+                )));
             }
             Condition::Range(_) if bounded.is_none() => {
                 bounded = Some(Places::One(range_place(
                     constraint,
                     &conjunction.constraints,
+                    bind,
                 )));
             }
             Condition::Window {
                 boundary,
                 descending,
                 nulls_first,
-            } if bounded.is_none() && !matches!(boundary, Value::Null) => {
+            } if bounded.is_none() && !matches!(bind(boundary), Value::Null) => {
                 let bound = Ordered {
-                    value: boundary.clone(),
+                    value: bind(boundary).clone(),
                     collation: constraint.collation,
                 };
                 let bound = if *descending {
@@ -587,7 +609,7 @@ fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&TableRead, Place)) {
             None => f(table, Place::Whole),
             Some(conjunctions) => {
                 for conjunction in conjunctions {
-                    match places(conjunction) {
+                    match places(conjunction, identity) {
                         Places::Skip => {}
                         Places::One(place) => f(table, place),
                         Places::Several(list) => {
@@ -605,7 +627,7 @@ fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&TableRead, Place)) {
 /// Fast check for whether replacing `old` with `new` keeps the exact same
 /// index registrations (the common case when a `LIMIT` window shifts on a
 /// re-run).
-fn same_places(old: &ReadSet, new: &ReadSet) -> bool {
+fn same_places(old: &ReadSet, values: &[Value], new: &ReadSet) -> bool {
     if old.every_commit() != new.every_commit() {
         return false;
     }
@@ -617,15 +639,13 @@ fn same_places(old: &ReadSet, new: &ReadSet) -> bool {
         if table.key_arc() != next.key_arc() {
             return false;
         }
-        if table.filter() == next.filter() {
-            continue;
-        }
-        let (Some(left), Some(right)) =
-            (table.filter().conjunctions(), next.filter().conjunctions())
-        else {
-            return false;
+        let (left, right) = match (table.filter().conjunctions(), next.filter().conjunctions()) {
+            (None, None) => continue,
+            (Some(left), Some(right)) => (left, right),
+            _ => return false,
         };
-        if !left.iter().map(places).eq(right.iter().map(places)) {
+        let held = left.iter().map(|c| places(c, |v| resolve(values, v)));
+        if !held.eq(right.iter().map(|c| places(c, identity))) {
             return false;
         }
     }
@@ -706,6 +726,7 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
         ReadSetIndex {
             by_key: BTreeMap::new(),
             slots: Vec::new(),
+            templates: Templates::default(),
             free: Vec::new(),
             every_commit: BTreeSet::new(),
             tables: BTreeMap::new(),
@@ -720,53 +741,59 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
         self.by_key.is_empty()
     }
 
+    /// Whether the index holds a read set under this key.
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    /// Borrows a read set. The first borrow keeps its expanded form until
+    /// this entry is replaced or removed. Use [Self::get_owned] for a copy
+    /// without retaining that form in the index.
     pub fn get(&self, key: &K) -> Option<&ReadSet> {
-        let &id = self.by_key.get(key)?;
-        self.slots[id as usize].as_ref().map(|slot| &slot.read_set)
+        Some(self.slot(*self.by_key.get(key)?).read_set.get())
+    }
+
+    /// Copies a read set without caching an expanded copy in the index.
+    pub fn get_owned(&self, key: &K) -> Option<ReadSet> {
+        Some(self.slot(*self.by_key.get(key)?).read_set.expand())
     }
 
     /// Adds `key`'s read set, replacing any it had.
     pub fn insert(&mut self, key: K, read_set: ReadSet) {
-        let entry = match self.by_key.entry(key) {
-            Entry::Vacant(entry) => entry,
+        let (id, key) = match self.by_key.entry(key) {
+            Entry::Vacant(entry) => {
+                let id = self.free.pop().unwrap_or_else(|| {
+                    let id = u32::try_from(self.slots.len()).expect("read-set index capacity");
+                    self.slots.push(None);
+                    id
+                });
+                let key = entry.key().clone();
+                entry.insert(id);
+                (id, key)
+            }
             Entry::Occupied(entry) => {
                 let id = *entry.get();
                 let slot = self.slots[id as usize].as_mut().expect("live slot");
-                if same_places(&slot.read_set, &read_set) {
-                    slot.read_set = read_set;
+                // Refresh without rebuilding the previous read set, even
+                // if a window moved while its equality key stayed the same.
+                if slot
+                    .read_set
+                    .with_bindings(|shape, values| same_places(shape, values, &read_set))
+                {
+                    self.templates.replace(&mut slot.read_set, read_set);
                     return;
                 }
-                let old = std::mem::replace(&mut slot.read_set, read_set);
+                let slot = self.slots[id as usize].take().expect("live slot");
+                let old = self.templates.take(slot.read_set);
                 self.unregister(id, &old);
-                let read_set = &self.slots[id as usize]
-                    .as_ref()
-                    .expect("live slot")
-                    .read_set;
-                register_places(&mut self.every_commit, &mut self.tables, id, read_set);
-                return;
+                (id, slot.key)
             }
         };
-        let slot = Some(Slot {
-            key: entry.key().clone(),
-            read_set,
+        register_places(&mut self.every_commit, &mut self.tables, id, &read_set);
+        self.slots[id as usize] = Some(Slot {
+            key,
+            read_set: self.templates.store(read_set),
         });
-        let id = match self.free.pop() {
-            Some(id) => {
-                self.slots[id as usize] = slot;
-                id
-            }
-            None => {
-                let id = u32::try_from(self.slots.len()).expect("read-set index capacity");
-                self.slots.push(slot);
-                id
-            }
-        };
-        entry.insert(id);
-        let read_set = &self.slots[id as usize]
-            .as_ref()
-            .expect("live slot")
-            .read_set;
-        register_places(&mut self.every_commit, &mut self.tables, id, read_set);
     }
 
     /// Removes `key`'s read set, returning it.
@@ -774,8 +801,9 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
         let id = self.by_key.remove(key)?;
         let slot = self.slots[id as usize].take().expect("live slot");
         self.free.push(id);
-        self.unregister(id, &slot.read_set);
-        Some(slot.read_set)
+        let set = self.templates.take(slot.read_set);
+        self.unregister(id, &set);
+        Some(set)
     }
 
     fn unregister(&mut self, id: u32, read_set: &ReadSet) {
@@ -864,7 +892,7 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
                     && (event.changes.len() > 1 || change.op == Op::Update)
                 {
                     if let Some(last) = pending
-                        && !std::ptr::eq(set, last)
+                        && !std::ptr::eq(set.as_ref(), last)
                     {
                         self.check_group(last, &batch, event, &mut found);
                         batch.clear();
@@ -972,7 +1000,7 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
                 }
             }
             if let Some((change, rest)) = relevant.split_first()
-                && (table.matches_rows(change)
+                && (read_set.matches_rows(table, change)
                     || rest.iter().any(|change| read_set.affected_by(change)))
             {
                 found.insert(id, self.slots.len());
@@ -1178,7 +1206,7 @@ impl ColumnIndex {
             return;
         };
         if !self.equal.is_empty()
-            && let Some(bucket) = self.equal.get(&eq_key(ValueRef::from(value), collation))
+            && let Some(bucket) = self.equal.get(&hash_equality(value, collation, None))
         {
             collect(bucket, found);
         }
@@ -1254,7 +1282,7 @@ mod tests {
                 })
                 .collect();
             assert!(
-                matches!(places(&Conjunction { constraints }), Places::One(Place::Interval(_, low, high))
+                matches!(places(&Conjunction { constraints }, identity), Places::One(Place::Interval(_, low, high))
                 if low == ord(10) && high == ord(20))
             );
         }

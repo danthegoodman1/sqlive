@@ -130,33 +130,41 @@ impl Constraint {
     /// may have come from bytes that were not UTF-8, which the conversion
     /// changed, so it always may.
     pub fn accepts(&self, value: &Value) -> bool {
+        self.accepts_with(value, std::convert::identity)
+    }
+
+    // An indexed template resolves its operands from a subscription's bindings.
+    // Standalone read sets carry the operands directly. Both use the same tests.
+    fn accepts_with<'a>(&'a self, value: &Value, bind: impl Fn(&'a Value) -> &'a Value) -> bool {
         if matches!(value, Value::Text(t) if t.contains('\u{FFFD}')) {
             return !matches!(self.condition, Condition::Never);
         }
         let collation = self.collation;
         match &self.condition {
             Condition::Eq(target) => {
-                !matches!(value, Value::Null) && compare(value, target, collation).is_eq()
+                !matches!(value, Value::Null) && compare(value, bind(target), collation).is_eq()
             }
             Condition::OneOf(values) => {
                 !matches!(value, Value::Null)
-                    && values.iter().any(|v| compare(value, v, collation).is_eq())
+                    && values
+                        .iter()
+                        .any(|v| compare(value, bind(v), collation).is_eq())
             }
-            Condition::Is(target) => match (value, target) {
+            Condition::Is(target) => match (value, bind(target)) {
                 (Value::Null, Value::Null) => true,
                 (Value::Null, _) | (_, Value::Null) => false,
-                _ => compare(value, target, collation).is_eq(),
+                (_, target) => compare(value, target, collation).is_eq(),
             },
             Condition::Range(range) => {
                 if matches!(value, Value::Null) {
                     return false;
                 }
                 let above = range.low.as_ref().is_none_or(|(bound, inclusive)| {
-                    let order = compare(value, bound, collation);
+                    let order = compare(value, bind(bound), collation);
                     order.is_gt() || (*inclusive && order.is_eq())
                 });
                 let below = range.high.as_ref().is_none_or(|(bound, inclusive)| {
-                    let order = compare(value, bound, collation);
+                    let order = compare(value, bind(bound), collation);
                     order.is_lt() || (*inclusive && order.is_eq())
                 });
                 above && below
@@ -168,18 +176,22 @@ impl Constraint {
                 boundary,
                 descending,
                 nulls_first,
-            } => order_cmp(value, boundary, collation, *descending, *nulls_first).is_le(),
+            } => order_cmp(value, bind(boundary), collation, *descending, *nulls_first).is_le(),
         }
     }
 
     /// Whether a row meets the condition. A row without the column, such as
     /// one leaving out a `VIRTUAL` generated column, might.
     pub fn matches(&self, row: &Row) -> bool {
+        self.matches_with(row, std::convert::identity)
+    }
+
+    fn matches_with<'a>(&'a self, row: &Row, bind: impl Fn(&'a Value) -> &'a Value) -> bool {
         if matches!(self.condition, Condition::Never) {
             return false;
         }
         row.get(&self.column)
-            .is_none_or(|value| self.accepts(value))
+            .is_none_or(|value| self.accepts_with(value, bind))
     }
 }
 
@@ -232,11 +244,22 @@ impl Filter {
     }
 
     pub fn matches(&self, row: &Row) -> bool {
-        match self {
-            Filter::All => true,
-            Filter::One(conjunction) => conjunction.matches(row),
-            Filter::AnyOf(conjunctions) => conjunctions.iter().any(|c| c.matches(row)),
-        }
+        self.matches_with(row, std::convert::identity)
+    }
+
+    pub(crate) fn matches_with<'a>(
+        &'a self,
+        row: &Row,
+        bind: impl Fn(&'a Value) -> &'a Value + Copy,
+    ) -> bool {
+        self.conjunctions().is_none_or(|groups| {
+            groups.iter().any(|group| {
+                group
+                    .constraints
+                    .iter()
+                    .all(|term| term.matches_with(row, bind))
+            })
+        })
     }
 
     /// Whether some row could meet the filter. No row meets one whose every

@@ -10,6 +10,14 @@ fn round_trip(set: &ReadSet) -> ReadSet {
     let restored = ReadSet::from_bytes(&bytes).unwrap();
     assert_eq!(&restored, set);
     assert_eq!(restored.to_bytes(), bytes);
+    let mut index = ReadSetIndex::new();
+    index.insert(1, restored.clone());
+    index.insert(2, set.clone());
+    assert_eq!(index.get_owned(&1).unwrap().to_bytes(), bytes);
+    assert_eq!(index.get(&1).unwrap().to_bytes(), bytes);
+    assert_eq!(index.remove(&1).unwrap().to_bytes(), bytes);
+    assert_eq!(index.remove(&2).unwrap().to_bytes(), bytes);
+    assert!(!index.contains_key(&1));
     restored
 }
 

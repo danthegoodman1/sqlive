@@ -176,7 +176,11 @@ for await (const event of db.changesSince(result.version)) {
 ```
 
 `affected` looks keys up by the read sets' constraints instead of testing each one.
-Keys are numbers or strings. `index.delete(key)` drops one.
+Keys are numbers or strings. `index.delete(key)` drops one. The index shares
+table, column and filter metadata across entries with the same structure,
+even when each came from a separate `ReadSet.deserialize()`. Each entry
+retains its own version and parameters. `has` checks membership and `get`
+returns an independent read set. Neither retains an expanded copy in the index.
 
 A read set also has `version`, `everyCommit`, `tables` (each `{ name, columns,
 everyColumn, filter }`), `readsRowsOf(table)` and `toString()`.
