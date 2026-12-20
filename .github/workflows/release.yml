@@ -1,12 +1,9 @@
-# npm trusts this workflow for @danthegoodman/sqlive and its six addons.
-# CARGO_REGISTRY_TOKEN must allow publishing sqlive-rs. The Actions bot
-# needs permission to push a version commit to main.
+# Both registries trust release.yml. crates.io rejects workflow_run tokens,
+# so the push calls CI and publishes its artifacts in the same run.
 name: Release
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -17,27 +14,27 @@ on:
         options: [auto, patch, minor, major]
 
 permissions:
-  contents: write
-  id-token: write
-  actions: read
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+  contents: read
 
 jobs:
+  ci:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
   publish:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.repository == 'danthegoodman1/sqlive'
+    permissions:
+      contents: write
+      id-token: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -55,39 +52,18 @@ jobs:
           BUMP: ${{ inputs.bump }}
         run: node scripts/release-version.mjs prepare "$BUMP" >> "$GITHUB_OUTPUT"
 
-      - name: Find the successful CI build of the release source
-        if: steps.release.outputs.version
-        id: ci
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ steps.release.outputs.source }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          if [ -z "$RUN_ID" ]; then
-            RUN_ID="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
-              --event push --commit "$SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
-          fi
-          if [ -z "$RUN_ID" ]; then
-            echo "no successful CI run on main built $SHA" >&2
-            exit 1
-          fi
-          echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.release.outputs.version
         with:
           pattern: node-*
           path: addons
           merge-multiple: true
-          run-id: ${{ steps.ci.outputs.id }}
-          github-token: ${{ github.token }}
 
       - name: Check publishing prerequisites
         if: steps.release.outputs.version
         id: crate
         env:
           VERSION: ${{ steps.release.outputs.version }}
-          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
           status="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' -A sqlive-release-ci \
             "https://crates.io/api/v1/crates/sqlive-rs/$VERSION")"
@@ -99,13 +75,7 @@ jobs:
               fi
               echo "sqlive-rs $VERSION is already published"
               ;;
-            404)
-              if [ "$HAS_TOKEN" != true ]; then
-                echo "::error::Configure the CARGO_REGISTRY_TOKEN Actions secret for sqlive-rs"
-                exit 1
-              fi
-              echo "publish=true" >> "$GITHUB_OUTPUT"
-              ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::crates.io returned HTTP $status"; exit 1 ;;
           esac
           sudo apt-get update && sudo apt-get install -y libclang-dev
@@ -129,6 +99,11 @@ jobs:
           node scripts/release.mjs stage ../../addons
           npm pack --dry-run
 
+      - name: Authenticate with crates.io
+        if: steps.crate.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       # Reserve the version before either registry can accept it. A normal
       # fast-forward push fails safely if main advanced during preparation.
       - name: Push the release commit
@@ -138,7 +113,7 @@ jobs:
       - name: Publish to crates.io
         if: steps.crate.outputs.publish == 'true'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p sqlive-rs
 
       - name: Publish missing npm packages

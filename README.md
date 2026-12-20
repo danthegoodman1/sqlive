@@ -744,11 +744,11 @@ It publishes the addons from that CI run and creates a GitHub release tagged `vX
 - Put `[skip release]` in the tip commit to skip that push. The **Release** workflow
   can also run manually on `main` with a bump override.
 
-The Actions bot must be able to push a version commit to `main`. Set the
-`CARGO_REGISTRY_TOKEN` Actions secret for `sqlive-rs` and configure npm trusted
-publishing for `release.yml` on all seven packages. The workflow records the version
-before publishing. If publication stops partway, rerun the workflow before the next
-push to resume that version and skip packages already published.
+Both crates.io and npm trust `danthegoodman1/sqlive` and `release.yml` through
+GitHub Actions OIDC. Only the publish job can request credentials or push a
+version commit to `main`. It records the version before publishing. If publication
+stops partway, rerun the workflow before the next push to resume that version and
+skip packages already published.
 
 ## License
 
