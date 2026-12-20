@@ -173,6 +173,39 @@ the read set stayed private. With 50 short messages the figures were
 1,551 and 1,845 bytes respectively. Encoding encrypted rows as base64url
 adds overhead as results grow.
 
+### Cold catalog reads from NVMe
+
+On Linux with Python 3, add `--cold` and choose a directory on the drive
+to measure. The optional test needs no root privileges.
+
+```sh
+mkdir -p target/bench
+SQLIVE_BENCH_DIR="$PWD/target/bench" npm --prefix packages run bench:confidential -- 1000000 --cold
+```
+
+Before each of 101 probes, a single [helper](evict.py) requests eviction
+of **only the benchmark catalog** with [`POSIX_FADV_DONTNEED`](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html).
+It checks with [`mincore`](https://man7.org/linux/man-pages/man2/mincore.2.html)
+that no file pages remain resident. The timer covers opening the catalog,
+matching one room and closing it. The benchmark then immediately repeats
+the same lookup with the catalog pages warm. It verifies the matching ID
+both times and checks for positive [storage reads](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)
+on every cold probe.
+
+Two runs on the same machine gave the following ranges for each statistic.
+
+| Queries | Cold p50 | Cold p95 | Warm repeat p50 | Median storage read |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 260–266 µs | 296–365 µs | 111–115 µs | 56 KiB |
+| 100,000 | 276–298 µs | 440–571 µs | 112–119 µs | 60 KiB |
+| 1,000,000 | 354–393 µs | 417–740 µs | 128–132 µs | 64 KiB |
+
+These are measurements on a local Micron NVMe drive. The million-query
+lookup read a median 64 KiB from the 141 MB catalog. The immediate repeat
+read a median zero bytes from storage. This test leaves the drive's own
+cache, the worker runtime and filesystem metadata warm. Restoring an
+entire volume from object storage would add separate costs.
+
 Keep the gateway index when the shared tier can see dependencies and
 commit rows. Choose the private catalog when keeping those values inside
 the tenant justifies the additional storage, writes and worker coordination.

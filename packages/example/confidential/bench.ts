@@ -1,10 +1,13 @@
 // Compare complete worker lifecycles, then isolate the cost of matching
 // the same commits against indexes of increasing size.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import { LiveDb, ReadSet, ReadSetIndex, type CommitEvent } from '@danthegoodman/sqlive'
 import { recentSql, recentParams, type Message } from '../app.js'
 import { gateway as cached } from '../cache/gateway.js'
@@ -21,7 +24,7 @@ function median(values: number[]) {
   return sorted[Math.floor(sorted.length / 2)]!
 }
 
-function match(dir: string, n: number) {
+async function match(dir: string, n: number) {
   const keys = channel(randomBytes(64))
   const path = join(dir, 'queries.db')
   const db = new LiveDb(join(dir, 'bench.db'))
@@ -105,14 +108,56 @@ function match(dir: string, n: number) {
   time('gateway', event => index.affected(event))
   time('singleton', event => store.affected(event).map(row => row.id))
   store.close()
-  time('reopen', event => {
+  function reopen(event: CommitEvent) {
     const reopened = catalog(path)
     const ids = reopened.affected(event).map(row => row.id)
     reopened.close()
     return ids
-  })
+  }
+  time('reopen', reopen)
   changes.close()
   db.close()
+  if (coldRun) await coldLookups(path, probes, reopen)
+}
+
+async function coldLookups(
+  path: string,
+  probes: { event: CommitEvent, ids: string[] }[],
+  reopen: (event: CommitEvent) => string[],
+) {
+  const evict = fileURLToPath(new URL('../../confidential/evict.py', import.meta.url))
+  function readBytes() {
+    const field = readFileSync('/proc/thread-self/io', 'utf8').match(/^read_bytes:\s+(\d+)/m)
+    if (!field) throw new Error('Linux storage read counters unavailable')
+    return Number(field[1])
+  }
+  const cold = { us: [] as number[], bytes: [] as number[] }
+  const repeat = { us: [] as number[], bytes: [] as number[] }
+  // One helper survives all probes. Eviction and verification are outside
+  // the timer, with no process startup between samples.
+  const helper = spawn('python3', [evict, path], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const lines = createInterface({ input: helper.stdout })[Symbol.asyncIterator]()
+  try {
+    for (const { event, ids } of probes) {
+      helper.stdin.write('\n')
+      if ((await lines.next()).value !== 'cold') throw new Error('Could not verify eviction')
+      for (const sample of [cold, repeat]) {
+        const before = readBytes()
+        const t = performance.now()
+        const actual = reopen(event)
+        sample.us.push((performance.now() - t) * 1000)
+        sample.bytes.push(readBytes() - before)
+        assert.deepEqual(actual, ids)
+      }
+    }
+  } finally {
+    helper.stdin.end()
+  }
+  assert.ok(cold.bytes.every(n => n > 0), 'Expected storage reads on every cold probe')
+  for (const [name, sample] of Object.entries({ cold, repeat })) {
+    const p95 = sample.us.sort((a, b) => a - b)[Math.floor(sample.us.length * 0.95)]!
+    console.log(`${name} reopen p50 ${median(sample.us).toFixed(2)} µs p95 ${p95.toFixed(2)} µs, median read ${median(sample.bytes)} B`)
+  }
 }
 
 // In-process transport for both relays. Include real child process startup,
@@ -164,8 +209,12 @@ async function lifecycle(dir: string, confidential: boolean) {
   }
 }
 
-const n = Number(process.argv[2] ?? 10_000)
+const coldRun = process.argv.includes('--cold')
+const n = Number(process.argv.slice(2).find(arg => arg !== '--cold') ?? 10_000)
 if (!Number.isSafeInteger(n) || n < 1) throw new Error('Expected a positive registration count')
+if (coldRun && (process.platform !== 'linux' || !process.env.SQLIVE_BENCH_DIR)) {
+  throw new Error('--cold requires Linux and a disk-backed SQLIVE_BENCH_DIR')
+}
 const dir = mkdtempSync(join(process.env.SQLIVE_BENCH_DIR ?? tmpdir(), 'sqlive-bench-'))
 try {
   // Fork before allocating the large reference index in the parent process.
@@ -178,7 +227,7 @@ try {
         [key, Number(median(runs.map(run => run[key])).toFixed(2))]),
     ))
   }
-  match(dir, n)
+  await match(dir, n)
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
