@@ -30,6 +30,10 @@ type AppApi = ApiOf<typeof app>
 const client = createClient<AppApi>({ url: 'http://localhost' })
 const messages: Message[] = await client.query('recent', { room: 1 })
 const id: number = await client.mutate('post', { room: 1, body: 'hi' })
+const req = new Request('http://localhost')
+const localId: number = (await app.mutate('post', { room: 1, body: 'hi' }, req)).data
+// @ts-expect-error local mutations take the same validated arguments
+await app.mutate('post', { room: 1 }, req)
 client.subscribe('recent', { room: id }, rows => {
   rows[0]?.body.toUpperCase()
   // @ts-expect-error invalid result property

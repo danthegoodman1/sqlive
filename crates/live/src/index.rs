@@ -13,6 +13,8 @@
 //! slice lookup, and anchor places are derived from the stored read set on
 //! removal instead of duplicated per entry.
 
+pub(crate) mod store;
+
 use crate::compare::{Collation, EqKey, compare, eq_key};
 use crate::constraints::{Condition, Conjunction, Constraint};
 use crate::event::{CommitEvent, Op, Row, RowChange};
@@ -519,6 +521,16 @@ fn places<'a>(
     conjunction: &'a Conjunction,
     bind: impl Fn(&'a Value) -> &'a Value + Copy,
 ) -> Places {
+    places_with(conjunction, bind, hash_equality)
+}
+
+// The persistent index needs an equality encoding that survives changes
+// to Rust's DefaultHasher. Both indexes choose the same constraints.
+fn places_with<'a>(
+    conjunction: &'a Conjunction,
+    bind: impl Fn(&'a Value) -> &'a Value + Copy,
+    hash_equality: impl Fn(&Value, Collation, Option<u64>) -> u64,
+) -> Places {
     let column = |constraint: &Constraint| (constraint.column.clone(), constraint.collation);
     let mut bounded = None;
     let mut null = None;
@@ -604,17 +616,28 @@ fn places<'a>(
 
 /// Visits every `(table_key, Place)` under which `read_set` registers.
 fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&TableRead, Place)) {
+    let Ok(()) = visit_places(read_set, hash_equality, |table, place| {
+        f(table, place);
+        Ok::<_, std::convert::Infallible>(())
+    });
+}
+
+fn visit_places<E>(
+    read_set: &ReadSet,
+    hash: impl Fn(&Value, Collation, Option<u64>) -> u64 + Copy,
+    mut f: impl FnMut(&TableRead, Place) -> Result<(), E>,
+) -> Result<(), E> {
     for table in read_set.tables() {
         match table.filter().conjunctions() {
-            None => f(table, Place::Whole),
+            None => f(table, Place::Whole)?,
             Some(conjunctions) => {
                 for conjunction in conjunctions {
-                    match places(conjunction, identity) {
+                    match places_with(conjunction, identity, hash) {
                         Places::Skip => {}
-                        Places::One(place) => f(table, place),
+                        Places::One(place) => f(table, place)?,
                         Places::Several(list) => {
                             for place in list {
-                                f(table, place);
+                                f(table, place)?;
                             }
                         }
                     }
@@ -622,6 +645,7 @@ fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&TableRead, Place)) {
             }
         }
     }
+    Ok(())
 }
 
 /// Fast check for whether replacing `old` with `new` keeps the exact same

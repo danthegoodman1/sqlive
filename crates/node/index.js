@@ -295,6 +295,37 @@ class ReadSetIndex {
   }
 }
 
+/** Staged changes are visible to this handle. Flush before hibernation. */
+class ReadSetStore {
+  #native
+
+  constructor(path) {
+    this.#native = new native.NativeStore(path)
+  }
+
+  set(key, reads) {
+    if (typeof key !== 'string' || !key.isWellFormed()) throw new TypeError('expected a Unicode string key')
+    if (!Array.isArray(reads)) throw new TypeError('expected an array of read sets')
+    this.#native.set(key, Array.from(reads, handleOf))
+  }
+
+  affected(event) {
+    return this.#native.affected(event)
+  }
+
+  flush() {
+    this.#native.flush()
+  }
+
+  close() {
+    this.#native.close()
+  }
+
+  [Symbol.dispose]() {
+    this.close()
+  }
+}
+
 Object.defineProperty(CommitEvent, 'deserialize', {
   configurable: true,
   writable: true,
@@ -1053,4 +1084,5 @@ module.exports = {
   CommitEvent,
   ReadSet,
   ReadSetIndex,
+  ReadSetStore,
 }

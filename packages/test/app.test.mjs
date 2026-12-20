@@ -280,3 +280,16 @@ test('real HTTP and one WebSocket multiplex queries, resubscribe on disconnect a
   const [error] = await once(crossSite, 'error')
   assert.match(error.message, /403/)
 })
+
+test('trusted local mutations share validation and rollback with HTTP', async t => {
+  const { app, db } = setup(t)
+  const request = new Request('http://localhost')
+  assert.deepEqual(await app.mutate('edit', { room: 1, body: ' new ' }, request), { data: 1, version: 2 })
+  await assert.rejects(app.mutate('edit', { room: 1, body: '' }, request), { code: 'invalid_args' })
+  await assert.rejects(app.mutate('fail', true, request), /secret SQL details/)
+  await assert.rejects(app.mutate('fail', false, request), /JSON/)
+  assert.equal(db.version, 2)
+  assert.equal(app.evaluate('message', { room: 1 }, request).data, 'new')
+  app.close()
+  await assert.rejects(app.mutate('edit', { room: 1, body: 'closed' }, request), { code: 'closed' })
+})

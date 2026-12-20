@@ -9,6 +9,7 @@ export const {
   CommitEvent,
   ReadSet,
   ReadSetIndex,
+  ReadSetStore,
 } = sqlive
 
 export default sqlive

@@ -280,6 +280,30 @@ update counts when it changes a column the table's `columns()` list, or any colu
 when `every_column()` is set. A table in an event's `whole_tables` affects each read
 set whose `reads_rows_of(table)` is true.
 
+## Keep a private index between wakes
+
+When a tenant's SQLite worker sleeps, `ReadSetStore` keeps its dependencies
+in a separate SQLite file. The worker can match a commit on its next wake
+without loading every subscription into memory.
+
+```rust
+let mut store = sqlive::ReadSetStore::open("queries.db")?;
+store.set("inbox", &[messages.read_set, counts.read_set])?;
+let affected = store.affected(&event)?;
+store.flush()?;
+```
+
+`set` replaces all reads for a string key. Pass `&[]` to remove it.
+`affected` returns each matching key once in sorted order, including staged
+changes. `flush` commits the batch. Dropping the store or a failed replacement
+discards the unflushed batch. Application writes commit separately.
+
+Use one owner and one private file per database generation. The index can
+contain bound values. Feed commits in order. After a gap, a lost batch or
+an index error, rebuild affected subscriptions before serving cached results.
+The [confidential chat worker](packages/example/confidential/worker.ts)
+shows how to keep this state inside the tenant.
+
 ## Save and restore read sets
 
 Save a read set alongside a cached result to resume watching it in another
@@ -339,6 +363,11 @@ infers its types from the app through a type-only import. The
 [chat server](packages/example/app.ts) uses Zod schemas for argument
 validation. Clients send the schema inputs and handlers receive the parsed
 values, including defaults. Zod is optional.
+
+Trusted workers can call these operations locally. `app.evaluate(name, args,
+request)` returns data, version and native read sets. `await app.mutate(name,
+args, request)` returns data and the committed version. Both use the same
+argument validation and handlers as HTTP.
 
 ```ts
 import { createClient } from '@danthegoodman/sqlive-client'

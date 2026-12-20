@@ -1,5 +1,5 @@
 // Type-checked by `npm run typecheck`, never run.
-import { LiveDb, ReadSet, ReadSetIndex, CommitEvent, type QueryResult, type SqliveError } from '@danthegoodman/sqlive'
+import { LiveDb, ReadSet, ReadSetIndex, ReadSetStore, CommitEvent, type QueryResult, type SqliveError } from '@danthegoodman/sqlive'
 
 interface Todo {
   id: number
@@ -21,12 +21,17 @@ async function example(): Promise<void> {
   const again = db.rerun('SELECT id, title, done FROM todos WHERE list_id = ?', [5], first.hash)
   const changed: boolean = !again.unchanged
   const index = new ReadSetIndex<number>()
+  const store = new ReadSetStore('queries.db')
+  store.set('todos', [first.readSet])
+  store.flush()
   const bytes: Uint8Array = first.readSet.serialize()
   index.insert(1, ReadSet.deserialize(bytes))
   for await (const event of db.changesSince(first.version)) {
     const payload: Buffer = event.serialize()
     const e: CommitEvent = CommitEvent.deserialize(new Uint8Array(payload), { safeIntegers: true })
     const keys: number[] = index.affected(e)
+    const affected: string[] = store.affected(e)
+    void affected
     if (first.readSet.intersects(e) || keys.length > 0) break
   }
   for await (const result of db.subscribe<Todo>('SELECT * FROM todos ORDER BY id')) {
@@ -39,6 +44,7 @@ async function example(): Promise<void> {
     if ((error as SqliveError).code === 'ERR_SQLIVE_LAGGED') return
   }
   void [version, todo, titles, changed]
+  store.close()
   db.close()
 }
 

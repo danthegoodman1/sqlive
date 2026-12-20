@@ -44,7 +44,7 @@ use crate::vfs::{FaultConfig, IoStats, SimVfs};
 use replica::{Dump, Replica, difference};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use schema::SchemaSpec;
-use sqlive::{Changes, CommitEvent, LiveDb, Options, ReadSetIndex, Version};
+use sqlive::{Changes, CommitEvent, LiveDb, Options, ReadSetIndex, ReadSetStore, Version};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -237,6 +237,8 @@ struct Live {
     next_subscription: u64,
     /// Every held read set, by subscription id.
     index: ReadSetIndex<u64>,
+    // Exercise the SQLite lookup plan independently of the faulted application VFS.
+    store: ReadSetStore,
     /// The harness's own copy of each indexed read set, which the index's
     /// answers are checked against.
     indexed: BTreeMap<u64, sqlive::ReadSet>,
@@ -282,6 +284,7 @@ pub fn run(seed: u64, verbose: bool) -> Result<LiveSummary, String> {
         subscriptions: Vec::new(),
         next_subscription: 0,
         index: ReadSetIndex::new(),
+        store: ReadSetStore::open(":memory:").map_err(|e| e.to_string())?,
         indexed: BTreeMap::new(),
         index_stream: None,
         last_indexed: None,
@@ -742,6 +745,13 @@ impl Live {
                 event.version
             ));
         }
+        let saved = self.store.affected(&received).map_err(|e| e.to_string())?;
+        let keys: Vec<_> = expected.iter().map(|id| format!("{id:020}")).collect();
+        if saved != keys {
+            return Err(format!(
+                "the read set store found {saved:?}, expected {keys:?} for {event:?}"
+            ));
+        }
         Ok(found.len())
     }
 
@@ -761,6 +771,9 @@ impl Live {
             .copied()
             .collect();
         for id in gone {
+            self.store
+                .set(&format!("{id:020}"), &[])
+                .map_err(|e| e.to_string())?;
             let expected = self.indexed.remove(&id).unwrap();
             if self.index.remove(&id).as_ref() != Some(&expected) {
                 return Err(format!(
@@ -776,6 +789,9 @@ impl Live {
                 let bytes = read_set.to_bytes();
                 let restored = sqlive::ReadSet::from_bytes(&bytes)
                     .map_err(|e| format!("index decoding read set {id}: {e}"))?;
+                self.store
+                    .set(&format!("{id:020}"), std::slice::from_ref(&restored))
+                    .map_err(|e| e.to_string())?;
                 self.index.insert(id, restored);
                 if self.index.get_owned(&id).map(|set| set.to_bytes()) != Some(bytes) {
                     return Err(format!("index changed the read set for subscription {id}"));
@@ -783,7 +799,7 @@ impl Live {
                 self.indexed.insert(id, read_set.clone());
             }
         }
-        Ok(())
+        self.store.flush().map_err(|e| e.to_string())
     }
 
     /// With faults off, brings every subscription up to date and checks it.

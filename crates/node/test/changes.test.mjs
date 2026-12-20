@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inspect } from 'node:util'
-import { CommitEvent, ReadSet, ReadSetIndex } from '../index.mjs'
+import { CommitEvent, ReadSet, ReadSetIndex, ReadSetStore } from '../index.mjs'
 import { settle, tempDb } from './helpers.mjs'
 
 const SCHEMA = `
@@ -368,4 +368,40 @@ test('a read-set index finds the keys an event affects, by number or string', as
   assert.equal(index.delete(2), true)
   assert.equal(index.delete(2), false)
   assert.equal(index.size, 7)
+})
+
+test('a private read set store replaces all dependencies and survives sleep', async t => {
+  const { db, path } = await todos(t)
+  assert.throws(() => new ReadSetStore(path), { code: 'ERR_SQLIVE_UNSUPPORTED' })
+  const file = path + '.queries'
+  const list = id => db.query('SELECT title FROM todos WHERE list_id=?', [id]).readSet
+  const seven = list(7)
+  const eight = list(8)
+  let store = new ReadSetStore(file)
+  t.after(() => store.close())
+  store.set('both', [seven, eight])
+  store.set('🦀', [seven])
+  store.set('eight', [eight])
+  store.flush()
+  store.set('both', [])
+  store.close()
+  assert.throws(() => store.flush(), { code: 'ERR_SQLIVE_CLOSED' })
+  store = new ReadSetStore(file)
+  const changes = db.changes()
+  db.writeSync(tx => tx.exec("INSERT INTO todos(list_id,title) VALUES(7,'a'), (7,'b')"))
+  const insert = changes.tryNext()
+  assert.deepEqual(store.affected(insert), ['both', '🦀'])
+  store.set('both', [list(7), eight])
+  store.set('🦀', [])
+  assert.deepEqual(store.affected(insert), [])
+  db.writeSync(tx => tx.exec('UPDATE todos SET list_id=8'))
+  assert.deepEqual(store.affected(changes.tryNext()), ['both', 'eight'])
+  // Only the second dependency matches an insert into list 8.
+  db.writeSync(tx => tx.exec("INSERT INTO todos(list_id,title) VALUES(8,'c')"))
+  assert.deepEqual(store.affected(changes.tryNext()), ['both', 'eight'])
+  assert.throws(() => store.set('x', [{}]), TypeError)
+  assert.throws(() => store.set('x', seven), TypeError)
+  assert.throws(() => store.set('\ud800', [seven]), TypeError)
+  changes.close()
+  store.flush()
 })

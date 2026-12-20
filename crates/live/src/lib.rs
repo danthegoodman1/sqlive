@@ -29,6 +29,7 @@ pub use error::{Error, Result};
 pub use event::{CommitEvent, Op, Row, RowChange, Version};
 pub use hash::ResultHash;
 pub use index::ReadSetIndex;
+pub use index::store::ReadSetStore;
 pub use log::Changes;
 pub use params::{ParamValues, QueryParams};
 pub use read::{QueryResult, Snapshot};
