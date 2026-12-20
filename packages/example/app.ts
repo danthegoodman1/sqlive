@@ -1,0 +1,31 @@
+import type { LiveDb } from '@danthegoodman/sqlive'
+import { defineApp, mutation, query, type ApiOf } from '@danthegoodman/sqlive-server'
+import { z } from 'zod'
+
+export interface Message {
+  id: number
+  body: string
+}
+
+const room = z.object({ room: z.number().int().positive() })
+
+const recent = query({
+  args: room.extend({ limit: z.number().int().min(1).max(50).default(50) }),
+  handler: ({ db }, { room, limit }) => db.query<Message>(
+    'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?', [room, limit],
+  ),
+})
+
+const post = mutation({
+  args: room.extend({ body: z.string().trim().min(1) }),
+  handler({ tx }, { room, body }) {
+    tx.run('INSERT INTO messages (room, body) VALUES (?, ?)', [room, body])
+    return { posted: true }
+  },
+})
+
+export function chat(db: LiveDb) {
+  return defineApp({ db, queries: { recent }, mutations: { post } })
+}
+
+export type ChatApi = ApiOf<ReturnType<typeof chat>>

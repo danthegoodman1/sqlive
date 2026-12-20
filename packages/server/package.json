@@ -1,0 +1,39 @@
+{
+  "name": "@danthegoodman/sqlive-server",
+  "version": "0.1.0",
+  "description": "Named SqLive queries, mutations and WebSocket subscriptions for Node.js",
+  "main": "./dist/index.js",
+  "author": "Dan Goodman",
+  "license": "(MIT OR Apache-2.0)",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danthegoodman1/sqlive.git",
+    "directory": "packages/server"
+  },
+  "dependencies": {
+    "@danthegoodman/sqlive-protocol": "^0.1.0",
+    "@hono/node-server": "^2.1.13",
+    "ws": "^8.23.4"
+  },
+  "peerDependencies": {
+    "@danthegoodman/sqlive": ">=0.1.1"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  }
+}

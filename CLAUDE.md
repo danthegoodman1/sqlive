@@ -24,7 +24,8 @@ scripts/check [SEEDS]                                   # fmt, clippy, tests, sw
 node scripts/release-version.mjs check                  # verify each product's release manifests
 cargo test --workspace
 cargo run --release -p sqlive-sim [-- SEED] [--seeds N]  # SIM_TRACE=1 prints a run
-scripts/mutants [--only NAME] [--layers unit,sim,chat,seeds,node]
+scripts/mutants [--only NAME] [--layers unit,sim,chat,seeds,node,sdk]
+(cd packages && npm ci && npm test)                     # SDK, after building the Node binding
 cargo run -p chat-example                               # http://127.0.0.1:3000
 
 cd crates/node

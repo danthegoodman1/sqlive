@@ -658,6 +658,16 @@ Status ledger:
 | Complete | Test | Phase 15 planted bugs | `scripts/mutants --layers node`: 19 of 19 caught. Two needed stronger tests. A lagged follower that stops without re-running survived until `a subscription that falls behind the log re-runs and catches up` let the follower take one event before the lag. Letting the event loop go before every job settles survived until the exit test's vacuum ran long enough to finish after the write settled. |
 | Complete | Gate | Code review | `/code-review high`, 10 findings, 7 reproduced. Fixed: an empty value between two that each fill a text chunk came back empty, as did the value after it; `vacuum` inside a write's callback deadlocked; a worker terminated inside a write left the writer waiting and the database locked; a huge `busyTimeout` aborted the process; a `Float16Array` parameter read past its buffer; a lone column with an empty name threw; a bare key took a prefix from inside a string literal; the event loop could exit before the last job settled, since the writer counted jobs done before JavaScript settled them; the ledger. Each has a test. Answered in the README: a named parameter the object leaves out binds `NULL`, as SQLite and SqLive's Rust API do. |
 
+## TypeScript SDK
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Named queries, transactional mutations and subscriptions | `packages/example` runs the typed client against a temporary SQLite database over HTTP and WebSocket. |
+| Complete | Test | Inferred and shared contracts | `packages/test/contracts.ts` and the separate browser project check operation names, arguments and results, including expected compile errors. |
+| Complete | Test | Zod defaults and transforms | `packages/test/schemas.ts` catches the mutant `SDK clients require parsed query arguments`. The chat example uses Zod 4. The packed server and client also ran with a plain parser in a project without Zod. |
+| Complete | Test | Subscription correctness | Seeded transactions compare live answers to fresh SQL. The SDK tests catch the mutant `unchanged SDK results keep stale read sets`. |
+| Complete | Test | Selective releases | Git fixtures cover SDK-only changes, dependent protocol bumps, the bootstrap boundary and retry behavior. |
+
 ## Saving read sets across restarts
 
 | Status | Type | Item | Evidence |

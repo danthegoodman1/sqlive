@@ -134,7 +134,7 @@ export function stage(dir, root = defaultRoot) {
   writeJson(mainPath, main)
 }
 
-function published(name, version, exec) {
+export function published(name, version, exec = run) {
   try {
     exec('npm', ['view', `${name}@${version}`, 'version', '--json'])
     return true
@@ -149,8 +149,11 @@ function published(name, version, exec) {
 export function publish({ root = defaultRoot, dryRun = false, exec = run } = {}) {
   const main = readJson(join(root, 'package.json'))
   if (main.optionalDependencies === undefined) fail('run `stage` before `publish`')
-  const tag = distTag(main.version)
   const packages = [...TARGETS.map(({ target }) => join(root, 'npm', target)), root]
+  return publishPackages(packages, { dryRun, exec })
+}
+
+export function publishPackages(packages, { dryRun = false, provenance = true, exec = run } = {}) {
   const done = []
   for (const dir of packages) {
     const { name, version } = readJson(join(dir, 'package.json'))
@@ -158,9 +161,9 @@ export function publish({ root = defaultRoot, dryRun = false, exec = run } = {})
       console.log(`${name}@${version} is already published`)
       continue
     }
-    const args = ['publish', dir, '--access', 'public', '--tag', tag]
+    const args = ['publish', dir, '--access', 'public', '--tag', distTag(version)]
     if (dryRun) args.push('--dry-run')
-    else args.push('--provenance')
+    else if (provenance) args.push('--provenance')
     exec('npm', args)
     done.push(`${name}@${version}`)
   }

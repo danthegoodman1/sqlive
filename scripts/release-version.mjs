@@ -3,14 +3,20 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { check, setVersion } from '../crates/node/scripts/release.mjs'
+import { sdk, sdkVersions, setSdkVersions } from './release-sdk.mjs'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const versionField = /^(\[workspace\.package\]\n(?:[^\[\n][^\n]*\n)*?version = )"([^"]+)"$/m
 const engine = /^crates\/live\/(src\/|Cargo\.toml$|build\.rs$)/
 const binding = /^crates\/node\/(src\/|npm\/|scripts\/build\.mjs$|build\.rs$|Cargo\.toml$|package\.json$|binding\.js$|index\.(js|mjs|d\.ts)$)/
+const sdkInput = (name, path) => path === 'packages/tsconfig.json' || path.startsWith(`packages/${name}/src/`) ||
+  [`packages/${name}/package.json`, `packages/${name}/tsconfig.json`].includes(path)
 const products = {
   rust: path => engine.test(path),
   node: path => engine.test(path) || binding.test(path) || path === '.cargo/config.toml' || path === 'rust-toolchain.toml',
+  protocol: path => sdkInput('protocol', path),
+  client: path => sdkInput('client', path) || sdkInput('protocol', path),
+  server: path => sdkInput('server', path) || sdkInput('protocol', path),
 }
 
 export function checkVersions(root = repo) {
@@ -23,7 +29,7 @@ export function checkVersions(root = repo) {
       throw new Error(`${path} must inherit the workspace version`)
     }
   }
-  return { rust, node: check(join(root, 'crates/node')) }
+  return { rust, node: check(join(root, 'crates/node')), ...sdkVersions(root) }
 }
 
 export function nextVersion(version, messages, bump = 'auto') {
@@ -51,6 +57,7 @@ function applyVersions(versions, root) {
     execFileSync('cargo', ['update', '--workspace'], { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] })
   }
   if (versions.node) setVersion(versions.node, join(root, 'crates/node'))
+  setSdkVersions(versions, root)
   const actual = checkVersions(root)
   for (const [name, version] of Object.entries(versions)) {
     if (actual[name] !== version) throw new Error(`Failed to set ${name} version`)
@@ -60,12 +67,17 @@ function applyVersions(versions, root) {
 // Use the last successful tag on main for each product. The original vX.Y.Z
 // releases covered both native products and seed their independent histories.
 function changedInputs(name, git, root) {
-  const base = git('describe', '--tags', '--first-parent', '--abbrev=0',
-    '--match', `${name}-v[0-9]*`, '--match', 'v[0-9]*', 'HEAD')
+  const isSdk = sdk.includes(name)
+  const base = git('describe', '--tags', '--first-parent', '--abbrev=0', '--always',
+    '--match', `${name}-v[0-9]*`, '--match', isSdk ? 'sdk-v[0-9]*' : 'v[0-9]*', 'HEAD')
+  if (isSdk && !base.includes('-v')) {
+    if (name === 'protocol') console.error('SDK releases start after npm bootstrap creates the sdk-v0.1.0 tag')
+    return
+  }
   const files = git('diff', '--no-renames', '--name-only', '-z', base, 'HEAD').split('\0')
   const inputs = files.filter(path => products[name](path) || /^LICENSE-(MIT|APACHE)$/.test(path))
   const cargo = files.filter(path => path === 'Cargo.toml' || path === 'Cargo.lock')
-  if (cargo.length && JSON.parse(execFileSync('python3', [join(repo, 'scripts/release-cargo.py'), name, base],
+  if (!isSdk && cargo.length && JSON.parse(execFileSync('python3', [join(repo, 'scripts/release-cargo.py'), name, base],
     { cwd: root, encoding: 'utf8' }))) inputs.push(...cargo)
   if (!inputs.length) return
   return git('log', '--full-history', '--format=%B', `${base}..HEAD`, '--', ...inputs)
@@ -120,6 +132,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const versions = prepare(bump)
     if (versions) {
       for (const [name, version] of Object.entries(versions)) console.log(`${name}=${version}`)
+      if (sdk.some(name => versions[name])) console.log('sdk=true')
       console.log(`targets=${label(versions)}`)
     } else console.error('No release for this push')
   } else throw new Error('usage: release-version.mjs check | prepare [auto|patch|minor|major]')

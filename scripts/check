@@ -18,3 +18,8 @@ node --test scripts/release-version.test.mjs
   node --test test/*.test.mjs
   node --test scripts/*.test.mjs
 )
+(
+  cd packages
+  if [[ ! -x node_modules/.bin/tsc ]]; then npm ci; fi
+  npm test
+)
