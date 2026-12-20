@@ -192,15 +192,25 @@ impl Log {
         }
         let start = (from - state.base) as usize;
         let end = (through - state.base) as usize;
-        if end - start <= 16 {
-            return Ok(state
-                .events
-                .range(start..end)
-                .any(|(event, _)| read_set.intersects(event)));
+        // Check a short prefix before retaining the rest. Limit the work
+        // under the publisher's lock, especially for bulk transactions.
+        let mut next = start;
+        while next < end && next - start < 16 {
+            let (event, bytes) = &state.events[next];
+            if *bytes > 4096 {
+                break;
+            }
+            if read_set.intersects(event) {
+                return Ok(true);
+            }
+            next += 1;
         }
-        let events: Vec<Arc<CommitEvent>> = state
+        if next == end {
+            return Ok(false);
+        }
+        let events: Vec<_> = state
             .events
-            .range(start..end)
+            .range(next..end)
             .map(|(event, _)| event.clone())
             .collect();
         drop(state);

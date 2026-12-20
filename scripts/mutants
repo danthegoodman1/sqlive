@@ -170,8 +170,8 @@ MUTANTS = [
     # Phase 4
     (
         "deletes do not intersect",
-        [(READ_SET, "if change.op == Op::Update && !table.reads_changed_column(change) {",
-          "if change.op == Op::Delete || (change.op == Op::Update && !table.reads_changed_column(change)) {")],
+        [(READ_SET, "if change.op == Op::Update && !table.columns.reads_changed_column(change) {",
+          "if change.op == Op::Delete || (change.op == Op::Update && !table.columns.reads_changed_column(change)) {")],
     ),
     (
         "a read set keeps only the first column it reads",
@@ -199,7 +199,7 @@ MUTANTS = [
     ),
     (
         "a cached query keeps its reads after a schema change",
-        [(READ, "self.cache.get_mut().clear(); self.cookie = cookie;", "self.cookie = cookie;")],
+        [(READ, "self.cache.get_mut().clear(); self.catalog = Some(catalog);", "self.catalog = Some(catalog);")],
     ),
     (
         "readers do not wait for a commit under way",
@@ -294,8 +294,8 @@ MUTANTS = [
     ),
     (
         "insert keeps the read set it replaces",
-        [(INDEX, "if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");",
-          "if self.by_key.contains_key(&key) { return; } if let Some(&id) = self.by_key.get(&key) { let slot = self.slots[id as usize].as_mut().expect(\"live slot\");")],
+        [(INDEX, "let entry = match self.by_key.entry(key) {",
+          "if self.by_key.contains_key(&key) { return; } let entry = match self.by_key.entry(key) {")],
     ),
     (
         "a row without an indexed column finds nothing",
@@ -304,7 +304,7 @@ MUTANTS = [
     ),
     (
         "a window with NULLs first misses NULL rows",
-        [(INDEX, "window.push(Place::Null(column(constraint)));", "")],
+        [(INDEX, "Places::Several(vec![bound, Place::Null(column(constraint))])", "Places::One(bound)")],
     ),
     # Phase 7
     (
@@ -429,8 +429,8 @@ MUTANTS = [
     ),
     (
         "a plan binds each parameter to the next one's value",
-        [(CONSTRAINTS, "Term::Param(index) => params.get(index.checked_sub(1)?)?.clone(),",
-          "Term::Param(index) => params.get(*index)?.clone(),")],
+        [(CONSTRAINTS, "Term::Param(index) => params.value(index.checked_sub(1)?),",
+          "Term::Param(index) => params.value(*index),")],
     ),
     (
         "read sets find tables only in their own case",
@@ -493,7 +493,7 @@ MUTANTS = [
     ),
     (
         "a NaN parameter stays a real",
-        [(CONSTRAINTS, "Value::Real(real) if real.is_nan() => Value::Null,", "")],
+        [(PARAMS, "Value::Real(real) if real.is_nan() => Value::Null,", "")],
     ),
     (
         "a UTF-16 database opens",
@@ -529,23 +529,23 @@ MUTANTS = [
     # Phase 13
     (
         "the index accepts a candidate without checking its change",
-        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
-          "if read_set.version() < event.version {")],
+        [(INDEX, "read_set.version() < event.version && read_set.affected_by(change)",
+          "read_set.version() < event.version")],
     ),
     (
         "the index checks a candidate against an event's first change alone",
-        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
-          "if read_set.version() < event.version && read_set.affected_by(&event.changes[0]) {")],
+        [(INDEX, "read_set.version() < event.version && read_set.affected_by(change)",
+          "read_set.version() < event.version && read_set.affected_by(&event.changes[0])")],
     ),
     (
         "keys that read a whole table check only an event's first change to it",
-        [(INDEX, "changes.iter().any(|change| read_set.affected_by(change))",
-          "changes.iter().take(1).any(|change| read_set.affected_by(change))")],
+        [(INDEX, "let first = changes[0]; let mut projection = None;",
+          "let changes = &changes[..1]; let first = changes[0]; let mut projection = None;")],
     ),
     (
         "the index finds read sets that already reflect an event",
-        [(INDEX, "if read_set.version() < event.version && read_set.affected_by(change) {",
-          "if read_set.affected_by(change) {")],
+        [(INDEX, "read_set.version() < event.version && read_set.affected_by(change)",
+          "read_set.affected_by(change)")],
     ),
     # Phase 14
     (
@@ -559,8 +559,8 @@ MUTANTS = [
     ),
     (
         "a table past the cap goes unnamed",
-        [(CAPTURE, ".filter(|&(_, &rows)| rows > self.limit) .map(|(index, _)| schema.table_by_index(index).name.to_string())",
-          ".filter(|_| false) .map(|(index, _)| schema.table_by_index(index).name.to_string())")],
+        [(CAPTURE, ".filter(|&index| self.counts[index] > self.limit) .map(|index| schema.table_by_index(index).name.to_string())",
+          ".filter(|_| false) .map(|index| schema.table_by_index(index).name.to_string())")],
     ),
     (
         "a table past the cap is named whole and keeps its earlier rows",
@@ -573,7 +573,7 @@ MUTANTS = [
     ),
     (
         "the change cap counts rows across transactions",
-        [(CAPTURE, "self.counts.clear();", "")],
+        [(CAPTURE, "self.counts[index] = 0;", "")],
     ),
     (
         "intersects ignores the tables an event names whole",
@@ -585,8 +585,8 @@ MUTANTS = [
     ),
     (
         "a whole table reaches only the index keys that read every row",
-        [(INDEX, "for &id in &self.whole { f(id); } for column in self.columns.values() {",
-          "for &id in &self.whole { f(id); } for column in self.columns.values().take(0) {")],
+        [(INDEX, "for column in self.columns.values() {",
+          "for column in self.columns.values().take(0) {")],
     ),
     # Phase 15
     (
@@ -770,7 +770,8 @@ MUTANTS = [
     ),
     (
         "SeenRowids range spill omits earlier rowids",
-        [(CAPTURE, "for seen in first..=last { self.seen_rowids.insert((idx, seen)); }", "")],
+        [(CAPTURE, "!(first..=last).contains(&r) && self.seen_rowids.insert((idx, r))",
+          "self.seen_rowids.insert((idx, r))")],
     ),
     (
         "node: event table cache returns the previous table's name",
@@ -795,6 +796,39 @@ MUTANTS = [
         "restored read set skips the next commit",
         [(READ_SET_CODEC, "let version = u64::from_le_bytes(self.take()?);",
           "let version = u64::from_le_bytes(self.take()?).saturating_add(1);")],
+    ),
+    (
+        "a compound lookup ignores the suffix collation",
+        [(INDEX, "hash_equality(value, *collation, hash)",
+          "hash_equality(value, Collation::Binary, hash)")],
+    ),
+    (
+        "the index keeps using the first projection after replacement",
+        [(INDEX, "if projection != Some(columns) {", "if projection.is_none() {")],
+    ),
+    (
+        "wide column lookup returns the sorted position",
+        [("crates/live/src/event.rs", "Some(order[i])", "Some(i)")],
+    ),
+    (
+        "a bare name picks the last parameter",
+        [(CONSTRAINTS, "*first = (*first).min(index);", "*first = (*first).max(index);")],
+    ),
+    (
+        "a reader shares metadata from the wrong schema",
+        [(READ, ".filter(|catalog| catalog.schema.version == cookie)", "")],
+    ),
+    (
+        "the log skips the first event after the prefix",
+        [(LOG, ".range(next..end)", ".range(next+1..end)")],
+    ),
+    (
+        "a change of bucket drops the previous group",
+        [(INDEX, "self.check_group(last, &batch, event, &mut found);", "")],
+    ),
+    (
+        "a missing compound suffix finds no candidates",
+        [(INDEX, "for (_, bucket) in buckets.range((key, 0)..=(key, u64::MAX)) { bucket.extend_into(found); }", "")],
     ),
 ]
 

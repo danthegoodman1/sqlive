@@ -136,3 +136,56 @@ fn count_rows(vfs: &SimVfs) -> i64 {
     conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
         .unwrap()
 }
+
+#[test]
+fn compound_subscriptions_follow_rows_between_rooms() -> sqlive::Result<()> {
+    let vfs = SimVfs::new(23, FaultConfig::none());
+    let db = LiveDb::open_with("rooms.db", options(&vfs).with_table_changes(2))?;
+    db.write(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE messages(tenant, room TEXT COLLATE NOCASE, author, body, seen);
+         INSERT INTO messages VALUES(1, 'first', 7, 'hello', 0), (2, 'second', 7, 'bye', 1);",
+        )
+    })?;
+    let query = |key: usize| {
+        let room = ["FIRST", "second"][key % 2];
+        let tenant = (key / 2 % 2 + 1) as i64;
+        db.query(
+            "SELECT body FROM messages WHERE tenant=@tenant AND room=:room AND author=7 ORDER BY rowid",
+            sqlive::rusqlite::named_params!{"room":room, "tenant":tenant},
+            |row| row.get::<_,String>(0),
+        )
+    };
+    let mut index = ReadSetIndex::new();
+    let mut held = Vec::new();
+    for key in 0..160 {
+        let result = query(key)?;
+        index.insert(key, result.read_set);
+        held.push(result.rows);
+    }
+    let mut changes = db.changes();
+    for write in [
+        "UPDATE messages SET seen=2",
+        "UPDATE messages SET room='SECOND' WHERE tenant=1",
+        "UPDATE messages SET tenant=2, body='moved' WHERE tenant=1",
+        "INSERT INTO messages VALUES(2, 'first', 7, 'again', 0)",
+        "UPDATE messages SET body='all'",
+        "DELETE FROM messages WHERE room='first'",
+    ] {
+        db.write(|tx| tx.execute_batch(write))?;
+        let event = changes.try_next().expect("committed")?;
+        let affected = index.affected(&event).collect::<Vec<_>>();
+        for (key, rows) in held.iter_mut().enumerate() {
+            let fresh = query(key)?;
+            let hit = affected.binary_search(&key).is_ok();
+            assert_eq!(hit, index.get(&key).unwrap().intersects(&event));
+            if hit {
+                *rows = fresh.rows;
+                index.insert(key, fresh.read_set);
+            } else {
+                assert_eq!(*rows, fresh.rows, "missed key {key} after {write}");
+            }
+        }
+    }
+    Ok(())
+}

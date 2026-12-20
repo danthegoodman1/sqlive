@@ -724,7 +724,7 @@ fn net_changes(conn: &Connection, mut touched: Vec<Touch>) -> Result<Vec<RowChan
                 let mut rows = statement.query([*first, *last])?;
                 let mut pending = run.iter_mut().peekable();
                 while let Some(row) = rows.next()? {
-                    let rowid: i64 = row.get(table.stored.len())?;
+                    let rowid: i64 = row.get(table.stored.names.len())?;
                     while let Some(touch) =
                         pending.next_if(|touch| matches!(touch.key, Key::Rowid(r) if r < rowid))
                     {
@@ -806,7 +806,7 @@ fn net_changes(conn: &Connection, mut touched: Vec<Touch>) -> Result<Vec<RowChan
                 let mut rows = statement.query([first, last])?;
                 let mut pending = group[run_start..run_end].iter().peekable();
                 while let Some(row) = rows.next()? {
-                    let rowid: i64 = row.get(table.stored.len())?;
+                    let rowid: i64 = row.get(table.stored.names.len())?;
                     while let Some(&(_, _, pos)) = pending.next_if(|&&(_, r, _)| r < rowid) {
                         slots[pos] = change(&mut touched[pos], None)?;
                     }
@@ -842,7 +842,7 @@ fn net_changes(conn: &Connection, mut touched: Vec<Touch>) -> Result<Vec<RowChan
                 let mut rows = statement.raw_query();
                 let mut pending = chunk.iter().copied().peekable();
                 while let Some(row) = rows.next()? {
-                    let rowid: i64 = row.get(table.stored.len())?;
+                    let rowid: i64 = row.get(table.stored.names.len())?;
                     while let Some((_, pos)) = pending.next_if(|&(r, _)| r < rowid) {
                         slots[pos] = change(&mut touched[pos], None)?;
                     }
@@ -905,8 +905,8 @@ fn change(
         )
     };
     let new_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
-        let mut values = Vec::with_capacity(table.stored.len());
-        for i in 0..table.stored.len() {
+        let mut values = Vec::with_capacity(table.stored.names.len());
+        for i in 0..table.stored.names.len() {
             values.push(owned(row.get_ref(i)?));
         }
         Ok(Row::new(table.stored.clone(), values))

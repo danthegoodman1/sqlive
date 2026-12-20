@@ -816,12 +816,11 @@ impl NativeDb {
         });
         let busy_timeout = match options.busy_timeout {
             None => defaults.busy_timeout,
-            Some(ms) if let Ok(timeout) = Duration::try_from_secs_f64(ms / 1000.0) => timeout,
-            Some(ms) => {
-                return Err(Fail::Range(format!(
+            Some(ms) => Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| {
+                Fail::Range(format!(
                     "busyTimeout must be a non-negative number of milliseconds, not {ms}"
-                )));
-            }
+                ))
+            })?,
         };
         let live = Options::default()
             .with_vfs(options.vfs)

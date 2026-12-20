@@ -1,12 +1,12 @@
 //! An index of read sets that finds the ones an event may affect without
 //! testing each one.
 //!
-//! Each conjunction of a table's filter registers under one column and
-//! collation, or in the table's bucket if no constraint is usable. Equalities
-//! use SQLite's equality keys. Bounds on the same column and collation
-//! combine into a range. One-sided ranges use ordered maps and two-sided
-//! ranges use an interval tree pruned by the maximum upper bound of each
-//! subtree.
+//! Each conjunction registers under equalities, a range, or the table
+//! itself if no constraint is usable. Equalities use SQLite's equality
+//! keys, with the collation of each condition. Bounds on the same column
+//! and collation combine into a range. One-sided ranges use ordered maps.
+//! Two-sided ranges use an interval tree pruned by the maximum upper bound
+//! of each subtree.
 //!
 //! Internally, each entry owns a compact `u32` slot id so every bucket stores
 //! 4-byte ids instead of duplicating keys, candidate verification is an `O(1)`
@@ -14,13 +14,15 @@
 //! removal instead of duplicated per entry.
 
 use crate::compare::{Collation, EqKey, compare, eq_key};
-use crate::constraints::{Condition, Conjunction, Constraint, Filter};
-use crate::event::{CommitEvent, Row, RowChange};
-use crate::read_set::ReadSet;
+use crate::constraints::{Condition, Conjunction, Constraint};
+use crate::event::{CommitEvent, Op, Row, RowChange};
+use crate::read_set::{ReadSet, TableRead};
 use crate::schema::lowercase;
 use rusqlite::types::{Value, ValueRef};
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 /// Read sets by key, such as a subscription id.
@@ -44,6 +46,7 @@ struct Slot<K> {
 enum Place {
     Whole,
     Equal(ColumnKey, EqKey),
+    Compound(Box<[ColumnKey]>, (u64, u64)),
     From(ColumnKey, Ordered),
     Upto(ColumnKey, Ordered),
     Interval(ColumnKey, Ordered, Ordered),
@@ -112,10 +115,19 @@ impl Bucket {
     }
 }
 
+/// The first equality's hash and the hash of the remaining equalities.
+/// The first alone still narrows the search when a later column is
+/// missing. A collision only adds candidates, which always have their
+/// full filter checked. No extra copy of each bound string or blob stays
+/// in the index as the number of distinct combinations grows.
+type CompoundIndex = BTreeMap<(u64, u64), Bucket>;
+
+#[derive(Default)]
 struct TableIndex {
     /// Slot ids that depend on any row of the table.
     whole: BTreeSet<u32>,
     columns: BTreeMap<ColumnKey, ColumnIndex>,
+    compounds: BTreeMap<Box<[ColumnKey]>, CompoundIndex>,
 }
 
 struct ColumnIndex {
@@ -447,36 +459,100 @@ fn range_place(anchor: &Constraint, terms: &[Constraint]) -> Place {
     }
 }
 
-/// Where one conjunction registers: under its first equality on a value,
+/// Limit the extra work of a compound key. A large body or blob in a
+/// later column should only be inspected when the first key matched.
+fn small_key(value: &Value) -> bool {
+    const MAX_BYTES: usize = 1024;
+    match value {
+        Value::Text(text) => text.len() <= MAX_BYTES,
+        Value::Blob(bytes) => bytes.len() <= MAX_BYTES,
+        _ => true,
+    }
+}
+
+/// Form a fixed-size key for one equality or extend a key with another.
+/// A normalized integer already fits exactly. Hash binary text and blobs
+/// by reference so indexing them needs no temporary copy.
+fn hash_equality(value: &Value, collation: Collation, prefix: Option<u64>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    if let Some(prefix) = prefix {
+        hash.write_u64(prefix);
+    }
+    match value {
+        Value::Text(text) if collation == Collation::Binary => text.hash(&mut hash),
+        Value::Blob(bytes) => bytes.hash(&mut hash),
+        _ => match eq_key(ValueRef::from(value), collation) {
+            EqKey::Int(i) if prefix.is_none() => return i as u64,
+            key => key.hash(&mut hash),
+        },
+    }
+    hash.finish()
+}
+
+/// Most conjunctions have a single registration. Only IN and a window
+/// that also admits NULLs need a list.
+#[derive(PartialEq, Eq)]
+enum Places {
+    Skip,
+    One(Place),
+    Several(Vec<Place>),
+}
+
+/// Where one conjunction registers: under its single-valued equalities
+/// (e.g. tenant, room and user), or the values of a leading IN list,
 /// else its first `IS NULL`, else its first bound, else the whole table.
-/// `None` when the conjunction matches no row.
-fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
+fn places(conjunction: &Conjunction) -> Places {
     let column = |constraint: &Constraint| (constraint.column.clone(), constraint.collation);
     let mut bounded = None;
     let mut null = None;
-    for constraint in &conjunction.constraints {
+    for (i, constraint) in conjunction.constraints.iter().enumerate() {
         let key = |value: &Value| eq_key(ValueRef::from(value), constraint.collation);
         match &constraint.condition {
-            Condition::Never => return None,
-            Condition::Eq(value) => {
-                return Some(vec![Place::Equal(column(constraint), key(value))]);
+            Condition::Never => return Places::Skip,
+            Condition::Eq(value) | Condition::Is(value) => {
+                let mut others = conjunction.constraints[i + 1..]
+                    .iter()
+                    .filter_map(|other| match &other.condition {
+                        Condition::Eq(value) | Condition::Is(value) if small_key(value) => {
+                            Some((other, value))
+                        }
+                        _ => None,
+                    })
+                    .peekable();
+                if others.peek().is_none() {
+                    return Places::One(Place::Equal(column(constraint), key(value)));
+                }
+                let mut columns = Vec::with_capacity(conjunction.constraints.len() - i);
+                columns.push(column(constraint));
+                let mut rest = None;
+                for (other, value) in others {
+                    columns.push(column(other));
+                    rest = Some(hash_equality(value, other.collation, rest));
+                }
+                return Places::One(Place::Compound(
+                    columns.into_boxed_slice(),
+                    (
+                        hash_equality(value, constraint.collation, None),
+                        rest.expect("second equality"),
+                    ),
+                ));
             }
             Condition::OneOf(values) => {
-                return Some(
+                return Places::Several(
                     values
                         .iter()
                         .map(|value| Place::Equal(column(constraint), key(value)))
                         .collect(),
                 );
             }
-            Condition::Is(value) => {
-                return Some(vec![Place::Equal(column(constraint), key(value))]);
-            }
             Condition::IsNull if null.is_none() => {
-                null = Some(vec![Place::Equal(column(constraint), EqKey::Null)]);
+                null = Some(Places::One(Place::Equal(column(constraint), EqKey::Null)));
             }
             Condition::Range(_) if bounded.is_none() => {
-                bounded = Some(vec![range_place(constraint, &conjunction.constraints)]);
+                bounded = Some(Places::One(range_place(
+                    constraint,
+                    &conjunction.constraints,
+                )));
             }
             Condition::Window {
                 boundary,
@@ -487,40 +563,37 @@ fn places(conjunction: &Conjunction) -> Option<Vec<Place>> {
                     value: boundary.clone(),
                     collation: constraint.collation,
                 };
-                let mut window = vec![if *descending {
+                let bound = if *descending {
                     Place::From(column(constraint), bound)
                 } else {
                     Place::Upto(column(constraint), bound)
-                }];
-                if *nulls_first {
-                    window.push(Place::Null(column(constraint)));
-                }
-                bounded = Some(window);
+                };
+                bounded = Some(if *nulls_first {
+                    Places::Several(vec![bound, Place::Null(column(constraint))])
+                } else {
+                    Places::One(bound)
+                });
             }
             _ => {}
         }
     }
-    Some(null.or(bounded).unwrap_or_else(|| vec![Place::Whole]))
+    null.or(bounded).unwrap_or(Places::One(Place::Whole))
 }
 
 /// Visits every `(table_key, Place)` under which `read_set` registers.
-fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&Arc<str>, Place)) {
+fn for_each_place(read_set: &ReadSet, mut f: impl FnMut(&TableRead, Place)) {
     for table in read_set.tables() {
-        let name = table.key_arc();
-        match table.filter() {
-            Filter::All => f(name, Place::Whole),
-            Filter::One(conjunction) => {
-                if let Some(ps) = places(conjunction) {
-                    for place in ps {
-                        f(name, place);
-                    }
-                }
-            }
-            Filter::AnyOf(conjunctions) => {
+        match table.filter().conjunctions() {
+            None => f(table, Place::Whole),
+            Some(conjunctions) => {
                 for conjunction in conjunctions {
-                    if let Some(ps) = places(conjunction) {
-                        for place in ps {
-                            f(name, place);
+                    match places(conjunction) {
+                        Places::Skip => {}
+                        Places::One(place) => f(table, place),
+                        Places::Several(list) => {
+                            for place in list {
+                                f(table, place);
+                            }
                         }
                     }
                 }
@@ -536,11 +609,27 @@ fn same_places(old: &ReadSet, new: &ReadSet) -> bool {
     if old.every_commit() != new.every_commit() {
         return false;
     }
-    let mut old_places = Vec::new();
-    for_each_place(old, |table, place| old_places.push((table.clone(), place)));
-    let mut new_places = Vec::new();
-    for_each_place(new, |table, place| new_places.push((table.clone(), place)));
-    old_places == new_places
+    let mut replacements = new.tables();
+    for table in old.tables() {
+        let Some(next) = replacements.next() else {
+            return false;
+        };
+        if table.key_arc() != next.key_arc() {
+            return false;
+        }
+        if table.filter() == next.filter() {
+            continue;
+        }
+        let (Some(left), Some(right)) =
+            (table.filter().conjunctions(), next.filter().conjunctions())
+        else {
+            return false;
+        };
+        if !left.iter().map(places).eq(right.iter().map(places)) {
+            return false;
+        }
+    }
+    replacements.next().is_none()
 }
 
 /// Deduplicates matched slot ids: uses a small set for single-change events
@@ -572,10 +661,27 @@ impl Found {
         }
     }
 
-    fn insert(&mut self, id: u32) {
+    fn len(&self) -> usize {
+        match self {
+            Found::Small(set) => set.len(),
+            Found::Bits { ids, .. } => ids.len(),
+        }
+    }
+
+    fn insert(&mut self, id: u32, slots: usize) {
         match self {
             Found::Small(set) => {
                 set.insert(id);
+                // A single change can reach many subscribers too. Switch
+                // once the bitset takes at most 16 bytes per match.
+                if set.len() >= 32 && set.len() >= slots.div_ceil(128) {
+                    let ids: Vec<_> = std::mem::take(set).into_iter().collect();
+                    let mut bits = vec![0u64; slots.div_ceil(64)];
+                    for &id in &ids {
+                        bits[id as usize >> 6] |= 1u64 << (id & 63);
+                    }
+                    *self = Found::Bits { bits, ids };
+                }
             }
             Found::Bits { bits, ids } => {
                 let idx = id as usize;
@@ -586,21 +692,6 @@ impl Found {
                 }
             }
         }
-    }
-
-    fn into_keys<K: Ord + Clone>(self, slots: &[Option<Slot<K>>]) -> Vec<K> {
-        let mut keys: Vec<K> = match self {
-            Found::Small(set) => set
-                .into_iter()
-                .map(|id| slots[id as usize].as_ref().expect("live slot").key.clone())
-                .collect(),
-            Found::Bits { ids, .. } => ids
-                .into_iter()
-                .map(|id| slots[id as usize].as_ref().expect("live slot").key.clone())
-                .collect(),
-        };
-        keys.sort_unstable();
-        keys
     }
 }
 
@@ -636,39 +727,41 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
 
     /// Adds `key`'s read set, replacing any it had.
     pub fn insert(&mut self, key: K, read_set: ReadSet) {
-        if let Some(&id) = self.by_key.get(&key) {
-            let slot = self.slots[id as usize].as_mut().expect("live slot");
-            if same_places(&slot.read_set, &read_set) {
-                slot.read_set = read_set;
+        let entry = match self.by_key.entry(key) {
+            Entry::Vacant(entry) => entry,
+            Entry::Occupied(entry) => {
+                let id = *entry.get();
+                let slot = self.slots[id as usize].as_mut().expect("live slot");
+                if same_places(&slot.read_set, &read_set) {
+                    slot.read_set = read_set;
+                    return;
+                }
+                let old = std::mem::replace(&mut slot.read_set, read_set);
+                self.unregister(id, &old);
+                let read_set = &self.slots[id as usize]
+                    .as_ref()
+                    .expect("live slot")
+                    .read_set;
+                register_places(&mut self.every_commit, &mut self.tables, id, read_set);
                 return;
             }
-            let old = std::mem::replace(&mut slot.read_set, read_set);
-            self.unregister(id, &old);
-            let read_set = &self.slots[id as usize]
-                .as_ref()
-                .expect("live slot")
-                .read_set;
-            register_places(&mut self.every_commit, &mut self.tables, id, read_set);
-            return;
-        }
+        };
+        let slot = Some(Slot {
+            key: entry.key().clone(),
+            read_set,
+        });
         let id = match self.free.pop() {
             Some(id) => {
-                self.slots[id as usize] = Some(Slot {
-                    key: key.clone(),
-                    read_set,
-                });
+                self.slots[id as usize] = slot;
                 id
             }
             None => {
                 let id = u32::try_from(self.slots.len()).expect("read-set index capacity");
-                self.slots.push(Some(Slot {
-                    key: key.clone(),
-                    read_set,
-                }));
+                self.slots.push(slot);
                 id
             }
         };
-        self.by_key.insert(key, id);
+        entry.insert(id);
         let read_set = &self.slots[id as usize]
             .as_ref()
             .expect("live slot")
@@ -690,9 +783,11 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
             self.every_commit.remove(&id);
         }
         for_each_place(read_set, |table, place| {
+            let table = table.key_arc();
             if let Some(index) = self.tables.get_mut(table.as_ref()) {
                 index.take(id, &place);
-                if index.whole.is_empty() && index.columns.is_empty() {
+                if index.whole.is_empty() && index.columns.is_empty() && index.compounds.is_empty()
+                {
                     self.tables.remove(table.as_ref());
                 }
             }
@@ -726,11 +821,11 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
 
     /// The keys older than `event` that every commit affects, or that one
     /// of its changes does, in key order.
-    fn changed(&self, event: &CommitEvent) -> Vec<K> {
+    fn changed<'a>(&'a self, event: &CommitEvent) -> Vec<K> {
         let mut found = Found::new(self.slots.len(), event.changes.len());
         for &id in &self.every_commit {
             if self.predates(id, event) {
-                found.insert(id);
+                found.insert(id, self.slots.len());
             }
         }
         // A table the event names whole affects each key registered under
@@ -741,7 +836,7 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
                     if !found.contains(id) {
                         let read_set = &self.slot(id).read_set;
                         if read_set.version() < event.version && read_set.reads_rows_of(table) {
-                            found.insert(id);
+                            found.insert(id, self.slots.len());
                         }
                     }
                 });
@@ -751,10 +846,36 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
         // the table's changes.
         let mut whole: BTreeMap<&str, (&BTreeSet<u32>, Vec<&RowChange>)> = BTreeMap::new();
         let mut candidates: Vec<u32> = Vec::new();
+        // Batch consecutive probes of a large equality bucket. Retain
+        // just one group, so scratch space stays bounded by the event.
+        let mut pending: Option<&BTreeSet<u32>> = None;
+        let mut batch: Vec<&RowChange> = Vec::new();
         for change in &event.changes {
+            if found.len() == self.len() {
+                break;
+            }
             let Some((table, index)) = self.tables.get_key_value(lowercase(&change.table).as_ref())
             else {
                 continue;
+            };
+            let mut collect = |bucket: &'a Bucket, ids: &mut Vec<u32>| {
+                if let Bucket::Many(set) = bucket
+                    && set.len() >= 32
+                    && (event.changes.len() > 1 || change.op == Op::Update)
+                {
+                    if let Some(last) = pending
+                        && !std::ptr::eq(set, last)
+                    {
+                        self.check_group(last, &batch, event, &mut found);
+                        batch.clear();
+                    }
+                    pending = Some(set);
+                    if batch.last().is_none_or(|last| !std::ptr::eq(*last, change)) {
+                        batch.push(change);
+                    }
+                } else {
+                    bucket.extend_into(ids);
+                }
             };
             if !index.whole.is_empty() {
                 let (_, changes) = whole
@@ -764,7 +885,12 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
             }
             for ((column, collation), keys) in &index.columns {
                 for row in [&change.old, &change.new].into_iter().flatten() {
-                    keys.candidates(row, column, *collation, &mut candidates);
+                    keys.candidates(row, column, *collation, &mut candidates, &mut collect);
+                }
+            }
+            for (columns, buckets) in &index.compounds {
+                for row in [&change.old, &change.new].into_iter().flatten() {
+                    compound_candidates(row, columns, buckets, &mut candidates, &mut collect);
                 }
             }
             // The old and new rows, and several columns, can find one key.
@@ -772,28 +898,86 @@ impl<K: Ord + Clone> ReadSetIndex<K> {
                 candidates.sort_unstable();
                 candidates.dedup();
             }
+            let affected = |id| {
+                let read_set = &self.slot(id).read_set;
+                read_set.version() < event.version && read_set.affected_by(change)
+            };
+            // A single row with no other sources of matches already has
+            // distinct candidates. Reuse that list instead of building a set.
+            if event.changes.len() == 1 && found.len() == 0 && pending.is_none() && whole.is_empty()
+            {
+                candidates.retain(|&id| affected(id));
+                return self.keys(candidates);
+            }
             for id in candidates.drain(..) {
-                if !found.contains(id) {
-                    let read_set = &self.slot(id).read_set;
-                    if read_set.version() < event.version && read_set.affected_by(change) {
-                        found.insert(id);
-                    }
+                if !found.contains(id) && affected(id) {
+                    found.insert(id, self.slots.len());
                 }
             }
+        }
+        if let Some(ids) = pending {
+            self.check_group(ids, &batch, event, &mut found);
         }
         for (ids, changes) in whole.into_values() {
-            for &id in ids {
-                if !found.contains(id) {
-                    let read_set = &self.slot(id).read_set;
-                    if read_set.version() < event.version
-                        && changes.iter().any(|change| read_set.affected_by(change))
-                    {
-                        found.insert(id);
+            self.check_group(ids, &changes, event, &mut found);
+        }
+        match found {
+            Found::Small(set) => self.keys(set),
+            Found::Bits { ids, .. } => self.keys(ids),
+        }
+    }
+
+    fn keys(&self, ids: impl IntoIterator<Item = u32>) -> Vec<K> {
+        let mut keys: Vec<_> = ids
+            .into_iter()
+            .map(|id| self.slot(id).key.clone())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Each change names the same table. Find the first change to a
+    /// projected column once for adjacent subscriptions with the same
+    /// projection. Their filters can still differ, so check each one.
+    fn check_group(
+        &self,
+        ids: &BTreeSet<u32>,
+        changes: &[&RowChange],
+        event: &CommitEvent,
+        found: &mut Found,
+    ) {
+        let first = changes[0];
+        let mut projection = None;
+        let mut relevant = changes;
+        for &id in ids {
+            if found.contains(id) {
+                continue;
+            }
+            let read_set = &self.slot(id).read_set;
+            if read_set.version() >= event.version {
+                continue;
+            }
+            let table = read_set.table(&first.table).expect("indexed table");
+            if first.op == Op::Update {
+                let columns = table.column_set();
+                if projection != Some(columns) {
+                    projection = Some(columns);
+                    relevant = changes;
+                    while let Some((change, rest)) = relevant.split_first() {
+                        if change.op != Op::Update || columns.reads_changed_column(change) {
+                            break;
+                        }
+                        relevant = rest;
                     }
                 }
             }
+            if let Some((change, rest)) = relevant.split_first()
+                && (table.matches_rows(change)
+                    || rest.iter().any(|change| read_set.affected_by(change)))
+            {
+                found.insert(id, self.slots.len());
+            }
         }
-        found.into_keys(&self.slots)
     }
 }
 
@@ -807,11 +991,11 @@ fn register_places(
         every_commit.insert(id);
     }
     for_each_place(read_set, |table, place| {
-        let index = tables.entry(table.clone()).or_insert_with(|| TableIndex {
-            whole: BTreeSet::new(),
-            columns: BTreeMap::new(),
-        });
-        index.add(id, place);
+        let key = table.key_arc();
+        match tables.get_mut(key) {
+            Some(index) => index.add(id, place),
+            None => tables.entry(key.clone()).or_default().add(id, place),
+        }
     });
 }
 
@@ -821,6 +1005,11 @@ impl TableIndex {
     fn for_each_slot(&self, mut f: impl FnMut(u32)) {
         for &id in &self.whole {
             f(id);
+        }
+        for buckets in self.compounds.values() {
+            for bucket in buckets.values() {
+                bucket.for_each(&mut f);
+            }
         }
         for column in self.columns.values() {
             for bucket in column
@@ -859,6 +1048,9 @@ impl TableIndex {
                 self.whole.insert(id);
             }
             Place::Equal(column, eq) => put(&mut self.column(column).equal, eq, id),
+            Place::Compound(columns, keys) => {
+                put(self.compounds.entry(columns).or_default(), keys, id)
+            }
             Place::From(column, bound) => put(&mut self.column(column).from, bound, id),
             Place::Upto(column, bound) => put(&mut self.column(column).upto, bound, id),
             Place::Interval(column, low, high) => {
@@ -883,6 +1075,15 @@ impl TableIndex {
                 self.whole.remove(&id);
                 return;
             }
+            Place::Compound(columns, keys) => {
+                if let Some(buckets) = self.compounds.get_mut(columns) {
+                    take_from(buckets, keys, id);
+                    if buckets.is_empty() {
+                        self.compounds.remove(columns);
+                    }
+                }
+                return;
+            }
             Place::Equal(column, _)
             | Place::From(column, _)
             | Place::Upto(column, _)
@@ -900,7 +1101,7 @@ impl TableIndex {
             Place::Null(_) => {
                 index.null.remove(&id);
             }
-            Place::Whole => {}
+            Place::Whole | Place::Compound(..) => unreachable!(),
         }
         if index.equal.is_empty()
             && index.from.is_empty()
@@ -913,17 +1114,55 @@ impl TableIndex {
     }
 }
 
+/// A missing column or lossily converted text may meet any condition.
+fn index_value(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|v| !matches!(v, Value::Text(text) if text.contains('\u{FFFD}')))
+}
+
+fn compound_candidates<'a>(
+    row: &Row,
+    columns: &[ColumnKey],
+    buckets: &'a CompoundIndex,
+    found: &mut Vec<u32>,
+    collect: &mut impl FnMut(&'a Bucket, &mut Vec<u32>),
+) {
+    let (first, rest) = columns.split_first().expect("compound key");
+    let Some(value) = index_value(row.get(&first.0)) else {
+        for bucket in buckets.values() {
+            bucket.extend_into(found);
+        }
+        return;
+    };
+    let key = hash_equality(value, first.1, None);
+    let mut hash = None;
+    for (column, collation) in rest {
+        // A long value could still match a short one under RTRIM, or
+        // have lost bytes in conversion. Fall back to the first key.
+        let Some(value) = index_value(row.get(column).filter(|v| small_key(v))) else {
+            for (_, bucket) in buckets.range((key, 0)..=(key, u64::MAX)) {
+                bucket.extend_into(found);
+            }
+            return;
+        };
+        hash = Some(hash_equality(value, *collation, hash));
+    }
+    if let Some(bucket) = buckets.get(&(key, hash.expect("second equality"))) {
+        collect(bucket, found);
+    }
+}
+
 impl ColumnIndex {
     /// Adds the slot ids whose conditions on `column`, under `collation`, the
     /// row's value may meet.
-    fn candidates(&self, row: &Row, column: &str, collation: Collation, found: &mut Vec<u32>) {
-        let value = match row.get(column) {
-            // A row without the column, or text that converted lossily, may
-            // meet any condition.
-            None => None,
-            Some(Value::Text(text)) if text.contains('\u{FFFD}') => None,
-            Some(value) => Some(value),
-        };
+    fn candidates<'a>(
+        &'a self,
+        row: &Row,
+        column: &str,
+        collation: Collation,
+        found: &mut Vec<u32>,
+        collect: &mut impl FnMut(&'a Bucket, &mut Vec<u32>),
+    ) {
+        let value = index_value(row.get(column));
         let Some(value) = value else {
             for bucket in self.equal.values() {
                 bucket.extend_into(found);
@@ -941,7 +1180,7 @@ impl ColumnIndex {
         if !self.equal.is_empty()
             && let Some(bucket) = self.equal.get(&eq_key(ValueRef::from(value), collation))
         {
-            bucket.extend_into(found);
+            collect(bucket, found);
         }
         if matches!(value, Value::Null) {
             found.extend(&self.null);
@@ -1014,9 +1253,10 @@ mod tests {
                     condition,
                 })
                 .collect();
-            let places = places(&Conjunction { constraints }).unwrap();
-            assert!(matches!(places.as_slice(), [Place::Interval(_, low, high)]
-                if *low == ord(10) && *high == ord(20)));
+            assert!(
+                matches!(places(&Conjunction { constraints }), Places::One(Place::Interval(_, low, high))
+                if low == ord(10) && high == ord(20))
+            );
         }
     }
 

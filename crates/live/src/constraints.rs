@@ -16,7 +16,7 @@
 
 use crate::compare::{Affinity, Collation, compare};
 use crate::event::{Row, Sql};
-use crate::params::ParamValues;
+use crate::params::Bound;
 use crate::schema::{Schema, Table};
 use rusqlite::types::Value;
 use rusqlite::{Connection, Statement};
@@ -399,7 +399,7 @@ impl Plan {
 
     /// The constraints for one run. `params` holds each parameter's value
     /// by index.
-    pub fn bind(&self, params: &[Option<Value>], conn: &Connection) -> Analysis {
+    pub fn bind(&self, params: &Bound<'_>, conn: &Connection) -> Analysis {
         let window = self.window.as_ref().and_then(|window| window.bind(params));
         let tables = match &*self.occurrences {
             [] => AnalyzedTables::Empty,
@@ -463,7 +463,7 @@ enum Test {
 impl Pending {
     /// The constraint with its constants bound and converted by the
     /// column's affinity, or `None` when a conversion is not modeled.
-    fn bind(&self, params: &[Option<Value>], conn: &Connection) -> Option<Constraint> {
+    fn bind(&self, params: &Bound<'_>, conn: &Connection) -> Option<Constraint> {
         let constant = |term: &Term| apply_affinity(conn, term.value(params)?, self.affinity);
         let condition = match &self.test {
             Test::Fixed(condition) => condition.clone(),
@@ -550,7 +550,7 @@ struct PendingWindow {
 
 impl PendingWindow {
     /// The window, if its count and offset are non-negative integers.
-    fn bind(&self, params: &[Option<Value>]) -> Option<WindowPlan> {
+    fn bind(&self, params: &Bound<'_>) -> Option<WindowPlan> {
         let limit = match self.count.value(params)? {
             Value::Integer(n) if n >= 0 => n as u64,
             _ => return None,
@@ -585,10 +585,10 @@ enum Term {
 impl Term {
     /// The term's value with `params` bound, or `None` when it has none,
     /// as for a sign applied to text.
-    fn value(&self, params: &[Option<Value>]) -> Option<Value> {
+    fn value(&self, params: &Bound<'_>) -> Option<Value> {
         match self {
             Term::Value(value) => Some(value.clone()),
-            Term::Param(index) => params.get(index.checked_sub(1)?)?.clone(),
+            Term::Param(index) => params.value(index.checked_sub(1)?),
             Term::Plus(inner) => match inner.value(params)? {
                 value @ (Value::Integer(_) | Value::Real(_)) => Some(value),
                 _ => None,
@@ -632,49 +632,25 @@ impl Numbered {
 }
 
 impl Parameters {
-    fn resolve(&self, name: &str) -> Option<usize> {
-        if name.starts_with([':', '@', '$']) {
-            return self.named.get(name).copied();
-        }
-        if let Some(rest) = name.strip_prefix('?') {
-            return rest
-                .parse::<usize>()
-                .ok()
-                .filter(|&index| index >= 1 && index <= self.count);
-        }
-        let mut best: Option<usize> = None;
-        for prefix in [':', '@', '$'] {
-            let candidate = format!("{prefix}{name}");
-            if let Some(&index) = self.named.get(&candidate) {
-                best = Some(best.map_or(index, |cur| cur.min(index)));
+    /// Names already checked against SQLite, plus the bare aliases accepted
+    /// by ParamValues. The first slot wins when prefixes differ. Leave ?NNN
+    /// to SQLite since a numbered slot may alias a named one.
+    pub fn names(mut self) -> BTreeMap<String, usize> {
+        let mut bare = BTreeMap::new();
+        self.named.retain(|name, &mut index| {
+            // The tokenizer also accepts #name. The public binder treats
+            // that spelling as a bare key, never as an explicit prefix.
+            let Some(key) = name.strip_prefix([':', '@', '$']) else {
+                return false;
+            };
+            if !key.starts_with([':', '@', '$', '?']) {
+                let first = bare.entry(key.to_owned()).or_insert(index);
+                *first = (*first).min(index);
             }
-        }
-        best
-    }
-
-    /// Each parameter's value by index, as SQLite holds it once bound:
-    /// `NULL` where unbound, and `NULL` for a `NaN`.
-    pub fn values(&self, bound: &ParamValues) -> Vec<Option<Value>> {
-        let held = |value: &Value| match value {
-            Value::Real(real) if real.is_nan() => Value::Null,
-            other => other.clone(),
-        };
-        let mut values = vec![Some(Value::Null); self.count];
-        match bound {
-            ParamValues::Positional(positional) => {
-                for (slot, value) in values.iter_mut().zip(positional) {
-                    *slot = Some(held(value));
-                }
-            }
-            ParamValues::Named(named) => {
-                for (name, value) in named {
-                    if let Some(index) = self.resolve(name) {
-                        values[index - 1] = Some(held(value));
-                    }
-                }
-            }
-        }
-        values
+            true
+        });
+        self.named.extend(bare);
+        self.named
     }
 }
 

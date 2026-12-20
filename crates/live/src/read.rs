@@ -2,9 +2,7 @@
 //! the read set records.
 
 use crate::capture::owned;
-use crate::constraints::{
-    self, Analysis, AnalyzedTables, Condition, Constraint, Filter, Parameters, Plan,
-};
+use crate::constraints::{self, Analysis, AnalyzedTables, Condition, Constraint, Filter, Plan};
 use crate::db::{LiveDb, open_connection};
 use crate::deps::{self, Slot};
 use crate::error::{Error, Result};
@@ -43,16 +41,12 @@ pub(crate) struct Reader {
     /// statements before freeing `conn`.
     conn: NonNull<Connection>,
     slot: Slot,
-    /// The schema cookie `schema`, `views_joined_by_name` and `cache`
-    /// were loaded under.
-    cookie: i64,
-    schema: Arc<Schema>,
-    /// Lowercase names of the views that join tables by column name.
-    views_joined_by_name: BTreeSet<String>,
+    /// The schema this reader's prepared statements were loaded under.
+    catalog: Option<Arc<Catalog>>,
     /// Prepared statements used by every snapshot lifecycle (`BEGIN`,
     /// `ROLLBACK`, `_sqlive_meta` version, and `PRAGMA schema_version`).
     internal: Option<InternalStatements>,
-    /// What each query text reads, plus its prepared statement under `cookie`,
+    /// What each query text reads, plus its prepared statement under `catalog`,
     /// evicted LRU when reaching `CACHED_QUERIES`. rusqlite's own cache clears
     /// a statement's bindings when it takes the statement back, and SQLite
     /// then prepares the statement again if planning looked at any
@@ -61,6 +55,13 @@ pub(crate) struct Reader {
     cache: RefCell<QueryCache>,
     /// The buffer each result's hash gathers its bytes in.
     hash_buffer: RefCell<Vec<u8>>,
+}
+
+/// Immutable metadata shared by readers of the same schema. Each
+/// connection owns its statements and its authorizer.
+struct Catalog {
+    schema: Schema,
+    views_joined_by_name: BTreeSet<String>,
 }
 
 struct InternalStatements {
@@ -113,7 +114,7 @@ struct Cached {
     every_commit: bool,
     /// How the text numbers its parameters, and its constraint plan;
     /// `None` when SQLite numbers the parameters differently.
-    planned: Option<(Parameters, Plan)>,
+    planned: Option<(BTreeMap<String, usize>, Plan)>,
     /// The result column that holds the window's sort key, if any.
     boundary_column: Option<usize>,
     /// Pre-encoded result-hash column header under the current schema.
@@ -127,9 +128,7 @@ impl Reader {
         let mut reader = Reader {
             conn: NonNull::from(Box::leak(Box::new(conn))),
             slot,
-            cookie: -1,
-            schema: Arc::new(Schema::default()),
-            views_joined_by_name: BTreeSet::new(),
+            catalog: None,
             internal: None,
             cache: RefCell::new(QueryCache::default()),
             hash_buffer: RefCell::new(Vec::new()),
@@ -157,11 +156,33 @@ impl Reader {
     /// Loads the schema that `cookie` marks, and forgets each query text's
     /// reads and statement. Statements prepared under an older schema
     /// report its columns until their first step prepares them again.
-    fn reload(&mut self, cookie: i64) -> rusqlite::Result<()> {
-        self.schema = Arc::new(Schema::load(self.conn())?);
-        self.views_joined_by_name = deps::views_joined_by_name(self.conn())?;
+    fn reload(&mut self, cookie: i64, readers: &Readers) -> rusqlite::Result<()> {
+        if self
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.schema.version == cookie)
+        {
+            return Ok(());
+        }
+        // Never hold the pool lock while querying SQLite. A concurrent
+        // snapshot may load another version, so always check the cookie.
+        let shared = crate::lock(&readers.catalog)
+            .as_ref()
+            .filter(|catalog| catalog.schema.version == cookie)
+            .cloned();
+        let catalog = match shared {
+            Some(catalog) => catalog,
+            None => {
+                let catalog = Arc::new(Catalog {
+                    schema: Schema::load(self.conn())?,
+                    views_joined_by_name: deps::views_joined_by_name(self.conn())?,
+                });
+                *crate::lock(&readers.catalog) = Some(catalog.clone());
+                catalog
+            }
+        };
         self.cache.get_mut().clear();
-        self.cookie = cookie;
+        self.catalog = Some(catalog);
         Ok(())
     }
 
@@ -217,14 +238,21 @@ impl Reader {
         }
         let (prepared, mut reads) = deps::collect(&self.slot, || conn.prepare(sql));
         let statement = prepared?;
+        let catalog = self.catalog.as_ref().expect("snapshot schema");
         let explains = statement.is_explain() != 0;
-        let every_commit =
-            deps::resolve(conn, sql, &self.views_joined_by_name, explains, &mut reads)?;
+        let every_commit = deps::resolve(
+            conn,
+            sql,
+            &catalog.schema,
+            &catalog.views_joined_by_name,
+            explains,
+            &mut reads,
+        )?;
         let planned = constraints::number_parameters(sql)
             .filter(|n| n.agrees(&statement))
             .map(|numbered| {
-                let plan = constraints::plan(&numbered, &self.schema, conn);
-                (numbered.parameters, plan)
+                let plan = constraints::plan(&numbered, &catalog.schema, conn);
+                (numbered.parameters.names(), plan)
             });
         let boundary_column = planned
             .as_ref()
@@ -306,6 +334,7 @@ impl Reader {
 /// any thread.
 pub(crate) struct Readers {
     slots: Box<[Mutex<Option<Reader>>]>,
+    catalog: Mutex<Option<Arc<Catalog>>>,
     closed: AtomicBool,
 }
 
@@ -320,6 +349,7 @@ impl Readers {
     pub fn new(slots: usize) -> Readers {
         Readers {
             slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+            catalog: Mutex::new(None),
             closed: AtomicBool::new(false),
         }
     }
@@ -387,9 +417,7 @@ impl LiveDb {
                 // published; a result's version must be one the log has
                 // reached, so `changes_since` can follow it.
                 self.log.catch_up(version);
-                if schema != reader.cookie
-                    && let Err(e) = reader.reload(schema)
-                {
+                if let Err(e) = reader.reload(schema, &self.readers) {
                     self.readers.release(reader);
                     return Err(e.into());
                 }
@@ -479,9 +507,10 @@ impl Snapshot {
         if !statement.readonly() {
             return Err(Error::Unsupported(format!("a query that writes: {sql}")));
         }
-        values.bind_with_dirty(&mut statement, dirty_params)?;
+        let names = cached.planned.as_ref().map(|(names, _)| names);
+        let bound = values.bind_with_dirty(&mut statement, dirty_params, names)?;
         let analysis = match &cached.planned {
-            Some((numbered, plan)) => plan.bind(&numbered.values(&values), reader.conn()),
+            Some((_, plan)) => plan.bind(&bound, reader.conn()),
             None => Analysis::default(),
         };
         let boundary_column = analysis.window.as_ref().and(cached.boundary_column);

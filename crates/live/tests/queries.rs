@@ -855,3 +855,123 @@ fn intersects_since_reports_hit_miss_lagged_and_future() {
         Err(sqlive::Error::Lagged { .. })
     ));
 }
+
+#[test]
+fn cached_names_bind_the_same_slots_as_sqlite() -> sqlive::Result<()> {
+    let db = open(
+        "named-slots",
+        "CREATE TABLE t(a, b, c, d); INSERT INTO t VALUES(1,2,3,4);",
+    );
+    assert!(
+        db.query("SELECT #x", named_params! {"#x": 1}, ints)
+            .is_err()
+    );
+    let sql = "SELECT a FROM t WHERE a=@x AND b=:x AND c=$x AND d=?4";
+    let named = named_params! {"x": 9, ":x": 2, "$x": 3, "?4": 4, "@x": 1};
+    let result = db.query(sql, named, ints)?;
+    assert_eq!(result.rows, [1]);
+    assert_eq!(result.read_set, db.query(sql, [1, 2, 3, 4], ints)?.read_set);
+    let partial = db.query(sql, named_params! {"x": 1, "$x": 3, "?4": 4}, ints)?;
+    assert!(partial.rows.is_empty());
+    assert!(!partial.read_set.reads_rows_of("t"));
+    assert!(db.query(sql, named_params! {"?1": 1}, ints).is_err());
+    assert!(db.query(sql, named_params! {"absent": 1}, ints).is_err());
+    assert_eq!(
+        db.query(sql, named_params! {"x": 1, ":x": 2, "$x": 3, "?4": 4}, ints)?
+            .rows,
+        [1]
+    );
+    Ok(())
+}
+
+#[test]
+fn wide_rows_keep_table_order_and_find_mixed_case_columns() -> sqlive::Result<()> {
+    let columns = (0..64)
+        .rev()
+        .map(|i| format!("Col{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let db = open(
+        "wide",
+        &format!("CREATE TABLE t({columns}, extra, v AS (Col0+1)); INSERT INTO t DEFAULT VALUES;"),
+    );
+    let read = db
+        .query(&format!("SELECT {columns} FROM t"), (), |_| Ok(()))?
+        .read_set;
+    let virtual_read = db.query("SELECT v FROM t", (), |_| Ok(()))?.read_set;
+    let event = commit(&db, "UPDATE t SET extra = 9");
+    assert!(!read.intersects(&event));
+    assert!(virtual_read.intersects(&event));
+    let event = commit(&db, "UPDATE t SET Col0=7, Col63=8");
+    assert!(read.intersects(&event));
+    let row = event.changes[0].new.as_ref().unwrap();
+    assert_eq!(row.columns()[0], "Col63");
+    assert_eq!(row.get("cOl63"), Some(&Value::Integer(8)));
+    assert_eq!(row.get("COL0"), Some(&Value::Integer(7)));
+    assert_eq!(row.get("col64"), None);
+    assert_eq!(row.get("v"), None);
+    Ok(())
+}
+
+#[test]
+fn concurrent_snapshots_use_their_own_schema_for_each_query() -> sqlive::Result<()> {
+    let db = open(
+        "reader-catalog",
+        "CREATE TABLE t(a); INSERT INTO t VALUES(1); CREATE VIEW v AS SELECT * FROM t;",
+    );
+    let old = db.snapshot()?;
+    let other = db.snapshot()?;
+    let sql = "SELECT * FROM v";
+    assert_eq!(other.query(sql, (), values)?.rows[0].len(), 1);
+    drop(other);
+    commit(&db, "ALTER TABLE t ADD COLUMN b DEFAULT 2");
+    let current = db.snapshot()?;
+    let new = current.query(sql, (), values)?;
+    assert_eq!(new.rows[0].len(), 2);
+    assert_eq!(old.query(sql, (), values)?.rows[0].len(), 1);
+    drop(old);
+    let another = db.query(sql, (), values)?;
+    assert_eq!(another.read_set, new.read_set);
+    assert!(
+        another
+            .read_set
+            .intersects(&commit(&db, "UPDATE t SET b=3"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_log_hit_on_either_side_of_the_prefix_counts() -> sqlive::Result<()> {
+    let db = open("log-prefix", "CREATE TABLE t(x)");
+    let snapshot = db.snapshot()?;
+    for i in 1..=40 {
+        db.write(|tx| tx.execute("INSERT INTO t VALUES(?1)", [i]))?;
+    }
+    for i in [1, 16, 17, 40, 41] {
+        let rs = snapshot
+            .query("SELECT * FROM t WHERE x=?1", [i], ints)?
+            .read_set;
+        assert_eq!(db.intersects_since(&rs, db.version())?, i <= 40);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_reader_uses_the_new_collation_after_recreating_a_table() -> sqlive::Result<()> {
+    let db = open(
+        "reader-collation",
+        "CREATE TABLE t(name TEXT COLLATE BINARY)",
+    );
+    let old = db.snapshot()?;
+    commit(
+        &db,
+        "DROP TABLE t; CREATE TABLE t(name TEXT COLLATE NOCASE)",
+    );
+    let sql = "SELECT name FROM t WHERE name = 'a'";
+    let now = db.query(sql, (), values)?;
+    let event = commit(&db, "INSERT INTO t VALUES ('A')");
+    assert_ne!(db.query(sql, (), values)?.rows, now.rows);
+    assert!(now.read_set.intersects(&event));
+    assert!(old.query(sql, (), values)?.rows.is_empty());
+    Ok(())
+}

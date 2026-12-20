@@ -5,9 +5,8 @@ mod codec;
 
 use crate::constraints::Filter;
 use crate::event::{CommitEvent, Op, RowChange, Version};
-use crate::schema::META_TABLE;
+use crate::schema::{META_TABLE, cmp_ignoring_case};
 use rusqlite::types::Value;
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -52,7 +51,7 @@ pub struct TableRead {
 
 /// The columns a query text reads from one table. They stay the same from
 /// run to run, so every result of the text shares one copy.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ColumnsRead {
     name: String,
     /// The name in lowercase, which orders a read set's tables.
@@ -146,6 +145,10 @@ impl TableRead {
         TableRead { columns, filter }
     }
 
+    pub(crate) fn column_set(&self) -> &Arc<ColumnsRead> {
+        &self.columns
+    }
+
     /// The table's lowercase name, shared across results of the query.
     pub(crate) fn key_arc(&self) -> &Arc<str> {
         self.columns.key_arc()
@@ -173,21 +176,43 @@ impl TableRead {
         &self.filter
     }
 
+    /// Whether a change to a column we read reaches the filter.
+    pub(crate) fn matches_rows(&self, change: &RowChange) -> bool {
+        [&change.old, &change.new]
+            .into_iter()
+            .flatten()
+            .any(|row| self.filter.matches(row))
+    }
+}
+
+impl ColumnsRead {
     /// Whether an update changed a column the query reads. A column the rows
     /// leave out, such as a `VIRTUAL` generated one, counts as changed; the
     /// rowid stays the same in an update, since SqLive reports a row that
     /// moves to a new rowid as a delete and an insert.
-    fn reads_changed_column(&self, change: &RowChange) -> bool {
+    pub(crate) fn reads_changed_column(&self, change: &RowChange) -> bool {
         let (Some(old), Some(new)) = (&change.old, &change.new) else {
             return true;
         };
-        self.every_column()
-            || self
-                .columns()
-                .any(|column| match (old.get(column), new.get(column)) {
-                    (Some(a), Some(b)) => !same(a, b),
-                    _ => !is_rowid(column),
-                })
+        if self.every_column {
+            return true;
+        }
+        if old.shares_layout(new) {
+            let mut next = 0;
+            return self
+                .columns
+                .iter()
+                .any(|column| match old.index_from(column, &mut next) {
+                    Some(i) => !same(&old.values()[i], &new.values()[i]),
+                    None => !is_rowid(column),
+                });
+        }
+        self.columns
+            .iter()
+            .any(|column| match (old.get(column), new.get(column)) {
+                (Some(a), Some(b)) => !same(a, b),
+                _ => !is_rowid(column),
+            })
     }
 }
 
@@ -216,13 +241,6 @@ fn is_rowid(column: &str) -> bool {
     ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|alias| alias.eq_ignore_ascii_case(column))
-}
-
-/// Orders names as their lowercase forms order.
-fn cmp_ignoring_case(a: &str, b: &str) -> Ordering {
-    a.bytes()
-        .map(|b| b.to_ascii_lowercase())
-        .cmp(b.bytes().map(|b| b.to_ascii_lowercase()))
 }
 
 impl ReadSet {
@@ -264,7 +282,7 @@ impl ReadSet {
     }
 
     /// The table named `name`, matched without regard to ASCII case.
-    fn table(&self, name: &str) -> Option<&TableRead> {
+    pub(crate) fn table(&self, name: &str) -> Option<&TableRead> {
         match &self.tables {
             Tables::Empty => None,
             Tables::One(table) => table
@@ -309,13 +327,10 @@ impl ReadSet {
         let Some(table) = self.table(&change.table) else {
             return false;
         };
-        if change.op == Op::Update && !table.reads_changed_column(change) {
+        if change.op == Op::Update && !table.columns.reads_changed_column(change) {
             return false;
         }
-        [&change.old, &change.new]
-            .into_iter()
-            .flatten()
-            .any(|row| table.filter.matches(row))
+        table.matches_rows(change)
     }
 }
 
