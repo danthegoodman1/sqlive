@@ -619,7 +619,7 @@ Scope:
 - 15D Change streams as async iterators, woken by the binding's own commits; events stay in Rust until JavaScript reads `changes`. `ReadSetIndex` with number and string keys.
 - 15E `subscribe(sql, params)`: one index and one follower per database; re-runs store their read sets straight into the index; a lagged follower re-runs every subscription.
 - 15F Values: integers within 53 bits as numbers and the rest a `RangeError`, or every integer a `bigint` with `safeIntegers`; `-0` binds as a real; errors carry SQLite's code names or `ERR_SQLIVE_*` codes with their fields.
-- 15G Packaging and release covers six platform packages (`@danthegoodman/sqlive-<target>`). CI builds, tests and uploads each addon. After CI passes on the tip of `main`, `.github/workflows/release.yml` bumps the shared version and publishes the crate and the tested npm packages.
+- 15G Packaging and release covers six platform packages (`@danthegoodman/sqlive-<target>`). CI builds, tests and uploads each addon. After CI passes on the tip of `main`, the release workflow selects the products that changed since their respective tags.
 - 15H Benchmarks: `npm run bench` runs `sqlive-bench`'s workloads; the README compares the two.
 
 Out of scope:
@@ -636,7 +636,7 @@ Testing plan:
 - `test/changes.test.mjs`: event shape, streams, lag, the change cap, read sets, the index, and a follower that falls behind the log.
 - `test/live.test.mjs`: seeded random writes in all three write modes, some rolled back; each subscription's rows equal a fresh `node:sqlite` query, a replica built from events equals a table dump, `affected` equals testing every read set, and each delivery's hash differs from the one before.
 - Planted bugs: `-0` bound as an integer; bare keys given the colon prefix; non-ASCII text measured in bytes; large integers rounded; text that never moves to its next chunk; event rows swapped; a failed callback committed by the writer, or reported as a success; a kept transaction reaching a later write; a write that wakes no stream; a subscription skipping a key; a lagged follower that stops; re-runs that ignore the previous hash; an open write left waiting at teardown; the cleanup hook's reference freed twice; the event loop let go before every job settles; rows that take their width from their column names; a typed array bound one byte per element; a vacuum allowed inside a write.
-- `scripts/release-version.test.mjs` and `crates/node/scripts/release.test.mjs` cover shared version changes, drift, superseded builds, staging and retries.
+- `scripts/release-version.test.mjs` and `crates/node/scripts/release.test.mjs` cover independent version changes, dependency selection, drift, superseded builds, staging and retries.
 
 Status ledger:
 
@@ -651,7 +651,7 @@ Status ledger:
 | Complete | Work | 15F: Values and errors | `crates/node/src/values.rs`, `errors.rs`. |
 | Complete | Work | 15G: Packaging and release | `crates/node/npm/*`, `scripts/release.mjs`, `scripts/build.mjs`, `scripts/glibc.mjs`; `.github/workflows/ci.yml` and `release.yml`, which `actionlint` passes. libsqlite3-sys runs bindgen, so every build needs libclang, and on musl its build scripts must link the C runtime dynamically to load it; the napi CLI always passes `--target`, which keeps them static, so `scripts/build.mjs` runs `cargo build` for the host. Built locally: linux-x64-gnu in the pinned manylinux_2_34 image, which needs at most GLIBC_2.34 and passes `npm test` on the host, and linux-x64-musl in Alpine, which passes `npm test` there. |
 | Complete | Decision | npm name `@danthegoodman/sqlive` | npm refused the unscoped `sqlive` on 2026-11-24 as too similar to `sqlite` and `sqlite3`, and the `sqlive` org name was taken, so the owner chose their personal scope. The platform packages are `@danthegoodman/sqlive-<target>`. A packed `@danthegoodman/sqlive` and `@danthegoodman/sqlive-linux-x64-gnu`, installed together, load and query from CommonJS and ESM. |
-| Complete | Decision | Release on a new version, not on every merge | A merged version bump releases; no bot commits to `main`. The workflow ships the addons the green CI run built, names the platform packages as optional dependencies only at publish time, so the lockfile never refers to an unpublished package, and skips each version npm has, so a rerun finishes a partial release. |
+| Complete | Decision | Selective releases | Git fixture tests exercise separate Rust and npm tags, engine changes that rebuild the addons, Node-only changes, ignored paths and retries of the bot's version commit. |
 | Complete | Work | 15H: Benchmarks | `crates/node/bench/bench.mjs`; README "Node.js against Rust", run back to back with `sqlive-bench`. |
 | Complete | Test | Unit and property tests | `npm test`: 39 tests, on Node 24.18.0 and 22.23.5, among them `live results match fresh queries` for seeds 1–3, 200 steps each. `SQLIVE_SEEDS=20 SQLIVE_STEPS=300` passes. `scripts/release.test.mjs`: 5 tests. `cargo test -p sqlive-node`: 3. |
 | Complete | Gate | CI on every target | PR #2, run 45064952969 on 3837126: `npm test` passes on linux-x64-gnu and linux-arm64-gnu in manylinux_2_34, linux-x64-musl and linux-arm64-musl in Alpine, darwin-arm64, win32-x64-msvc, and Node 22; the package job passes `release.mjs check`, the release tests, the typecheck and `npm pack`. |

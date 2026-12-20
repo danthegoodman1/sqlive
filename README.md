@@ -776,11 +776,22 @@ itself, through `node:sqlite`.
 ## Releases
 
 Once CI passes on the tip of `main`, the [release workflow](.github/workflows/release.yml)
-bumps one version for `sqlive-rs`, `@danthegoodman/sqlive` and all six native packages.
-It publishes the addons from that CI run and creates a GitHub release tagged `vX.Y.Z`.
+checks each product against its last release tag. The original `vX.Y.Z` tags
+provide the starting point for both products.
+
+| Change | Release tags |
+| --- | --- |
+| Rust engine or a dependency it builds | `rust-vX.Y.Z` and `node-vX.Y.Z` |
+| Node binding, native build or Node-only dependency | `node-vX.Y.Z` |
+| Only docs, tests, benchmarks, examples or CI | None |
+
+The Node package and all six platform packages share one npm version. The
+private Cargo binding uses the engine's workspace version. CI still tests
+the entire workspace and publishes only the addons that passed those tests.
 
 - A push bumps the patch by default. Use a standalone `#minor` or `#major` in a
-  commit since the last release to request a larger bump. `#major` takes precedence.
+  commit touching the product since its last release to request a larger bump.
+  `#major` takes precedence.
 - A breaking change such as `feat!:` or a `BREAKING CHANGE:` footer bumps the minor
   before 1.0 and the major thereafter, unless a marker overrides it.
 - Put `[skip release]` in the tip commit to skip that push. The **Release** workflow
