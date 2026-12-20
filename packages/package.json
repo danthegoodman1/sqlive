@@ -22,6 +22,6 @@
     "example": "tsc -p example && node example/dist/main.js",
     "example:cache": "tsc -p example && node example/dist/cache/main.js",
     "example:confidential": "tsc -p example && node example/dist/confidential/main.js",
-    "bench:confidential": "tsc -p example && node example/dist/confidential/bench.js"
+    "bench:confidential": "tsc -p example && node bench/confidential.mjs"
   }
 }

@@ -1,71 +1,76 @@
-// One tenant, one wake. The only process that opens the two SQLite files.
-import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+// Only the tenant worker opens SQLite. Read sets and commit rows stay here.
+import { on } from 'node:events'
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { LiveDb } from '@danthegoodman/sqlive'
-import { isReply, paths } from '@danthegoodman/sqlive-protocol'
-import { chat } from '../app.js'
-import { catalog } from './catalog.js'
+import { LiveDb, ReadSetStore } from '@danthegoodman/sqlive'
+import { chat, schema } from '../app.js'
 import { channel, type Envelope, type Page } from './channel.js'
 
-export type Job = { kind: 'read' | 'write', request: Envelope }
-export type Output = { ack: Page } | { affected: string[] } | { pages: Page[] }
-
-function send(value: Output) { process.send!(value) }
+export type Job = { kind: 'read' | 'write', request: Envelope, forget?: string[] }
+export type Notice = { ack: Page } | { affected: string[] }
+type Output = Notice | { result: Page[] | null } | { reset: true }
 
 const dir = process.argv[2]!
-const [{ kind, request }] = await once(process, 'message') as [Job]
+const inbox = on(process, 'message', { close: ['disconnect'] })
+const send = (message: Output) => process.send!(message)
 const keys = channel(readFileSync(join(dir, 'keys')))
 const db = new LiveDb(join(dir, 'chat.db'))
-if (!db.version) db.writeSync(tx => tx.exec('CREATE TABLE messages (id INTEGER PRIMARY KEY, room INTEGER, body TEXT)'))
-const registrations = catalog(join(dir, 'queries.db'))
+if (!db.version) db.writeSync(tx => tx.exec(schema))
+const catalog = join(dir, 'queries.db')
+if (!statSync(catalog, { throwIfNoEntry: false })?.size) send({ reset: true })
+const store = new ReadSetStore(catalog)
 const app = chat(db)
+const changes = db.changes()
+const local = new Request('http://localhost')
 
-function evaluate(id: string, args: { room: number, limit: number }) {
-  const { data, version, readSets } = app.evaluate('recent', args, new Request('http://localhost'))
-  registrations.save(id, args, readSets[0]!)
-  return keys.snapshot(id, version, data)
+function read(request: Envelope, args = keys.readArgs(request)) {
+  const { data, version, readSets } = app.evaluate('recent', args, local)
+  store.set(request.id, readSets)
+  return keys.snapshot(request.id, version, data)
 }
 
-async function post() {
-  const changes = db.changes()
-  try {
-    const response = await app.fetch(new Request('http://localhost' + paths.mutate, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'post', args: keys.writeArgs(request) }),
-    }))
-    const reply: unknown = await response.json()
-    if (!isReply(reply) || 'error' in reply) throw new Error('Rejected mutation')
-    send({ ack: keys.ack(request.id, reply.version, reply.data) })
+async function write(request: Envelope, args: ReturnType<typeof keys.writeArgs>) {
+  const reply = await app.mutate('post', args, local)
+  send({ ack: keys.ack(request.id, reply.version, reply.data) })
 
-    // Match after acknowledging commit. Raw row changes never cross the IPC boundary.
-    const event = changes.tryNext()
-    if (event?.version !== reply.version) throw new Error('Missing commit')
-    const hits = registrations.affected(event)
-    if (!hits.length) return []
-    const answer = once(process, 'message')
-    send({ affected: hits.map(row => row.id) })
-    const [active] = await answer as [string[]]
-    const wanted = new Set(active)
-    const pages: Page[] = []
-    registrations.batch(() => {
-      for (const { id, room, count } of hits) {
-        if (wanted.has(id)) pages.push(evaluate(id, { room, limit: count }))
-        else registrations.remove(room, id)
-      }
-    })
-    return pages
-  } finally {
-    changes.close()
+  const event = changes.tryNext()
+  if (event?.version !== reply.version) throw new Error('Missing commit')
+  const affected = store.affected(event)
+  if (!affected.length) return []
+  send({ affected })
+  // The relay returns the original encrypted queries with live listeners.
+  const [active] = (await inbox.next()).value as [Envelope[]]
+  const idle = new Set(affected)
+  for (const { id } of active) {
+    if (!idle.delete(id)) throw new Error('Unexpected refresh')
   }
+  for (const id of idle) store.set(id, [])
+  return active.map(request => read(request))
+}
+
+function decode({ kind, request }: Job) {
+  if (kind === 'read') return { kind, args: keys.readArgs(request) }
+  return { kind, args: keys.writeArgs(request) }
 }
 
 try {
-  const pages = kind === 'read' ? [evaluate(request.id, keys.readArgs(request))] : await post()
-  send({ pages })
+  let jobs = 0
+  for await (const [job] of inbox) {
+    if (job === 'sleep') break
+    const { request, forget } = job as Job
+    for (const id of forget ?? []) store.set(id, [])
+    let input
+    try { input = decode(job) } catch { send({ result: null }); continue }
+    const pages = input.kind === 'read' ? [read(request, input.args)] : await write(request, input.args)
+    // Only cache metadata is batched. Each mutation has already committed.
+    if (++jobs % 64 === 0) store.flush()
+    send({ result: pages })
+  }
+  store.flush()
 } finally {
+  changes.close()
+  store.close()
   app.close()
   db.close()
-  registrations.close()
-  process.disconnect!()
+  if (process.connected) process.disconnect!()
 }

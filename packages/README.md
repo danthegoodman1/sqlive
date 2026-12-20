@@ -28,11 +28,11 @@ See [three ways to run chat](example/README.md) to try each example on its own.
 
 ## Cached chat with SQLite offline
 
-The [second demo](example/cache/README.md) runs the same queries and mutations
-with a short-lived SQLite worker. The gateway loads snapshots on demand.
-Mutations return after SQLite commits. A hypervisor publishes commit events
-and uploads snapshots to a temporary directory or S3 in the background.
-After setup, run it from `packages/`.
+For a shared store, start with the [second demo](example/cache/README.md).
+The trusted gateway matches commits in memory, encrypts snapshots for
+storage and decrypts them on demand. The client API stays the same.
+The SQLite worker serves a burst and sleeps. After setup, run it from
+`packages/`.
 
 ```sh
 npm run example:cache
@@ -43,15 +43,19 @@ one SQLite writer and independent subscription indexes across processes.
 
 ## Confidential chat
 
-The [third demo](example/confidential/README.md) keeps the read sets,
-commit events and plaintext inside the tenant worker and authorized client.
-The gateway routes encrypted snapshots by opaque ID. Use Node.js 22.13 or
-newer. Run from `packages/` after setup.
+Use the [third demo](example/confidential/README.md) when the gateway
+must also be unable to read results. Only the tenant worker matches
+changes. It feeds the read sets from
+`app.evaluate` to a private `ReadSetStore` and acknowledges `app.mutate`
+as soon as SQLite commits. The gateway routes encrypted pages by opaque ID
+and serves hits during sleep. Run from `packages/` after setup.
 
 ```sh
 npm run example:confidential
 npm run bench:confidential -- 10000
 ```
+
+See the [benchmark guide](bench/README.md) for burst, history, range and cold storage tests.
 
 ## Infer a client from Zod schemas and server handlers
 

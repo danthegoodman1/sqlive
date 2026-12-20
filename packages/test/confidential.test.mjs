@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { LiveDb } from '@danthegoodman/sqlive'
+import { LiveDb, ReadSetStore } from '@danthegoodman/sqlive'
 import { createClient } from '@danthegoodman/sqlive-client'
 import { createServer } from '@danthegoodman/sqlive-server/node'
 import { recentParams, recentSql } from '../example/dist/app.js'
-import { catalog } from '../example/dist/confidential/catalog.js'
 import { channel } from '../example/dist/confidential/channel.js'
 import { gateway } from '../example/dist/confidential/gateway.js'
 import { launcher } from '../example/dist/confidential/launch.js'
@@ -43,7 +43,7 @@ test('opaque IDs use validated arguments, and encrypted pages are scoped to a re
   assert.throws(() => keys.rows(a, { ...page, box: bytes.toString('base64url') }))
 })
 
-test('persisted room candidates agree with every read set and fresh SQL across moves, windows and resets', t => {
+test('persisted queries agree with every read set and fresh SQL across moves, windows and resets', t => {
   const dir = directory(t)
   const path = join(dir, 'queries.db')
   const db = new LiveDb(join(dir, 'chat.db'), { tableChanges: 4 })
@@ -55,9 +55,9 @@ test('persisted room candidates agree with every read set and fresh SQL across m
   const query = args => db.query(recentSql, recentParams(args))
   const held = rooms.map(query)
   const changes = db.changes()
-  let store = catalog(path)
+  let store = new ReadSetStore(path)
   t.after(() => { store.close(); changes.close(); db.close() })
-  rooms.forEach((args, i) => store.save(String(i), args, held[i].readSet))
+  held.forEach(({ readSet }, i) => store.set(String(i), [readSet]))
   let seed = 73
   function draw(n) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
@@ -73,30 +73,32 @@ test('persisted room candidates agree with every read set and fresh SQL across m
     ...Array.from({ length: 30 }, () => 'UPDATE messages SET room = ' + draw(3) + ' WHERE id = ' + draw(7)),
   ]
   for (const sql of writes) {
+    store.flush()
     store.close()
     db.writeSync(tx => tx.exec(sql))
     const event = changes.tryNext()
-    store = catalog(path)
-    const ids = store.affected(event).map(row => row.id).sort()
+    store = new ReadSetStore(path)
+    const ids = store.affected(event)
     assert.deepEqual(ids, held.flatMap((h, i) => h.readSet.intersects(event) ? [String(i)] : []), sql)
-    store.batch(() => {
-      rooms.forEach((args, i) => {
-        const fresh = query(args)
-        if (ids.includes(String(i))) {
-          held[i] = fresh
-          store.save(String(i), args, fresh.readSet)
-        }
-        assert.deepEqual(held[i].rows, fresh.rows, sql)
-      })
+    rooms.forEach((args, i) => {
+      const fresh = query(args)
+      if (ids.includes(String(i))) {
+        held[i] = fresh
+        store.set(String(i), [fresh.readSet])
+      }
+      assert.deepEqual(held[i].rows, fresh.rows, sql)
     })
   }
 })
 
-async function setup(t, wrap) {
+async function setup(t, wrap = run => run, idleMs = 10_000) {
   const dir = directory(t)
   const secret = randomBytes(64)
   writeFileSync(join(dir, 'keys'), secret, { mode: 0o600 })
-  const relay = gateway(wrap(launcher(dir)))
+  let child
+  const worker = launcher(dir, idleMs, (...args) => child = fork(...args))
+  worker.run = wrap(worker.run)
+  const relay = gateway(worker)
   const server = createServer(relay).listen(0, '127.0.0.1')
   await once(server, 'listening')
   const url = 'http://127.0.0.1:' + server.address().port
@@ -107,7 +109,7 @@ async function setup(t, wrap) {
     await relay.drain()
     await new Promise(resolve => server.close(resolve))
   })
-  return { relay, clients, keys: channel(secret) }
+  return { relay, clients, keys: channel(secret), dir, child: () => child }
 }
 
 test('only opaque packets cross the relay and a matching post refreshes both sockets in one wake', async t => {
@@ -117,7 +119,8 @@ test('only opaque packets cross the relay and a matching post refreshes both soc
     traffic.push(job)
     const pages = await launch(job, page => { traffic.push(page); ack(page) }, ids => {
       const active = select(ids)
-      interests.push({ ids, active })
+      traffic.push(...active)
+      interests.push({ ids, active: active.map(a => a.id) })
       return active
     })
     traffic.push(...pages)
@@ -127,13 +130,15 @@ test('only opaque packets cross the relay and a matching post refreshes both soc
   const eight = keys.read({ room: 8 })
   assert.deepEqual(keys.rows(seven, await clients[0].query('read', seven)), [])
   assert.deepEqual(keys.rows(eight, await clients[0].query('read', eight)), [])
+  await relay.sleep()
+  assert.equal(relay.stats.wakes, 1)
   const streams = clients.map(client => new ReadableStream({
     start(stream) {
       client.subscribe('read', keys.read({ room: 7 }), page => stream.enqueue(keys.rows(seven, page)), e => stream.error(e))
     },
   }).getReader())
   for (const stream of streams) assert.deepEqual((await stream.read()).value, [])
-  assert.deepEqual(relay.stats, { wakes: 2, evaluations: 2, hits: 2 })
+  assert.deepEqual(relay.stats, { wakes: 1, evaluations: 2, hits: 2 })
   for (const room of [8, 7]) {
     const request = keys.write({ room, body: 'secret message ' + room })
     const reply = await clients[0].mutate('write', request)
@@ -145,7 +150,7 @@ test('only opaque packets cross the relay and a matching post refreshes both soc
     { ids: [eight.id], active: [] },
     { ids: [seven.id], active: [seven.id] },
   ])
-  assert.deepEqual(relay.stats, { wakes: 4, evaluations: 3, hits: 2 })
+  assert.deepEqual(relay.stats, { wakes: 2, evaluations: 3, hits: 2 })
   assert.deepEqual(keys.rows(eight, await clients[1].query('read', eight)), [{ id: 1, body: 'secret message 8' }])
   assert.doesNotMatch(JSON.stringify(traffic), /secret message|"room"|"body"|"readSet"|"changes"|SELECT /)
 })
@@ -171,4 +176,78 @@ test('commit reply bypasses publication and a lost refresh invalidates the cache
   }
   await relay.drain()
   assert.deepEqual(keys.rows(read, await client.query('read', read)), [{ id: 1, body: 'durable' }])
+})
+
+test('losing an idle worker before a flush discards the encrypted cache', async t => {
+  const { child, clients: [client], relay, keys } = await setup(t)
+  const read = keys.read({ room: 7 })
+  await client.query('read', read)
+  const worker = child()
+  const exit = once(worker, 'exit')
+  worker.kill('SIGKILL')
+  await exit
+  assert.deepEqual(keys.rows(read, await client.query('read', read)), [])
+  assert.equal(relay.stats.wakes, 2)
+  assert.equal(relay.stats.hits, 0)
+})
+
+test('a fresh catalog after sleep also starts with a fresh cache', async t => {
+  const { dir, clients: [client], relay, keys } = await setup(t)
+  const read = keys.read({ room: 7 })
+  await client.query('read', read)
+  await relay.sleep()
+  rmSync(join(dir, 'queries.db'))
+  await client.mutate('write', keys.write({ room: 7, body: 'new' }))
+  assert.deepEqual(keys.rows(read, await client.query('read', read)), [{ id: 1, body: 'new' }])
+  assert.deepEqual(relay.stats, { wakes: 2, evaluations: 2, hits: 0 })
+})
+
+test('bad requests leave other subscriptions and the worker intact', async t => {
+  const { clients: [watcher, sender], relay, keys } = await setup(t)
+  const read = keys.read({ room: 7 })
+  const stream = new ReadableStream({
+    start(stream) {
+      watcher.subscribe('read', read, page => stream.enqueue(keys.rows(read, page)), e => stream.error(e))
+    },
+  }).getReader()
+  assert.deepEqual((await stream.read()).value, [])
+  await assert.rejects(sender.query('read', { ...keys.read({ room: 8 }), box: 'invalid' }), { code: 'invalid_args' })
+  await assert.rejects(sender.mutate('write', keys.write({ room: 7, body: '  ' })), { code: 'invalid_args' })
+  await sender.mutate('write', keys.write({ room: 7, body: 'ok' }))
+  assert.deepEqual((await stream.read()).value, [{ id: 1, body: 'ok' }])
+  assert.deepEqual(relay.stats, { wakes: 1, evaluations: 2, hits: 0 })
+})
+
+test('a burst shares one worker, then the idle timeout lets it sleep through cache hits', async t => {
+  const { child, clients: [client], relay, keys } = await setup(t, undefined, 100)
+  const request = keys.read({ room: 7 })
+  await Promise.all([7, 8, 9, 10].map(room => client.query('read', keys.read({ room }))))
+  assert.equal(relay.stats.wakes, 1)
+  const worker = child()
+  if (worker.exitCode === null) await once(worker, 'exit')
+  assert.equal(worker.exitCode, 0)
+  assert.deepEqual(keys.rows(request, await client.query('read', request)), [])
+  assert.equal(relay.stats.wakes, 1)
+  await client.mutate('write', keys.write({ room: 7, body: 'after sleep' }))
+  assert.deepEqual(keys.rows(request, await client.query('read', request)), [{ id: 1, body: 'after sleep' }])
+  assert.equal(relay.stats.wakes, 2)
+})
+
+test('retiring a page forgets its dependencies on the next job without a cleanup wake', async t => {
+  const { dir, clients: [client], relay, keys } = await setup(t)
+  for (let room = 1; room <= 130; room++) await client.query('read', keys.read({ room }))
+  await relay.sleep()
+  assert.equal(relay.stats.wakes, 1)
+  // The 130th job forgot room 1. Room 2 is queued for the next job.
+  const db = new LiveDb(join(dir, 'chat.db'))
+  const changes = db.changes()
+  const store = new ReadSetStore(join(dir, 'queries.db'))
+  try {
+    db.writeSync(tx => tx.exec("INSERT INTO messages(room,body) VALUES (1,'a'),(3,'b')"))
+    assert.deepEqual(store.affected(changes.tryNext()), [keys.queryId({ room: 3 })])
+  } finally {
+    store.close()
+    changes.close()
+    db.close()
+  }
 })

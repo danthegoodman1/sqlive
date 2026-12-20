@@ -2,17 +2,20 @@
 
 These are **three independent demos**. Each starts its own server and client,
 uses a fresh temporary SQLite database, and cleans up when it exits. Run
-any one on its own.
+any one on its own. For a shared snapshot store, start with
+**[cached chat](cache/README.md)**.
 
 | Demo | Entry point | What stays online between requests |
 | --- | --- | --- |
 | [Live chat](#live-chat) | [`main.ts`](main.ts) | One process holds SQLite and the WebSocket connections. |
-| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | A gateway holds WebSockets. A hypervisor starts SQLite on demand and publishes changes in the background. |
+| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | A trusted gateway keeps hot results in memory and encrypts snapshots for shared storage. |
 | [Confidential chat](confidential/README.md) | [`confidential/main.ts`](confidential/main.ts) | A gateway holds sockets and ciphertext. The tenant's SQLite worker keeps a private, persistent index and matches changes when it wakes. |
 
 All three use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
 the shared TypeScript types. The import `../app.js` points to the compiled
-version of that file. Each demo has its own `main.ts`.
+version of that file. Both gateways reuse [HTTP and WebSocket handling](transport.ts)
+and [worker startup and idle shutdown](launch.ts).
+Each demo has its own `main.ts`.
 
 ## Setup
 
@@ -89,17 +92,16 @@ npm --prefix packages run example:cache
 
 Watch `wakes` stay at 1 when the client subscribes. See the
 [cached chat sequence diagram](cache/README.md#request-sequence) for the
-four worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
+two worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
 replace the temporary file store.
 
 ## Confidential chat
-
-Use Node.js 22.13 or newer for the built-in SQLite module.
 
 ```sh
 npm --prefix packages run example:confidential
 ```
 
-Watch the client decrypt the update after three worker starts. See the
-[request sequence and benchmarks](confidential/README.md) for how the
-worker checks saved read sets without sharing row changes with the gateway.
+The cold read starts the worker once. The subscription hits the encrypted
+cache while the worker sleeps. Both posts and the refresh share the second
+wake. See the [sequence diagram](confidential/README.md#request-sequence)
+and [benchmark guide](../bench/README.md).

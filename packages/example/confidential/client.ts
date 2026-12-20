@@ -1,5 +1,6 @@
 // Stand-in for a client provisioned out of band with the singleton's keys.
 import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createClient } from '@danthegoodman/sqlive-client'
@@ -20,6 +21,8 @@ async function post(room: number, body: string) {
 
 try {
   console.log('Cold read', keys.rows(request, await client.query('read', request)))
+  process.send!('idle')
+  await once(process, 'message')
   const updates = new ReadableStream<Message[]>({
     start(stream) {
       client.subscribe('read', request, page => stream.enqueue(keys.rows(request, page)), error => stream.error(error))

@@ -696,11 +696,12 @@ Status ledger:
 | Complete | Work | Reduce SDK and gateway subscription overhead | SDK tests vary the number of reads per evaluation. Gateway tests cover shared listeners, disconnects during refresh and bounded retention of one-off reads. |
 | Complete | Example | Key snapshots by SQL and arguments | File and MinIO checks verify the object path. Tests cover changes to SQL, argument types, defaults and presigned paths. |
 
-## Confidential chat
+## Encrypted snapshots and confidential chat
 
 | Status | Type | Item | Evidence |
 | --- | --- | --- | --- |
-| Complete | Example | [Tenant-side matching](packages/example/confidential/README.md) | The SQLite worker persists read sets, matches a commit, asks which affected IDs have listeners and refreshes them before exiting. The client receives the update in three total worker starts. |
-| Complete | Test | Private subscriptions and recovery | Two real sockets share a refresh. Tests reject corrupt and misdirected ciphertext and recover after a lost publication. Seeded writes compare persisted candidates with every read set and fresh SQL. The SDK suite caught planted bugs in room moves, window matching and idle refreshes. |
-| Complete | Benchmark | Private SQLite catalog and gateway index | `bench:confidential` compares both paths at 10,000, 100,000 and 1,000,000 registrations on NVMe. The million-query catalog used 141.42 MB. The median reopen, match and close took 85.41 µs with warm filesystem caches. |
-| Complete | Benchmark | Cold NVMe lookups | The optional Linux `--cold` run verifies catalog page eviction and positive storage reads on each probe. At one million registrations two runs read a median 64 KiB and took 354–393 µs at p50 and 417–740 µs at p95. |
+| Complete | Example | [Gateway encryption](packages/example/cache/README.md) | A real MinIO run stored a single encrypted object. A second process verified the page, version and read set. Tests cover wrong keys, swapped objects, bad ciphertext and 100 listeners. |
+| Complete | Work | Share a worker across a burst | Both demos wake twice. Recovery tests block the last publication, lose a final commit notice and kill a worker with unflushed metadata. |
+| Complete | API | Persist a private index of read sets | Rust and Node tests exercise replacement, removal, rollback, selective reads, range boundaries and multiple dependencies. The simulator compares both indexes with every saved read set and checks live results against fresh SQL. |
+| Complete | Example | [Tenant-side matching](packages/example/confidential/README.md) | The optional tenant worker calls typed local operations, sends the commit receipt, matches privately and refreshes each active ID once. Two sockets receive the same update. |
+| Complete | Benchmark | [Burst, query and storage measurements](packages/bench/README.md) | With encrypted storage, 100 posts took 9.23 s with separate workers and 0.70 s in one burst. At one million subscriptions the optional private catalog took 139.7 MB and a verified cold lookup read a median 88 KiB. |

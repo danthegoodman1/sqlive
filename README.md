@@ -380,18 +380,17 @@ const stop = client.subscribe('recent', { room: 7 }, messages => {
 await client.mutate('post', { room: 7, body: 'Hello' })
 ```
 
-The [three chat demos](packages/example/README.md) share one app. Live chat
-keeps SQLite open. In [cached chat](packages/example/cache/README.md), a
-gateway loads snapshots on demand and serves subscribers while SQLite is
-offline. Mutations return after commit while a hypervisor publishes events
-and saves snapshots in the background.
-In [confidential chat](packages/example/confidential/README.md), a trusted
-tenant worker keeps the read sets in a private SQLite index, matches each
-commit and refreshes active subscriptions before it sleeps. The gateway
-routes opaque IDs and encrypted results. The demo includes a benchmark
-comparing the two approaches to matching.
-The [SDK guide](packages/README.md) also shows how to share a contract
-that both client and server can type-check.
+The [three chat demos](packages/example/README.md) share one typed app.
+For a shared snapshot store, start with [cached chat](packages/example/cache/README.md).
+The trusted gateway keeps active results in memory and encrypts entire
+snapshots before writing them to storage. Clients use the ordinary API
+while the worker sleeps between bursts.
+
+[Live chat](packages/example/README.md#live-chat) keeps SQLite open.
+[Confidential chat](packages/example/confidential/README.md) also keeps
+plaintext out of the gateway by matching changes inside the tenant.
+See the [benchmarks](packages/bench/README.md) for the tradeoffs and the
+[SDK guide](packages/README.md) for shared client and server types.
 
 ## Node.js
 

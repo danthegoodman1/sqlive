@@ -9,6 +9,13 @@ export interface Message {
 
 const room = z.object({ room: z.number().int().positive() })
 export const recentArgs = room.extend({ limit: z.number().int().min(1).max(50).default(50) })
+export const postArgs = room.extend({ body: z.string().trim().min(1) })
+
+// Within a room, rowid order is message order. Stop after the latest LIMIT rows.
+export const schema = `
+  CREATE TABLE messages (id INTEGER PRIMARY KEY, room INTEGER, body TEXT);
+  CREATE INDEX messages_by_room ON messages(room);
+`
 
 // Both SQLite and the snapshot cache use this exact statement and binding order.
 export const recentSql = 'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?'
@@ -22,7 +29,7 @@ const recent = query({
 })
 
 const post = mutation({
-  args: room.extend({ body: z.string().trim().min(1) }),
+  args: postArgs,
   handler({ tx }, { room, body }) {
     tx.run('INSERT INTO messages (room, body) VALUES (?, ?)', [room, body])
     return { posted: true }
