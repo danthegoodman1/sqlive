@@ -46,24 +46,24 @@ jobs:
         with:
           toolchain: 1.98.0
 
-      - name: Prepare the shared version or resume a previous attempt
+      - name: Select changed packages or resume a previous attempt
         id: release
         env:
           BUMP: ${{ inputs.bump }}
         run: node scripts/release-version.mjs prepare "$BUMP" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: steps.release.outputs.version
+        if: steps.release.outputs.node
         with:
           pattern: node-*
           path: addons
           merge-multiple: true
 
-      - name: Check publishing prerequisites
-        if: steps.release.outputs.version
+      - name: Check crates.io
+        if: steps.release.outputs.rust
         id: crate
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          VERSION: ${{ steps.release.outputs.rust }}
         run: |
           status="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' -A sqlive-release-ci \
             "https://crates.io/api/v1/crates/sqlive-rs/$VERSION")"
@@ -79,23 +79,32 @@ jobs:
             *) echo "::error::crates.io returned HTTP $status"; exit 1 ;;
           esac
           sudo apt-get update && sudo apt-get install -y libclang-dev
-          npm install -g npm@11.12.1
 
-      - name: Record the version and verify the packages
-        if: steps.release.outputs.version
+      - name: Prepare npm trusted publishing
+        if: steps.release.outputs.node
+        run: npm install -g npm@11.12.1
+
+      - name: Record release versions
+        if: steps.release.outputs.targets
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          TARGETS: ${{ steps.release.outputs.targets }}
         run: |
           git add Cargo.toml Cargo.lock crates/node/package{,-lock}.json crates/node/npm/*/package.json
           if ! git diff --cached --quiet; then
             git diff --cached --check
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m "chore(release): $VERSION [skip release]"
+            git commit -m "chore(release): $TARGETS [skip release]"
           fi
-          cargo publish --dry-run --locked -p sqlive-rs
-          # Staging adds optionalDependencies that must stay out of git.
-          cd crates/node
+
+      - name: Verify Rust package
+        if: steps.crate.outputs.publish == 'true'
+        run: cargo publish --dry-run --locked -p sqlive-rs
+
+      - name: Stage the tested native addons
+        if: steps.release.outputs.node
+        working-directory: crates/node
+        run: |
           node scripts/release.mjs stage ../../addons
           npm pack --dry-run
 
@@ -107,7 +116,7 @@ jobs:
       # Reserve the version before either registry can accept it. A normal
       # fast-forward push fails safely if main advanced during preparation.
       - name: Push the release commit
-        if: steps.release.outputs.version
+        if: steps.release.outputs.targets
         run: git push origin HEAD:main
 
       - name: Publish to crates.io
@@ -117,18 +126,22 @@ jobs:
         run: cargo publish --locked -p sqlive-rs
 
       - name: Publish missing npm packages
-        if: steps.release.outputs.version
+        if: steps.release.outputs.node
         working-directory: crates/node
         run: node scripts/release.mjs publish
 
-      - name: Create the GitHub release
-        if: steps.release.outputs.version
+      - name: Tag published packages
+        if: steps.release.outputs.targets
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.release.outputs.version }}
+          TARGETS: ${{ steps.release.outputs.targets }}
         run: |
-          if ! gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
-              --title "SqLive $VERSION" --generate-notes \
-              --notes "[Rust](https://crates.io/crates/sqlive-rs/$VERSION) and [Node.js](https://www.npmjs.com/package/@danthegoodman/sqlive/v/$VERSION)"
-          fi
+          for target in $TARGETS; do
+            name="${target%@*}"
+            version="${target#*@}"
+            tag="$name-v$version"
+            if ! gh release view "$tag" > /dev/null 2>&1; then
+              gh release create "$tag" --target "$(git rev-parse HEAD)" \
+                --title "SqLive $name $version" --generate-notes
+            fi
+          done

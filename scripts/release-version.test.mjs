@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkVersions, nextVersion, prepare } from './release-version.mjs'
+import { checkVersions, label, nextVersion, prepare } from './release-version.mjs'
 
 test('automatic bumps follow commit markers and explicit overrides', () => {
   assert.equal(nextVersion('0.1.9', 'fix: handle errors'), '0.1.10')
@@ -53,52 +53,99 @@ members = ["crates/*"]
 [workspace.package]
 version = "${version}"
 `)
+  execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: root })
   commit('Initial release')
-  git('tag', `node-v${version}`)
-  return { root, git, commit, version }
+  git('tag', `v${version}`)
+  function change(path, message, data = message) {
+    const file = join(root, path)
+    mkdirSync(join(file, '..'), { recursive: true })
+    writeFileSync(file, data)
+    return commit(message)
+  }
+  function release(versions) {
+    const sha = commit(`chore(release): ${label(versions)} [skip release]`)
+    for (const [name, version] of Object.entries(versions)) git('tag', `${name}-v${version}`)
+    return sha
+  }
+  return { root, git, commit, change, release, version }
 }
 
-test('a merged marker bumps all manifests once and retries use the tested parent', (t) => {
-  const { root, git, commit, version } = fixture(t)
-  commit('feat: add an API #minor')
+test('an engine change releases both products and retries reuse the committed selection', (t) => {
+  const { root, git, commit, change, release, version } = fixture(t)
+  change('crates/live/src/lib.rs', 'feat: add an API #minor')
   const source = commit('Merge pull request')
   const next = nextVersion(version, '', 'minor')
-  const plan = { version: next, source }
+  const plan = { rust: next, node: next }
   assert.deepEqual(prepare('', root), plan)
-  assert.equal(checkVersions(root), next)
+  assert.deepEqual(checkVersions(root), plan)
   const lock = readFileSync(join(root, 'Cargo.lock'), 'utf8')
   for (const name of ['sqlive-rs', 'sqlive-node']) {
     assert.ok(lock.includes(`name = "${name}"\nversion = "${next}"`))
   }
 
-  const release = commit(`chore(release): ${next} [skip release]`)
-  assert.equal(prepare('', root), undefined) // bot push
-  assert.deepEqual(prepare('auto', root), plan) // manual retry
+  const sha = release(plan)
+  assert.equal(prepare('', root), undefined)
+  assert.deepEqual(prepare('auto', root), plan)
   git('checkout', '-q', '--detach', source)
-  assert.deepEqual(prepare('', root), plan) // rerun of the original build
-  assert.equal(git('rev-parse', 'HEAD'), release)
+  assert.deepEqual(prepare('', root), plan)
+  assert.equal(git('rev-parse', 'HEAD'), sha)
   assert.equal(git('status', '--porcelain'), '')
-
-  commit('fix: another change')
-  assert.equal(prepare('', root).version, nextVersion(next, ''))
 })
 
-test('late runs and opt-outs skip, and manual dispatch can release a skipped push', (t) => {
-  const { root, git, commit, version } = fixture(t)
-  const old = commit('Earlier push')
-  const source = commit('Maintenance [skip release]')
+test('a binding change advances only npm, and later engine bumps start from separate tags', (t) => {
+  const { root, change, release, version } = fixture(t)
+  change('crates/node/index.d.ts', 'feat: types #minor')
+  const node = nextVersion(version, '', 'minor')
+  assert.deepEqual(prepare('', root), { node })
+  assert.deepEqual(checkVersions(root), { rust: version, node })
+  release({ node })
+  change('crates/live/src/lib.rs', 'fix: read')
+  assert.deepEqual(prepare('', root), { rust: nextVersion(version, ''), node: nextVersion(node, '') })
+})
+
+test('docs, examples, tests, CI, benchmarks and unrelated workspace dependencies do not publish', (t) => {
+  const { root, change, git } = fixture(t)
+  for (const path of ['README.md', 'crates/live/tests/read.rs', 'crates/node/test/app.mjs',
+    'crates/node/bench/bench.mjs', 'examples/chat/app.ts', '.github/workflows/ci.yml']) {
+    change(path, 'docs #major')
+  }
+  const lock = readFileSync(join(root, 'Cargo.lock'), 'utf8')
+  change('Cargo.lock', 'change benchmark', lock + '\n[[package]]\nname = "bench"\nversion = "1.2.3"\n')
+  assert.equal(prepare('', root), undefined)
+  assert.equal(git('status', '--porcelain'), '')
+})
+
+test('a new node-only build dependency releases the addons without the Rust crate', (t) => {
+  const { root, change, version } = fixture(t)
+  const lock = readFileSync(join(root, 'Cargo.lock'), 'utf8')
+  change('Cargo.lock', 'update napi', lock.replace('name = "sqlive-node"', 'name = "sqlive-node"\ndependencies = ["napi"]')
+    + '\n[[package]]\nname = "napi"\nversion = "1.2.3"\n')
+  assert.deepEqual(prepare('', root), { node: nextVersion(version, '') })
+})
+
+test('late runs skip, and manual dispatch can release an opted-out push', (t) => {
+  const { root, git, change, version } = fixture(t)
+  const old = change('crates/node/index.js', 'Earlier push')
+  const source = change('crates/live/src/lib.rs', 'Maintenance [skip release]')
   assert.equal(prepare('', root), undefined)
   git('checkout', '-q', '--detach', old)
   assert.equal(prepare('', root), undefined)
   assert.equal(git('status', '--porcelain'), '')
   git('checkout', '-q', '--detach', source)
-  assert.deepEqual(prepare('major', root), { source, version: nextVersion(version, '', 'major') })
+  const major = nextVersion(version, '', 'major')
+  assert.deepEqual(prepare('major', root), { rust: major, node: major })
 })
 
-test('drift between Cargo and npm stops a release', (t) => {
+test('an opted-out change stays pending until the next push', (t) => {
+  const { root, change, version } = fixture(t)
+  change('crates/node/src/lib.rs', 'new binding [skip release]')
+  assert.equal(prepare('', root), undefined)
+  change('README.md', 'docs #major')
+  assert.deepEqual(prepare('', root), { node: nextVersion(version, '') })
+})
+
+test('drift within a product stops a release', (t) => {
   const { root } = fixture(t)
   writeFileSync(join(root, 'crates/live/Cargo.toml'), '[package]\nversion = "1.0.0"\n')
   assert.throws(() => checkVersions(root), /inherit/)
-  writeFileSync(join(root, 'Cargo.toml'), '[workspace.package]\nversion = "999.0.0"\n')
-  assert.throws(() => checkVersions(root), /disagree/)
 })

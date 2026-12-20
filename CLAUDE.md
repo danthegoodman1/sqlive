@@ -21,7 +21,7 @@
 
 ```console
 scripts/check [SEEDS]                                   # fmt, clippy, tests, sweep
-node scripts/release-version.mjs check                  # CI bumps Rust and npm together on main
+node scripts/release-version.mjs check                  # verify each product's release manifests
 cargo test --workspace
 cargo run --release -p sqlive-sim [-- SEED] [--seeds N]  # SIM_TRACE=1 prints a run
 scripts/mutants [--only NAME] [--layers unit,sim,chat,seeds,node]
