@@ -798,6 +798,11 @@ MUTANTS = [
           "let version = u64::from_le_bytes(self.take()?).saturating_add(1);")],
     ),
     (
+        "decoded update swaps the old and new rows",
+        [("crates/live/src/event/codec.rs", "1 => (Op::Update, Some(row()?), Some(row()?)),",
+          "1 => { let old = row()?; (Op::Update, Some(row()?), Some(old)) },")],
+    ),
+    (
         "a compound lookup ignores the suffix collation",
         [(INDEX, "hash_equality(value, *collation, hash)",
           "hash_equality(value, Collation::Binary, hash)")],

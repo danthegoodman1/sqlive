@@ -31,6 +31,9 @@ pub enum Error {
     /// The bytes passed to [`crate::ReadSet::from_bytes`] are invalid or use
     /// an unknown format. Discard them and run the query again.
     InvalidReadSet,
+    /// The bytes passed to [`crate::CommitEvent::from_bytes`] are invalid or
+    /// use an unknown format. Replay the missing event or refresh the queries.
+    InvalidCommitEvent,
     /// The database uses something SqLive does not support.
     Unsupported(String),
 }
@@ -57,6 +60,9 @@ impl fmt::Display for Error {
                 f.write_str("SQLite ended the snapshot's read transaction after an error")
             }
             Error::InvalidReadSet => f.write_str("invalid or unsupported read set encoding"),
+            Error::InvalidCommitEvent => {
+                f.write_str("invalid or unsupported commit event encoding")
+            }
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
         }
     }

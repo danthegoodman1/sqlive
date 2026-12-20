@@ -298,6 +298,30 @@ you checked together with the read set and follow from that version. For example
 a query run at version 10 can resume at 12 if commits 11 and 12 both missed it.
 If the stream reports `Lagged`, re-run the query and use its new read set.
 
+## Send commits to independent gateways
+
+A SQLite writer can send the same commit to several WebSocket gateways.
+Each gateway restores its own subscribers' read sets and decides which
+queries need a refresh without opening SQLite.
+
+```rust
+// Writer, for each CommitEvent from the change stream
+let bytes = event.to_bytes();
+
+// Gateway, after checking the database identity and version sequence
+let received = sqlive::CommitEvent::from_bytes(&bytes)?;
+let affected: Vec<_> = index.affected(&received).collect();
+```
+
+Rust and Node.js share the versioned encoding. It includes the version,
+schema and whole-table invalidations, rowids and both sides of row changes.
+Keep it private. Old and new values can include columns no client may read.
+On `Error::InvalidCommitEvent` or a missing version, replay the gap or refresh
+the affected database's subscriptions. SqLive's own log lives in memory.
+
+[Scaling WebSocket gateways](docs/gateways.md) shows how to join a live
+stream from a cached snapshot, fan out commits and handle retries.
+
 ## TypeScript SDK
 
 The [server SDK](packages/server) runs named queries in a read snapshot and

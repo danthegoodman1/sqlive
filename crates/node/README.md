@@ -203,6 +203,33 @@ or start at the last commit you already checked against it. The event log lives
 in memory, so a restart can leave a gap. Re-query on `ERR_SQLIVE_LAGGED` or
 `ERR_SQLIVE_INVALID_READ_SET`.
 
+### Send a commit to another process
+
+```js
+import { CommitEvent, ReadSet, ReadSetIndex } from '@danthegoodman/sqlive'
+
+// Writer
+const payload = event.serialize()
+
+// Gateway, after verifying the database and checking for gaps
+const index = new ReadSetIndex().insert(key, ReadSet.deserialize(savedReadSet))
+const received = CommitEvent.deserialize(payload)
+const keys = index.affected(received)
+```
+
+`event.serialize()` returns a `Buffer` in the same format as Rust's
+`CommitEvent::to_bytes()`. `CommitEvent.deserialize(bytes)` accepts a
+`Uint8Array` or `Buffer` and needs no database connection. It preserves
+the native event, including schema and whole-table invalidations.
+Matching and serialization never convert row values to JavaScript. To inspect
+64-bit integers in `changes`, pass `{ safeIntegers: true }` to `deserialize`.
+Changes to the JavaScript row objects leave the native event intact.
+
+Keep events on a trusted internal channel. They can contain old and new values
+from unrelated queries. Track versions separately for each database. Replay
+missing or undecodable events or refresh all its active queries. See
+[Scaling WebSocket gateways](https://github.com/danthegoodman1/sqlive/blob/main/docs/gateways.md).
+
 ### Errors
 
 Errors carry a `code`: SQLite's name for a SQLite failure, such as
@@ -215,6 +242,7 @@ Errors carry a `code`: SQLite's name for a SQLite failure, such as
 | `ERR_SQLIVE_ROLLED_BACK` | SQLite rolled a write back after an error, so nothing committed |
 | `ERR_SQLIVE_SNAPSHOT_ENDED` | SQLite ended a snapshot's read transaction; start a new one |
 | `ERR_SQLIVE_INVALID_READ_SET` | Invalid bytes or an unknown read set format version |
+| `ERR_SQLIVE_INVALID_COMMIT_EVENT` | Invalid bytes or an unknown commit event format version |
 | `ERR_SQLIVE_UNSUPPORTED` | A query that writes, or a database SqLive cannot follow |
 | `ERR_SQLIVE_PARAMETERS` | Too few or too many positional values, or a name the statement lacks |
 | `ERR_SQLIVE_TRANSACTION_ENDED` | A `tx` used after its callback finished |

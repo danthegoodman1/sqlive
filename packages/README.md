@@ -37,6 +37,9 @@ file or S3 once at startup and serves subscribers from memory. After setup, run 
 npm run example:cache
 ```
 
+See [Scaling WebSocket gateways](../docs/gateways.md) for a design with
+one SQLite writer and independent subscription indexes across processes.
+
 ## Infer a client from Zod schemas and server handlers
 
 The [chat server](example/app.ts) uses Zod 4 to validate arguments. Install

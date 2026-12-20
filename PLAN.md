@@ -677,3 +677,12 @@ Status ledger:
 | Complete | Work | Versioned read sets in Rust and Node.js | `ReadSet::to_bytes` and `ReadSet::from_bytes` share one codec with `serialize()` and `ReadSet.deserialize()`. A caller can rebuild the index and resume from the last commit it checked. Gaps still require a fresh query. |
 | Complete | Test | Round trips and recovery | `crates/live/tests/read_sets.rs` covers typed bounds, windows, reopen and lag. `crates/node/test/changes.test.mjs` fixes the v1 bytes for a windowed query. The simulator restores held read sets on each restart and checks live rows against fresh queries. |
 | Complete | Gate | Local checks | `scripts/check 10000` and the TypeScript check passed. The simulator caught the planted bug `restored read set skips the next commit`. |
+
+## Sending commit events to independent gateways
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Portable commit events | `CommitEvent::to_bytes` and `CommitEvent::from_bytes` share the Rust codec with Node's `serialize()` and `CommitEvent.deserialize()`. The existing read set format stays unchanged. |
+| Complete | Test | Remote matching and replication | `crates/live/tests/commit_events.rs` and `crates/node/test/changes.test.mjs` cover typed rows, invalidations, independent indexes and damaged bytes. The simulator matches decoded events against the original commits and checks replicas against SQLite dumps. |
+| Complete | Guide | [Scaling WebSocket gateways](docs/gateways.md) | Rendered both sequence diagrams and ran the TypeScript snippet in two independent processes after removing the writer's database. Verified selective refresh, duplicates, replay gaps and stale snapshots. |
+| Complete | Gate | Local checks | `scripts/check 10000`, Node's TypeScript check and the Node 22 suite with 20 seeds passed. The simulator caught `decoded update swaps the old and new rows`. |

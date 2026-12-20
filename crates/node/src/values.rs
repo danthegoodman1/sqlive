@@ -84,7 +84,7 @@ pub(crate) unsafe fn integer(
     } else {
         return Err(Fail::Range(format!(
             "the integer {value} does not fit in a JavaScript number; \
-             open the database with `safeIntegers: true` to read integers as bigints"
+             use `safeIntegers: true` to read integers as bigints"
         )));
     }
     Ok(out)

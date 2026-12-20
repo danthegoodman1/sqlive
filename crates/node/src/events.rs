@@ -20,6 +20,11 @@ pub struct CommitEvent {
 
 #[napi]
 impl CommitEvent {
+    #[napi]
+    pub fn serialize(&self) -> Buffer {
+        self.inner.to_bytes().into()
+    }
+
     #[napi(getter)]
     pub fn version(&self) -> f64 {
         self.inner.version as f64
@@ -44,6 +49,19 @@ impl CommitEvent {
             .map(Raw)
             .map_err(|fail| raise(env, fail))
     }
+}
+
+#[napi]
+pub fn commit_event_deserialize(
+    env: &Env,
+    bytes: &[u8],
+    safe_integers: bool,
+) -> napi::Result<CommitEvent> {
+    let event = sqlive::CommitEvent::from_bytes(bytes).map_err(|e| raise(env.raw(), e.into()))?;
+    Ok(CommitEvent {
+        inner: Arc::new(event),
+        integers: Integers { big: safe_integers },
+    })
 }
 
 /// A Node-API value handed back as is.

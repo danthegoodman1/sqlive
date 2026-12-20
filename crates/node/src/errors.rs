@@ -160,6 +160,12 @@ unsafe fn live(env: sys::napi_env, error: sqlive::Error) -> napi::Result<sys::na
             sqlive::Error::InvalidReadSet => {
                 create(env, Kind::Error, c"ERR_SQLIVE_INVALID_READ_SET", &message)
             }
+            sqlive::Error::InvalidCommitEvent => create(
+                env,
+                Kind::Error,
+                c"ERR_SQLIVE_INVALID_COMMIT_EVENT",
+                &message,
+            ),
             sqlive::Error::Unsupported(_) => {
                 create(env, Kind::Error, c"ERR_SQLIVE_UNSUPPORTED", &message)
             }

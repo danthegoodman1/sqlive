@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inspect } from 'node:util'
-import { ReadSet, ReadSetIndex } from '../index.mjs'
+import { CommitEvent, ReadSet, ReadSetIndex } from '../index.mjs'
 import { settle, tempDb } from './helpers.mjs'
 
 const SCHEMA = `
@@ -53,6 +53,71 @@ test('an event lists each row change with its old and new values', async (t) => 
   assert.equal(changed.changes, changed.changes, 'changes convert once')
   assert.match(inspect(changed), /CommitEvent \{\s+version: 3,/)
   assert.deepEqual(JSON.parse(JSON.stringify(changed)).version, 3)
+})
+
+test('independent gateways route the same commit after the writer exits', async (t) => {
+  const { db } = await todos(t)
+  db.writeSync((tx) => tx.run("INSERT INTO todos (list_id, title) VALUES (7, 'milk')"))
+  const watch = (list) => db.query('SELECT title FROM todos WHERE list_id = ?', [list]).readSet.serialize()
+  const [seven, eight, nine] = [7, 8, 9].map(watch)
+  const stream = db.changes()
+  db.writeSync((tx) => tx.run('UPDATE todos SET list_id = 8'))
+  const bytes = stream.tryNext().serialize()
+  const refreshed = watch(7)
+  db.close()
+
+  const a = new ReadSetIndex().insert(7, ReadSet.deserialize(seven))
+  const b = new ReadSetIndex().insert(8, ReadSet.deserialize(eight)).insert(9, ReadSet.deserialize(nine))
+  assert.deepEqual(a.affected(CommitEvent.deserialize(bytes)), [7])
+  assert.deepEqual(b.affected(CommitEvent.deserialize(bytes)), [8])
+  a.insert(7, ReadSet.deserialize(refreshed))
+  assert.deepEqual(a.affected(CommitEvent.deserialize(bytes)), [], 'the new snapshot already includes this commit')
+})
+
+test('commit events use the Rust v1 format and reject invalid input', (t) => {
+  const { db } = tempDb(t)
+  db.writeSync((tx) => tx.exec('CREATE TABLE t(k)'))
+  const stream = db.changes()
+  db.writeSync((tx) => tx.exec('INSERT INTO t VALUES(42)'))
+  const event = stream.tryNext()
+  const v1 = Buffer.from(
+    '53514c450102000000000000000000010001740101016b000100000000000000012a00000000000000d12ac5a6cbcd962c',
+    'hex',
+  )
+  assert.deepEqual(event.serialize(), v1)
+  const padded = new Uint8Array(new SharedArrayBuffer(v1.length + 2))
+  padded.set(v1, 1)
+  const restored = CommitEvent.deserialize(padded.subarray(1, -1))
+  padded.fill(0)
+  assert.ok(restored instanceof CommitEvent)
+  assert.deepEqual(restored.toJSON(), event.toJSON())
+  restored.changes[0].new.k = 0
+  assert.deepEqual(restored.serialize(), v1, 'editing the JS view leaves the native event intact')
+  for (const invalid of [null, {}, 'bytes', v1.buffer, new Uint16Array(10)]) {
+    assert.throws(() => CommitEvent.deserialize(invalid), TypeError)
+  }
+  const readSet = db.query('SELECT k FROM t').readSet.serialize()
+  const damaged = Buffer.from(v1)
+  damaged[33]++
+  for (const invalid of [new Uint8Array(), v1.subarray(1), damaged, readSet, Buffer.concat([v1, v1])]) {
+    assert.throws(() => CommitEvent.deserialize(invalid), { code: 'ERR_SQLIVE_INVALID_COMMIT_EVENT' })
+  }
+})
+
+test('commit routing preserves 64-bit integers without materializing JS rows', (t) => {
+  const { db } = tempDb(t)
+  db.writeSync((tx) => tx.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, body)'))
+  const id = 9223372036854775807n
+  const { readSet } = db.query('SELECT body FROM t WHERE id = ?', [id])
+  const stream = db.changes()
+  db.writeSync((tx) => tx.exec("INSERT INTO t VALUES(9223372036854775807, x'ff00')"))
+  const bytes = stream.tryNext().serialize()
+  const event = CommitEvent.deserialize(bytes)
+  assert.equal(readSet.intersects(event), true)
+  assert.throws(() => event.changes, RangeError)
+  const safe = CommitEvent.deserialize(event.serialize(), { safeIntegers: true })
+  assert.equal(safe.changes[0].rowid, id)
+  assert.deepEqual(safe.changes[0].new, { id, body: Buffer.from([255, 0]) })
 })
 
 test('a stream yields retained events, then waits for new ones', async (t) => {

@@ -106,3 +106,6 @@ public chat results in one JSON object keyed by the arguments to `recent`.
 The gateway remembers a failed upload in memory. Production use would also
 require tenant isolation, authorization and durable recovery if the gateway
 crashes between a commit and an upload.
+
+[Scaling WebSocket gateways](../../../docs/gateways.md) shows how multiple
+gateways can follow the same commits and refresh only their own subscriptions.

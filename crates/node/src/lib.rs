@@ -10,7 +10,7 @@ pub mod rows;
 pub mod values;
 
 pub use db::{NativeDb, OpenOptions};
-pub use events::{ChangeStream, CommitEvent};
+pub use events::{ChangeStream, CommitEvent, commit_event_deserialize};
 pub use query::NativeSnapshot;
 pub use read_set::{
     NativeIndex, TableRead, read_set_deserialize, read_set_display, read_set_every_commit,
