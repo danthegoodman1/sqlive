@@ -5,10 +5,10 @@ Each gateway holds the rows, read sets and sockets for its active queries.
 The writer can sleep while gateways serve cached results.
 
 SqLive supplies the [read sets and commit events](../README.md#send-commits-to-independent-gateways).
-Your deployment supplies a private snapshot store, ordered fanout and a way
-to wake the writer. The [cached chat demo](../packages/example/cache/README.md)
-uses a single gateway. In this design, only the writer publishes snapshots,
-so gateways cannot overwrite one another's results.
+As in [cached chat](../packages/example/cache/README.md), the hypervisor
+starts the SQLite worker and owns snapshot uploads. With multiple gateways,
+give each gateway read access to the private snapshot store and a subscription
+to ordered commit notifications. Only the hypervisor needs write access.
 
 ## Subscribe while the writer sleeps
 
@@ -53,8 +53,9 @@ checked through at least the required version.
 
 ## Fan out each commit
 
-Open `db.changes()` before accepting writes. Publish `event.serialize()` for
-**every version**, including empty commits. Route by tenant, database and
+The worker opens `db.changes()` before taking writes and returns
+`event.serialize()` to the hypervisor for publication. Fan out **every
+version**, including empty commits. Route by tenant, database and
 generation. Every interested gateway needs its own copy in version order.
 Consumers competing for one queue would split the updates between gateways.
 Different databases can progress independently.
@@ -62,15 +63,17 @@ Different databases can progress independently.
 ```mermaid
 sequenceDiagram
     accTitle: Only the gateway watching room 7 needs new rows
-    accDescr: Both gateways receive commit 42. Gateway B skips it. Gateway A obtains a refreshed snapshot from the writer and updates its subscribers.
+    accDescr: The hypervisor publishes commit 42 to both gateways. Gateway B skips it. Gateway A requests a refresh and gets the new rows after the hypervisor saves the snapshot.
     participant A as Gateway A, room 7
-    participant W as SQLite writer
+    participant H as Hypervisor
+    participant W as SQLite worker
     participant F as Ordered fanout
     participant B as Gateway B, room 8
     participant S as Snapshot store
-    A->>W: Post to room 7
-    W->>W: Commit version 42
-    W->>F: Publish serialized commit 42
+    A->>H: Post to room 7
+    H->>W: Run mutation
+    W-->>H: Serialized commit 42
+    H->>F: Publish commit 42
     par Each gateway checks its own index
         F-->>B: Commit 42
         B->>B: No matches, advance to 42
@@ -78,19 +81,21 @@ sequenceDiagram
         F-->>A: Commit 42
         A->>A: Room 7 matches
     end
-    A->>W: Refresh room 7 through at least 42
-    W->>W: Evaluate room 7 once
-    W->>S: PUT rows, read sets and version
-    S-->>W: Saved
-    W-->>A: Updated snapshot
+    A->>H: Refresh room 7 through 42
+    H->>W: Evaluate room 7 once
+    W-->>H: Rows, read sets and version
+    H->>S: PUT snapshot
+    S-->>H: Saved
+    H-->>A: Updated snapshot
     A->>A: Replace read sets and push public rows
 ```
 
 A match means the result *might* have changed. If a snapshot covering
-version 42 is already published, use it. Otherwise coalesce concurrent
-refreshes for the same key at the writer. Use `app.evaluate(name, args, request)`
-to get the rows, version and read sets together. Return the saved snapshot
-directly to waiting gateways to avoid a second trip to storage.
+version 42 is already published, use it. Otherwise the hypervisor can combine
+concurrent refresh requests for the same key. The worker uses
+`app.evaluate(name, args, request)` to get rows, version and read sets together.
+The hypervisor saves the snapshot and returns it directly to waiting gateways
+to avoid a second trip to storage.
 
 ## Match events locally
 
