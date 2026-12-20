@@ -321,6 +321,8 @@ await client.mutate('post', { room: 7, body: 'Hello' })
 
 See the [runnable example and shared types](packages/README.md) for setup,
 including a separate contract that both client and server can type-check.
+The [cached chat demo](packages/README.md#cached-chat-with-sqlite-offline)
+serves WebSocket subscribers from a file or S3 while the SQLite process is offline.
 
 ## Node.js
 

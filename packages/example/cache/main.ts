@@ -1,0 +1,45 @@
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createClient } from '@danthegoodman/sqlive-client'
+import { createServer } from '@danthegoodman/sqlive-server/node'
+import type { ChatApi, Message } from '../app.js'
+import { gateway } from './gateway.js'
+import { fileStore, s3Store } from './store.js'
+
+const { SQLIVE_CACHE_GET_URL: getUrl, SQLIVE_CACHE_PUT_URL: putUrl } = process.env
+if (Boolean(getUrl) !== Boolean(putUrl)) throw new Error('Provide both cache URLs or neither')
+const dir = mkdtempSync(join(tmpdir(), 'sqlive-cache-'))
+const store = getUrl && putUrl ? s3Store(getUrl, putUrl) : fileStore(join(dir, 'cache.json'))
+const app = gateway(join(dir, 'chat.db'), store)
+const server = createServer(app)
+try {
+  if (await store.get() !== undefined) throw new Error('Use a fresh object for this temporary database')
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP port')
+  const client = createClient<ChatApi>({ url: 'http://127.0.0.1:' + address.port })
+  try {
+    const args = { room: 7 }
+    await client.query('recent', args)
+    console.log('Cold query, SQLite worker exited', app.stats)
+    const updates = new ReadableStream<Message[]>({
+      start(stream) {
+        client.subscribe('recent', args, rows => stream.enqueue(rows), error => stream.error(error))
+      },
+    }).getReader()
+    console.log('Subscribed from storage, SQLite still offline', (await updates.read()).value, app.stats)
+    await client.mutate('post', { room: 8, body: 'Other room' })
+    console.log('Unrelated write, query skipped', app.stats)
+    await client.mutate('post', { ...args, body: 'Hello SqLive' })
+    console.log('Live update', (await updates.read()).value, app.stats)
+    console.log('Read back from storage', await client.query('recent', args), app.stats)
+  } finally {
+    client.close()
+  }
+} finally {
+  server.close()
+  rmSync(dir, { recursive: true, force: true })
+}

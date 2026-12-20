@@ -19,6 +19,7 @@
     "typecheck": "tsc -p test && tsc -p test/browser",
     "test": "npm run build && npm run typecheck && npm run example && node --test --test-timeout=20000 test/*.test.mjs",
     "bootstrap": "node ../scripts/release-sdk.mjs bootstrap",
-    "example": "tsc -p example && node example/dist/main.js"
+    "example": "tsc -p example && node example/dist/main.js",
+    "example:cache": "tsc -p example && node example/dist/cache/main.js"
   }
 }

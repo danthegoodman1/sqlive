@@ -27,6 +27,43 @@ checks, an HTTP/WebSocket round trip and seeded subscription tests. The example
 starts a loopback server on a free port, posts a message and receives it over a
 subscription. It removes its temporary database when it exits.
 
+## Cached chat with SQLite offline
+
+After the setup above, run the [second demo](example/cache/main.ts) from
+`packages/`. It uses a temporary file as its object store by default.
+
+```sh
+npm run example:cache
+```
+
+Watch the worker starts (`wakes`) and query runs (`evaluations`).
+
+| Step | Wakes | Evaluations |
+| --- | ---: | ---: |
+| Read room 7 and save its messages and read sets | 1 | 1 |
+| Subscribe over WebSocket from the stored snapshot | 1 | 1 |
+| Post to room 8, which misses room 7's read sets | 2 | 1 |
+| Post to room 7 and deliver the update | 3 | 2 |
+| Read the updated messages from storage | 3 | 2 |
+
+The [gateway](example/cache/gateway.ts) holds the sockets. Each miss or write
+starts a [child process](example/cache/worker.ts) that opens SQLite, runs the
+same chat app and exits. On a write, the worker checks the saved read sets
+against the commit. The gateway saves the new snapshot before notifying clients.
+The [integration test](test/cache.test.mjs) connects 100 clients to the warm
+cache without starting another worker.
+
+For S3 or MinIO, set `SQLIVE_CACHE_GET_URL` and `SQLIVE_CACHE_PUT_URL` to
+presigned GET and PUT URLs for the same fresh, private object and run the same
+command. The first GET must return 404. The demo removes the local database
+when it exits and leaves the remote object for inspection. Keep it private
+because read sets can include bound values.
+
+This loopback demo uses one gateway, one writer and one JSON object for all
+public chat queries. It serializes requests and keys pages by the JSON arguments
+to `recent`. A production gateway would also need tenant and authorization
+boundaries and durable recovery if it crashes between a commit and upload.
+
 ## Infer a client from Zod schemas and server handlers
 
 The [chat server](example/app.ts) uses Zod 4 to validate arguments. Install
