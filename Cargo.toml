@@ -3,15 +3,17 @@ resolver = "3"
 members = ["crates/bench", "crates/live", "crates/node", "crates/sim", "examples/chat"]
 
 [workspace.package]
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 repository = "https://github.com/danthegoodman1/sqlive"
 
 [workspace.dependencies]
 blake3 = "1.8.7"
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "preupdate_hook", "column_metadata"] }
 sqlite3-parser = { version = "0.17", default-features = false }
-sqlive = { path = "crates/live" }
+sqlive = { package = "sqlive-rs", path = "crates/live" }
 
 [profile.release]
 debug = 1

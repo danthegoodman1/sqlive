@@ -8,14 +8,16 @@ columns, and key ranges the result depends on. Every committed write emits a
 SqLive reports what changed and what each query depends on. Your app tracks
 subscriptions and pushes updates to clients.
 
-Status: every phase in [`PLAN.md`](PLAN.md) is built and tested. SqLive is young and
-unpublished; expect the API to change.
+Every phase in [`PLAN.md`](PLAN.md) is built and tested. SqLive is young and its API
+may change.
 
 ## Install
 
-```toml
-[dependencies]
-sqlive = { git = "https://github.com/danthegoodman1/sqlive" }
+For Rust 1.89 or later, install [`sqlive-rs`](https://crates.io/crates/sqlive-rs).
+The library name in Rust code is `sqlive`.
+
+```console
+cargo add sqlive-rs
 ```
 
 The crate bundles SQLite built with `SQLITE_ENABLE_PREUPDATE_HOOK`. For Node.js,
@@ -729,8 +731,26 @@ crashes, and checks live results against fresh queries. See `PLAN.md` for the te
 strategy. The Node tests check subscriptions, events and the index against SQLite
 itself, through `node:sqlite`.
 
-To release the npm package, bump its version in a pull request
-(`node scripts/release.mjs version X.Y.Z` in `crates/node`). Once CI passes on `main`,
-the release workflow publishes the addons that CI run built and tested, skipping any
-package version npm already has, and creates the GitHub release `node-vX.Y.Z`. npm
-trusts the workflow to publish each package, so the repository stores no npm token.
+## Releases
+
+Once CI passes on the tip of `main`, the [release workflow](.github/workflows/release.yml)
+bumps one version for `sqlive-rs`, `@danthegoodman/sqlive` and all six native packages.
+It publishes the addons from that CI run and creates a GitHub release tagged `vX.Y.Z`.
+
+- A push bumps the patch by default. Use a standalone `#minor` or `#major` in a
+  commit since the last release to request a larger bump. `#major` takes precedence.
+- A breaking change such as `feat!:` or a `BREAKING CHANGE:` footer bumps the minor
+  before 1.0 and the major thereafter, unless a marker overrides it.
+- Put `[skip release]` in the tip commit to skip that push. The **Release** workflow
+  can also run manually on `main` with a bump override.
+
+The Actions bot must be able to push a version commit to `main`. Set the
+`CARGO_REGISTRY_TOKEN` Actions secret for `sqlive-rs` and configure npm trusted
+publishing for `release.yml` on all seven packages. The workflow records the version
+before publishing. If publication stops partway, rerun the workflow before the next
+push to resume that version and skip packages already published.
+
+## License
+
+SqLive is available under the [MIT license](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

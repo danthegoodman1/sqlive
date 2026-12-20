@@ -1,22 +1,6 @@
-# Publishes the Node package to npm when a push to main carries a version in
-# crates/node/package.json that npm does not have yet. It ships the addons
-# that push's CI run built and tested, then creates the GitHub release
-# node-v<version> on that commit. A version with a prerelease suffix, such
-# as 0.2.0-rc.1, publishes under the `next` dist-tag.
-#
-# To release, bump the version in a pull request:
-#
-#     cd crates/node && node scripts/release.mjs version 0.2.0
-#
-# npm authenticates this workflow through trusted publishing, so the
-# repository stores no npm token, and every version carries a provenance
-# statement. Each of the seven packages, `@danthegoodman/sqlive` and the six
-# `@danthegoodman/sqlive-<target>`, trusts this file. A new package trusts it once it
-# exists, through its settings on npmjs.com or with
-#
-#     npm trust github <package> --file release.yml --repo danthegoodman1/sqlive --allow-publish
-#
-# and the trust lapses unless a publish uses it within 2 days.
+# npm trusts this workflow for @danthegoodman/sqlive and its six addons.
+# CARGO_REGISTRY_TOKEN must allow publishing sqlive-rs. The Actions bot
+# needs permission to push a version commit to main.
 name: Release
 
 on:
@@ -25,6 +9,12 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump for a new release. A retry keeps the recorded version.
+        type: choice
+        default: auto
+        options: [auto, patch, minor, major]
 
 permissions:
   contents: write
@@ -36,51 +26,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  npm:
+  publish:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: crates/node
-    env:
-      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ env.SHA }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@11.12.1
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.98.0
 
-      - name: Decide whether to release
-        id: version
-        run: |
-          node scripts/release.mjs check
-          name="$(node -p "require('./package.json').name")"
-          version="$(node -p "require('./package.json').version")"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if npm view "$name@$version" version > /dev/null 2>&1; then
-            echo "$name@$version is on npm already"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Prepare the shared version or resume a previous attempt
+        id: release
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: node scripts/release-version.mjs prepare "$BUMP" >> "$GITHUB_OUTPUT"
 
-      - name: Find the CI run that built this commit
-        if: steps.version.outputs.release == 'true'
+      - name: Find the successful CI build of the release source
+        if: steps.release.outputs.version
         id: ci
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.release.outputs.source }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           if [ -z "$RUN_ID" ]; then
@@ -94,7 +74,7 @@ jobs:
           echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: steps.version.outputs.release == 'true'
+        if: steps.release.outputs.version
         with:
           pattern: node-*
           path: addons
@@ -102,32 +82,78 @@ jobs:
           run-id: ${{ steps.ci.outputs.id }}
           github-token: ${{ github.token }}
 
-      - name: Stage the addons into their packages
-        if: steps.version.outputs.release == 'true'
+      - name: Check publishing prerequisites
+        if: steps.release.outputs.version
+        id: crate
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
+          status="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' -A sqlive-release-ci \
+            "https://crates.io/api/v1/crates/sqlive-rs/$VERSION")"
+          case "$status" in
+            200)
+              if ! git diff --quiet -- Cargo.toml; then
+                echo "::error::sqlive-rs $VERSION already exists outside this release"
+                exit 1
+              fi
+              echo "sqlive-rs $VERSION is already published"
+              ;;
+            404)
+              if [ "$HAS_TOKEN" != true ]; then
+                echo "::error::Configure the CARGO_REGISTRY_TOKEN Actions secret for sqlive-rs"
+                exit 1
+              fi
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "::error::crates.io returned HTTP $status"; exit 1 ;;
+          esac
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+          npm install -g npm@11.12.1
+
+      - name: Record the version and verify the packages
+        if: steps.release.outputs.version
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          git add Cargo.toml Cargo.lock crates/node/package{,-lock}.json crates/node/npm/*/package.json
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "chore(release): $VERSION [skip release]"
+          fi
+          cargo publish --dry-run --locked -p sqlive-rs
+          # Staging adds optionalDependencies that must stay out of git.
+          cd crates/node
           node scripts/release.mjs stage ../../addons
           npm pack --dry-run
 
-      # Each package version that npm already has is skipped, so a rerun
-      # finishes a release that failed partway.
-      - name: Publish
-        if: steps.version.outputs.release == 'true'
+      # Reserve the version before either registry can accept it. A normal
+      # fast-forward push fails safely if main advanced during preparation.
+      - name: Push the release commit
+        if: steps.release.outputs.version
+        run: git push origin HEAD:main
+
+      - name: Publish to crates.io
+        if: steps.crate.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked -p sqlive-rs
+
+      - name: Publish missing npm packages
+        if: steps.release.outputs.version
+        working-directory: crates/node
         run: node scripts/release.mjs publish
 
       - name: Create the GitHub release
-        if: steps.version.outputs.release == 'true'
+        if: steps.release.outputs.version
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: ${{ steps.version.outputs.name }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
-          tag="node-v$VERSION"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "$tag exists"
-            exit 0
+          if ! gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+              --title "SqLive $VERSION" --generate-notes \
+              --notes "[Rust](https://crates.io/crates/sqlive-rs/$VERSION) and [Node.js](https://www.npmjs.com/package/@danthegoodman/sqlive/v/$VERSION)"
           fi
-          prerelease=()
-          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
-            --title "$NAME $VERSION for Node.js" \
-            --notes "Published to npm: https://www.npmjs.com/package/$NAME/v/$VERSION" "${prerelease[@]}"

@@ -26,6 +26,7 @@ export const TARGETS = [
 ]
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const repo = resolve(defaultRoot, '../..')
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'))
 const writeJson = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`)
@@ -118,10 +119,14 @@ export function setVersion(version, root = defaultRoot) {
 /** Copies each target's addon from `dir` into its package and names the packages in package.json. */
 export function stage(dir, root = defaultRoot) {
   const version = check(root)
+  // npm always includes a file named LICENSE, even with a files allowlist.
+  const license = ['LICENSE-MIT', 'LICENSE-APACHE'].map((name) => readFileSync(join(repo, name), 'utf8')).join('\n')
+  writeFileSync(join(root, 'LICENSE'), license)
   for (const { target } of TARGETS) {
     const source = join(dir, addonName(target))
     if (!existsSync(source)) fail(`missing ${source}`)
     copyFileSync(source, join(root, 'npm', target, addonName(target)))
+    writeFileSync(join(root, 'npm', target, 'LICENSE'), license)
   }
   const mainPath = join(root, 'package.json')
   const main = readJson(mainPath)
@@ -131,10 +136,12 @@ export function stage(dir, root = defaultRoot) {
 
 function published(name, version, exec) {
   try {
-    exec('npm', ['view', `${name}@${version}`, 'version'])
+    exec('npm', ['view', `${name}@${version}`, 'version', '--json'])
     return true
-  } catch {
-    return false
+  } catch (error) {
+    // A registry outage or an auth error must stop the release.
+    if (error.stdout?.includes('"E404"')) return false
+    throw error
   }
 }
 
@@ -161,7 +168,7 @@ export function publish({ root = defaultRoot, dryRun = false, exec = run } = {})
 }
 
 function run(command, args) {
-  return execFileSync(command, args, { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' })
+  return execFileSync(command, args, { stdio: args[0] === 'view' ? 'pipe' : 'inherit', encoding: 'utf8' })
 }
 
 const invoked = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)

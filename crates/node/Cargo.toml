@@ -1,9 +1,10 @@
 [package]
 name = "sqlive-node"
-version = "0.1.0"
+version.workspace = true
+license.workspace = true
 description = "Node.js bindings for SqLive"
 edition.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 repository.workspace = true
 publish = false
 

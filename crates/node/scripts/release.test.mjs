@@ -51,8 +51,12 @@ test('stage copies every addon and names the platform packages', (t) => {
   stage(built, root)
   const main = readJson(join(root, 'package.json'))
   assert.deepEqual(Object.keys(main.optionalDependencies), TARGETS.map(({ target }) => `${main.name}-${target}`))
+  const license = readFileSync(join(root, 'LICENSE'), 'utf8')
+  assert.match(license, /MIT License/)
+  assert.match(license, /Apache License/)
   for (const { target } of TARGETS) {
     assert.equal(readFileSync(join(root, 'npm', target, addonName(target)), 'utf8'), target)
+    assert.equal(readFileSync(join(root, 'npm', target, 'LICENSE'), 'utf8'), license)
   }
 })
 
@@ -66,7 +70,7 @@ test('publish skips published versions and finishes with the main package', (t) 
   const exec = (command, args) => {
     calls.push(args)
     if (args[0] === 'view' && args[1].startsWith(`${main.name}-darwin-arm64@`)) return main.version
-    if (args[0] === 'view') throw new Error('E404')
+    if (args[0] === 'view') throw Object.assign(new Error('E404'), { stdout: '{"error":{"code":"E404"}}' })
     return ''
   }
   const done = publish({ root, exec })
@@ -75,6 +79,7 @@ test('publish skips published versions and finishes with the main package', (t) 
   assert.ok(!done.some((name) => name.startsWith(`${main.name}-darwin-arm64@`)))
   const published = calls.filter((args) => args[0] === 'publish')
   assert.ok(published.every((args) => args.includes('--provenance') && args.includes('--access')))
+  assert.throws(() => publish({ root, exec: () => { throw new Error('ETIMEDOUT') } }), /ETIMEDOUT/)
   assert.equal(distTag('1.0.0'), 'latest')
   assert.equal(distTag('1.0.0-rc.1'), 'next')
 })

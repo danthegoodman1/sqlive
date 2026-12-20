@@ -610,7 +610,7 @@ Status ledger:
 ## Phase 15: Node.js Binding
 
 Goal:
-Node.js apps use SqLive through an npm package, `@danthegoodman/sqlive`, built on napi-rs. Reads cost close to what they cost in Rust; writes never block the event loop on fsync; live queries take one call. CI builds and tests the addon on every platform it ships for, and a version bump on `main` publishes it.
+Node.js apps use SqLive through an npm package, `@danthegoodman/sqlive`, built on napi-rs. Reads cost close to what they cost in Rust; writes never block the event loop on fsync; live queries take one call. CI builds and tests the addon on every platform it ships for and releases it alongside the Rust crate.
 
 Scope:
 - 15A Crate `crates/node` (`sqlive-node`, a cdylib) and the package's JavaScript layer (`index.js`, `index.d.ts`). The binding starts one writer thread per database, which `crates/live` may not.
@@ -619,7 +619,7 @@ Scope:
 - 15D Change streams as async iterators, woken by the binding's own commits; events stay in Rust until JavaScript reads `changes`. `ReadSetIndex` with number and string keys.
 - 15E `subscribe(sql, params)`: one index and one follower per database; re-runs store their read sets straight into the index; a lagged follower re-runs every subscription.
 - 15F Values: integers within 53 bits as numbers and the rest a `RangeError`, or every integer a `bigint` with `safeIntegers`; `-0` binds as a real; errors carry SQLite's code names or `ERR_SQLIVE_*` codes with their fields.
-- 15G Packaging and release: six platform packages (`@danthegoodman/sqlive-<target>`), CI jobs that build and test each and upload its addon, and `.github/workflows/release.yml`, which publishes the addons a green push to `main` built whenever the package version is new to npm.
+- 15G Packaging and release covers six platform packages (`@danthegoodman/sqlive-<target>`). CI builds, tests and uploads each addon. After CI passes on the tip of `main`, `.github/workflows/release.yml` bumps the shared version and publishes the crate and the tested npm packages.
 - 15H Benchmarks: `npm run bench` runs `sqlive-bench`'s workloads; the README compares the two.
 
 Out of scope:
@@ -636,7 +636,7 @@ Testing plan:
 - `test/changes.test.mjs`: event shape, streams, lag, the change cap, read sets, the index, and a follower that falls behind the log.
 - `test/live.test.mjs`: seeded random writes in all three write modes, some rolled back; each subscription's rows equal a fresh `node:sqlite` query, a replica built from events equals a table dump, `affected` equals testing every read set, and each delivery's hash differs from the one before.
 - Planted bugs: `-0` bound as an integer; bare keys given the colon prefix; non-ASCII text measured in bytes; large integers rounded; text that never moves to its next chunk; event rows swapped; a failed callback committed by the writer, or reported as a success; a kept transaction reaching a later write; a write that wakes no stream; a subscription skipping a key; a lagged follower that stops; re-runs that ignore the previous hash; an open write left waiting at teardown; the cleanup hook's reference freed twice; the event loop let go before every job settles; rows that take their width from their column names; a typed array bound one byte per element; a vacuum allowed inside a write.
-- `scripts/release.test.mjs`: version changes, drift, staging and idempotent publishing.
+- `scripts/release-version.test.mjs` and `crates/node/scripts/release.test.mjs` cover shared version changes, drift, superseded builds, staging and retries.
 
 Status ledger:
 

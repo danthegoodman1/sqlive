@@ -7,13 +7,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 seeds="${1:-1000}"
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 cargo run --release -p sqlive-sim -- 0 --seeds "$seeds"
+node scripts/release-version.mjs check
+node --test scripts/release-version.test.mjs
 (
   cd crates/node
   node scripts/build.mjs --profile release
   node --test test/*.test.mjs
-  node scripts/release.mjs check
   node --test scripts/*.test.mjs
 )

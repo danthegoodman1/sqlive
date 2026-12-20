@@ -128,7 +128,7 @@ impl TableSpec {
     /// A generated column's expression, over the first plain column.
     fn expression(&self, i: usize) -> String {
         let base = &self.columns[self.writable()[0]].name;
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             format!("coalesce({base}, '') || '!'")
         } else {
             format!("length({base})")

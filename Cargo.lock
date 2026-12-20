@@ -156,7 +156,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "sqlive",
+ "sqlive-rs",
  "tokio",
 ]
 
@@ -862,19 +862,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sqlive"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "rusqlite",
- "sqlite3-parser",
-]
-
-[[package]]
 name = "sqlive-bench"
 version = "0.1.0"
 dependencies = [
- "sqlive",
+ "sqlive-rs",
 ]
 
 [[package]]
@@ -884,7 +875,16 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
- "sqlive",
+ "sqlive-rs",
+]
+
+[[package]]
+name = "sqlive-rs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rusqlite",
+ "sqlite3-parser",
 ]
 
 [[package]]
@@ -892,7 +892,7 @@ name = "sqlive-sim"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
- "sqlive",
+ "sqlive-rs",
 ]
 
 [[package]]
