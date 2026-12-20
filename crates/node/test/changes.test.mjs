@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inspect } from 'node:util'
-import { ReadSetIndex } from '../index.mjs'
+import { ReadSet, ReadSetIndex } from '../index.mjs'
 import { settle, tempDb } from './helpers.mjs'
 
 const SCHEMA = `
@@ -236,6 +236,51 @@ test('read sets say which events can change their results', async (t) => {
   )
   assert.deepEqual(results, [false, false, false, true])
   assert.equal(db.query("SELECT name FROM pragma_table_info('todos')").readSet.everyCommit, true)
+})
+
+test('saved read sets use the Rust v1 format and restore native index entries', (t) => {
+  const { db } = tempDb(t)
+  db.writeSync((tx) => tx.exec("CREATE TABLE t(x COLLATE NOCASE, y); INSERT INTO t VALUES ('a', 7)"))
+  const { readSet } = db.query('SELECT y FROM t WHERE x = ? ORDER BY y DESC LIMIT 1', ['A'])
+  const v1 = Buffer.from(
+    '53514c520101000000000000000001017400000201780179010201780100030141017900070107000000000000000100f3a0248138f59f76',
+    'hex',
+  )
+  assert.deepEqual(readSet.serialize(), v1)
+  const padded = new Uint8Array(v1.length + 2)
+  padded.set(v1, 1)
+  const restored = ReadSet.deserialize(padded.subarray(1, -1))
+  padded.fill(0)
+  assert.ok(restored instanceof ReadSet)
+  assert.deepEqual(restored.toJSON(), readSet.toJSON())
+  assert.equal(restored.readsRowsOf('T'), true)
+  const index = new ReadSetIndex().insert('t', restored)
+  assert.deepEqual(index.get('t').serialize(), v1)
+  const stream = db.changesSince(restored.version)
+  for (const [y, hit] of [[6, false], [8, true]]) {
+    db.writeSync((tx) => tx.run("INSERT INTO t VALUES ('a', ?)", [y]))
+    const event = stream.tryNext()
+    assert.equal(restored.intersects(event), hit)
+    assert.deepEqual(index.affected(event), hit ? ['t'] : [])
+  }
+})
+
+test('read sets can be restored without an open database and reject invalid input', (t) => {
+  const { db } = tempDb(t)
+  const bytes = db.query('SELECT version FROM _sqlive_meta').readSet.serialize()
+  db.close()
+  assert.equal(ReadSet.deserialize(bytes).everyCommit, true)
+  const shared = new Uint8Array(new SharedArrayBuffer(bytes.length))
+  shared.set(bytes)
+  assert.deepEqual(ReadSet.deserialize(shared).serialize(), bytes)
+  for (const invalid of [null, {}, 'bytes', bytes.buffer, new Uint16Array(10)]) {
+    assert.throws(() => ReadSet.deserialize(invalid), TypeError)
+  }
+  const unknown = Buffer.from(bytes)
+  unknown[4]++
+  for (const invalid of [new Uint8Array(), bytes.subarray(1), unknown, Buffer.concat([bytes, bytes])]) {
+    assert.throws(() => ReadSet.deserialize(invalid), { code: 'ERR_SQLIVE_INVALID_READ_SET' })
+  }
 })
 
 test('a read-set index finds the keys an event affects, by number or string', async (t) => {

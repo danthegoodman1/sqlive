@@ -36,6 +36,7 @@ DEPS = "crates/live/src/deps.rs"
 PARAMS = "crates/live/src/params.rs"
 READ = "crates/live/src/read.rs"
 READ_SET = "crates/live/src/read_set.rs"
+READ_SET_CODEC = "crates/live/src/read_set/codec.rs"
 CONSTRAINTS = "crates/live/src/constraints.rs"
 COMPARE = "crates/live/src/compare.rs"
 INDEX = "crates/live/src/index.rs"
@@ -789,6 +790,11 @@ MUTANTS = [
         "empty named_params fails as positional parameter count mismatch",
         [(PARAMS, "Ok(ParamValues::Named(named))",
           "if self.is_empty() { let _ = ParamValues::Named(named); Ok(ParamValues::Positional(Vec::new())) } else { Ok(ParamValues::Named(named)) }")],
+    ),
+    (
+        "restored read set skips the next commit",
+        [(READ_SET_CODEC, "let version = u64::from_le_bytes(self.take()?);",
+          "let version = u64::from_le_bytes(self.take()?).saturating_add(1);")],
     ),
 ]
 

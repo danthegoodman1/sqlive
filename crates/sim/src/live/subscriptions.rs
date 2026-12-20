@@ -242,11 +242,22 @@ impl Subscription {
         Ok(())
     }
 
-    /// Follows a reopened database from the held version.
+    /// Restore the saved read set on reopen. Subsequent events use the
+    /// decoded constraints, and the oracle still checks the resulting rows.
     pub fn resume(&mut self, db: &LiveDb) -> Result<(), String> {
         self.buffer.clear();
         self.stream = None;
-        if let Some(held) = &self.held {
+        if let Some(held) = &mut self.held {
+            let restored = ReadSet::from_bytes(&held.read_set.to_bytes()).map_err(|e| {
+                format!("subscription {} cannot restore its read set: {e}", self.id)
+            })?;
+            if restored != held.read_set {
+                return Err(format!(
+                    "subscription {} restored {restored:?}, saved {:?}",
+                    self.id, held.read_set
+                ));
+            }
+            held.read_set = restored;
             self.stream = Some(db.changes_since(held.version).map_err(|e| {
                 format!(
                     "subscription {} at version {} cannot follow the reopened database: {e}",

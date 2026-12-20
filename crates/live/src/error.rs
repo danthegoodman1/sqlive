@@ -28,6 +28,9 @@ pub enum Error {
     /// SQLite ended a snapshot's read transaction after an error, so its
     /// queries can no longer read its version. Start a new snapshot.
     SnapshotEnded,
+    /// The bytes passed to [`crate::ReadSet::from_bytes`] are invalid or use
+    /// an unknown format. Discard them and run the query again.
+    InvalidReadSet,
     /// The database uses something SqLive does not support.
     Unsupported(String),
 }
@@ -53,6 +56,7 @@ impl fmt::Display for Error {
             Error::SnapshotEnded => {
                 f.write_str("SQLite ended the snapshot's read transaction after an error")
             }
+            Error::InvalidReadSet => f.write_str("invalid or unsupported read set encoding"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
         }
     }

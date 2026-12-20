@@ -269,6 +269,32 @@ update counts when it changes a column the table's `columns()` list, or any colu
 when `every_column()` is set. A table in an event's `whole_tables` affects each read
 set whose `reads_rows_of(table)` is true.
 
+## Save and restore read sets
+
+Save a read set alongside a cached result to resume watching it in another
+process. Rust and Node.js share the same versioned binary format.
+
+```rust
+let bytes = result.read_set.to_bytes();
+
+// Later, with the same database, query and parameters
+let restored = sqlive::ReadSet::from_bytes(&bytes)?;
+let mut changes = db.changes_since(restored.version())?;
+index.insert(sub_id, restored);
+```
+
+The bytes preserve the snapshot version, tables, columns, typed bounds,
+collations and `LIMIT` windows. Keep them in trusted storage. They can contain
+parameter values and data from the last row of a window. The checksum detects
+accidental damage. Invalid bytes or an unknown format version return
+`Error::InvalidReadSet`. Discard that entry and run the query again.
+
+Save the result or its hash separately. To resume, account for **every commit**
+since the query ran. If you already checked later commits, save the last version
+you checked together with the read set and follow from that version. For example,
+a query run at version 10 can resume at 12 if commits 11 and 12 both missed it.
+If the stream reports `Lagged`, re-run the query and use its new read set.
+
 ## Node.js
 
 The `@danthegoodman/sqlive` npm package binds this library through napi-rs, with prebuilt addons for
@@ -351,10 +377,9 @@ await db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (?, ?)'
   generated columns are left out. Text that is not valid UTF-8 appears lossily
   converted, though changes to it are still detected exactly.
 - **Restarts:** the retained log lives in memory. After a restart, `changes_since(v)`
-  for any `v` below the current version yields `Lagged`, and no read set survives, so
-  every live query runs from scratch. `rerun` is that same full query plus a hash
-  comparison: pass it the hash a client holds, and an unchanged result sends that
-  client no rows.
+  for any `v` below the version at open yields `Lagged`. A [saved read set](#save-and-restore-read-sets)
+  checked through the version at open can resume from there. If you missed commits,
+  pass the hash a client holds to `rerun` to avoid sending unchanged rows.
 - **Scope:** SqLive sees writes made through `write` on this `LiveDb`. Route every
   write through it. During a blue/green deploy, move writes to the new process in one
   step: each process learns of the other's commits only at its own next write or

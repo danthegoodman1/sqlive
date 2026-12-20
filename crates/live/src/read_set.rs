@@ -1,6 +1,8 @@
 //! Read sets: what a query result depends on, and whether a commit can
 //! have changed it.
 
+mod codec;
+
 use crate::constraints::Filter;
 use crate::event::{CommitEvent, Op, RowChange, Version};
 use crate::schema::META_TABLE;
