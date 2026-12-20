@@ -10,6 +10,7 @@ import { ClientError, createClient } from '@danthegoodman/sqlive-client'
 import { defineApp, mutation, PublicError, query } from '@danthegoodman/sqlive-server'
 import { createServer } from '@danthegoodman/sqlive-server/node'
 import { WebSocket as TestSocket } from 'ws'
+import { z } from 'zod'
 
 function setup(t, settings = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sqlive-sdk-'))
@@ -23,10 +24,7 @@ function setup(t, settings = {}) {
   `))
   const runs = []
   const errors = []
-  const room = { parse(value) {
-    if (!Number.isInteger(value?.room)) throw new Error('invalid room')
-    return { room: value.room }
-  } }
+  const room = z.object({ room: z.number().int().positive() })
   const any = x => x
   const app = defineApp({
     db,
@@ -62,11 +60,8 @@ function setup(t, settings = {}) {
         },
       }),
       edit: mutation({
-        args(value) {
-          const { room: id } = room.parse(value)
-          if (typeof value.body !== 'string') throw new Error('invalid body')
-          return { id, body: value.body }
-        },
+        args: room.extend({ body: z.string().trim().min(1) })
+          .transform(({ room: id, body }) => ({ id, body })),
         async handler({ tx }, { id, body }) {
           await Promise.resolve()
           return tx.run('UPDATE messages SET body = ? WHERE id = ?', [body, id]).changes
@@ -137,6 +132,24 @@ test('invalid parsers, thrown errors and non-JSON results never commit or expose
   assert.match(errors[0].message, /secret/)
   assert.ok(errors[1] instanceof TypeError)
   assert.match(errors[2].message, /synchronous/)
+})
+
+test('Zod validates socket arguments and transforms mutation arguments before a write', async t => {
+  const { app, db, runs } = setup(t)
+  const before = db.version
+  const invalid = { code: 'invalid_args', message: 'Invalid arguments' }
+  const rejected = subscribe(app, 'message', { room: -1 })
+  assert.deepEqual(rejected.updates, [{ id: 1, error: invalid }])
+  assert.deepEqual(runs, [])
+  const edit = body => http(app, 'mutate', { name: 'edit', args: { room: 1, body } })
+  const failed = await edit('   ')
+  assert.equal(failed.status, 400)
+  assert.deepEqual(await failed.json(), { error: invalid })
+  assert.equal(db.version, before)
+  const { updates } = subscribe(app, 'message', { room: 1 })
+  assert.equal((await edit('  Hello  ')).status, 200)
+  await tick()
+  assert.deepEqual(updates.map(update => update.data), ['same', 'Hello'])
 })
 
 test('equal outputs replace dependencies and follow the newly selected row', async t => {

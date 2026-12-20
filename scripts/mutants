@@ -835,6 +835,11 @@ MUTANTS = [
         [("packages/server/src/subscriptions.ts", "const serialized = encode(data)",
           "const serialized = encode(data)\n      if (watch.last === serialized) return")],
     ),
+    (
+        "SDK clients require parsed query arguments",
+        [("packages/server/src/operations.ts", "Query<infer I, infer O, any> ? Operation<I, O>",
+          "Query<any, infer O, infer Parsed> ? Operation<Parsed, O>")],
+    ),
 ]
 
 
@@ -942,7 +947,7 @@ def catch(copy, target, seeds, chosen):
                                 "> /dev/null && node --test --test-timeout=60000 test/*.test.mjs"]),
         ("sdk", "SDK tests", ["sh", "-c", "cd crates/node && node scripts/build.mjs --profile release "
                               "&& cd ../../packages && npm ci --ignore-scripts --prefer-offline --no-audit "
-                              "&& npm run build && node --test --test-timeout=20000 test/*.test.mjs"]),
+                              "&& npm run build && npm run typecheck && node --test --test-timeout=20000 test/*.test.mjs"]),
     ]
     chosen = set(chosen.split(","))
     for key, layer, command in layers:

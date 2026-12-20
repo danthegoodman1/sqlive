@@ -1,31 +1,23 @@
 import type { LiveDb } from '@danthegoodman/sqlive'
 import { defineApp, mutation, query, type ApiOf } from '@danthegoodman/sqlive-server'
+import { z } from 'zod'
 
 export interface Message {
   id: number
   body: string
 }
 
-function room(value: unknown) {
-  if (!value || typeof value !== 'object' || !('room' in value) || typeof value.room !== 'number' ||
-      !Number.isSafeInteger(value.room)) throw new Error('Expected a room number')
-  return { room: value.room }
-}
+const room = z.object({ room: z.number().int().positive() })
 
 const recent = query({
-  args: room,
-  handler: ({ db }, { room }) => db.query<Message>(
-    'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT 50', [room],
+  args: room.extend({ limit: z.number().int().min(1).max(50).default(50) }),
+  handler: ({ db }, { room, limit }) => db.query<Message>(
+    'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?', [room, limit],
   ),
 })
 
 const post = mutation({
-  args(value: unknown) {
-    if (!value || typeof value !== 'object' || !('body' in value) || typeof value.body !== 'string') {
-      throw new Error('Expected a message body')
-    }
-    return { ...room(value), body: value.body }
-  },
+  args: room.extend({ body: z.string().trim().min(1) }),
   handler({ tx }, { room, body }) {
     tx.run('INSERT INTO messages (room, body) VALUES (?, ?)', [room, body])
     return { posted: true }

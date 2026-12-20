@@ -303,7 +303,10 @@ If the stream reports `Lagged`, re-run the query and use its new read set.
 The [server SDK](packages/server) runs named queries in a read snapshot and
 mutations in a write transaction. It exposes a Fetch handler and a Node adapter
 for HTTP and WebSocket subscriptions. The [browser client](packages/client)
-can infer its types from the app through a type-only import.
+infers its types from the app through a type-only import. The
+[chat server](packages/example/app.ts) uses Zod schemas for argument
+validation. Clients send the schema inputs and handlers receive the parsed
+values, including defaults. Zod is optional.
 
 ```ts
 import { createClient } from '@danthegoodman/sqlive-client'

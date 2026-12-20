@@ -53,6 +53,8 @@ const wrong: Handlers<Chat>['queries']['recent'] = query({ args: room, handler: 
 const needsBody = query({ args: postArgs, handler: () => [] as Message[] })
 // @ts-expect-error the client calling recent only promises to send a room
 const incompatible: Handlers<Chat>['queries']['recent'] = needsBody
+// @ts-expect-error an inline definition cannot borrow its input type from the contract
+const inline: Handlers<Chat>['queries']['recent'] = query({ args: postArgs, handler: () => [] as Message[] })
 const stricter = mutation({ args: () => ({ room: 1, body: 'hi', userId: 1 }), handler: () => 1 })
 // @ts-expect-error the shared mutation contract has no required userId
 const incompatibleMutation: Handlers<Chat>['mutations']['post'] = stricter
@@ -60,3 +62,14 @@ const incompatibleMutation: Handlers<Chat>['mutations']['post'] = stricter
 mutation({ args: async () => 1, handler: () => 1 })
 // @ts-expect-error queries have a synchronous snapshot
 query({ args: room, handler: async () => 1 })
+
+const inlineApp = defineApp({
+  db,
+  queries: { recent: query({ args: room, handler: (_, { room }) => room }) },
+  mutations: { post: mutation({ args: postArgs, handler: (_, { room }) => room }) },
+})
+const inlineClient = createClient<ApiOf<typeof inlineApp>>({ url: 'http://localhost' })
+// @ts-expect-error inline query definitions still check the room type
+inlineClient.query('recent', { room: '1' })
+// @ts-expect-error inline mutations still require the body
+inlineClient.mutate('post', { room: 1 })

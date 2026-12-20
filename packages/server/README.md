@@ -2,18 +2,22 @@
 
 Expose named SQLite queries and mutations to a [typed browser client](https://github.com/danthegoodman1/sqlive/tree/main/packages/client).
 Use Node 22.12 or later and install `@danthegoodman/sqlive` alongside this package.
+This example uses Zod 4. Add `zod` to the server app to follow along.
 
 ```ts
 import { LiveDb } from '@danthegoodman/sqlive'
 import { defineApp, query, type ApiOf } from '@danthegoodman/sqlive-server'
 import { createServer } from '@danthegoodman/sqlive-server/node'
+import { z } from 'zod'
 
 const db = new LiveDb('app.db')
-const ping = query({
-  args: () => null,
-  handler: ({ db }) => db.query<{ value: number }>('SELECT 1 AS value'),
+const greet = query({
+  args: z.object({ name: z.string().trim().min(1).default('world') }),
+  handler: ({ db }, { name }) => db.query<{ greeting: string }>(
+    "SELECT 'Hello, ' || ? AS greeting", [name],
+  ),
 })
-const app = defineApp({ db, queries: { ping }, mutations: {} })
+const app = defineApp({ db, queries: { greet }, mutations: {} })
 export type Api = ApiOf<typeof app>
 createServer(app).listen(3000, '127.0.0.1')
 ```
@@ -23,8 +27,12 @@ for mutations and sharing a contract with the client.
 
 ## Execution
 
-- A synchronous parser function or schema with `parse(value)` validates arguments.
-  Throw to reject input. Only JSON values can cross the wire. Convert blobs,
+- Pass a Zod schema to `args` for synchronous validation. The client supplies
+  the schema's input type and the handler receives its output after defaults
+  and transforms. In this example `client.query('greet', {})` uses `'world'`.
+  Zod is optional. A synchronous parser function or object with `parse(value)`
+  can validate arguments by throwing on invalid input.
+- Only JSON values can cross the wire. Convert blobs,
   bigints and dates explicitly and return `null` for an empty result.
 - A synchronous query receives `{ db, request }`. Each `db.query<Row>(sql, params)`
   returns rows and records its dependencies on the same SQLite snapshot. Keep

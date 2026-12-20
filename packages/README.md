@@ -27,39 +27,38 @@ checks, an HTTP/WebSocket round trip and seeded subscription tests. The example
 starts a loopback server on a free port, posts a message and receives it over a
 subscription. It removes its temporary database when it exits.
 
-## Infer a client from the server
+## Infer a client from Zod schemas and server handlers
 
-The [server example](example/app.ts) uses a parser to validate each argument
-and infer its type. A schema with a synchronous `parse` method works too.
-Each query declares its row type and returns the JSON data the client will see.
+The [chat server](example/app.ts) uses Zod 4 to validate arguments. Install
+`zod` in your server app to use this example. The SDK itself has no Zod
+dependency. Pass schemas directly to `args` and let TypeScript infer the
+handler parameters and the client API.
 
 ```ts
 import { LiveDb } from '@danthegoodman/sqlive'
 import { defineApp, query, mutation, type ApiOf } from '@danthegoodman/sqlive-server'
 import { createServer } from '@danthegoodman/sqlive-server/node'
+import { z } from 'zod'
 
 const db = new LiveDb('chat.db')
 db.writeSync(tx => tx.exec(
-  'CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, body TEXT)',
+  'CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, room INTEGER, body TEXT)',
 ))
 
+const room = z.object({ room: z.number().int().positive() })
 const recent = query({
-  args(value: unknown) {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 50) {
-      throw new Error('Expected a limit between 1 and 50')
-    }
-    return value
-  },
-  handler: ({ db }, limit) =>
-    db.query<{ id: number, body: string }>('SELECT id, body FROM messages ORDER BY id DESC LIMIT ?', [limit]),
+  args: room.extend({ limit: z.number().int().min(1).max(50).default(50) }),
+  handler: ({ db }, { room, limit }) => db.query<{ id: number, body: string }>(
+    'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?', [room, limit],
+  ),
 })
 
 const post = mutation({
-  args(value: unknown) {
-    if (typeof value !== 'string' || !value.trim()) throw new Error('Expected text')
-    return value
+  args: room.extend({ body: z.string().trim().min(1) }),
+  handler({ tx }, { room, body }) {
+    tx.run('INSERT INTO messages (room, body) VALUES (?, ?)', [room, body])
+    return { posted: true }
   },
-  handler: ({ tx }, body) => tx.run('INSERT INTO messages (body) VALUES (?)', [body]).changes,
 })
 
 const app = defineApp({ db, queries: { recent }, mutations: { post } })
@@ -68,17 +67,18 @@ createServer(app).listen(3000, '127.0.0.1')
 ```
 
 In the browser, a type-only import disappears from the JavaScript output.
+The client can omit `limit`. The handler always gets a number.
 
 ```ts
 import { createClient } from '@danthegoodman/sqlive-client'
 import type { ChatApi } from './app.js'
 
 const client = createClient<ChatApi>({ url: location.origin })
-const messages = await client.query('recent', 10)
-const stop = client.subscribe('recent', 10, (rows, version) => {
+const messages = await client.query('recent', { room: 7, limit: 10 })
+const stop = client.subscribe('recent', { room: 7 }, (rows, version) => {
   console.log(version, rows.map(row => row.body))
 }, console.error)
-const count = await client.mutate('post', 'Hello')
+const { posted } = await client.mutate('post', { room: 7, body: 'Hello' })
 stop()
 client.close()
 ```
@@ -88,6 +88,27 @@ callbacks. An attempt to subscribe to `post`, pass a string limit or access a
 missing row field fails at compile time. The SQL row generic describes what
 you expect SQLite to return. SqLive does not infer column types from SQL.
 
+### Defaults and transforms
+
+Queries, mutations and subscriptions take `z.input<typeof schema>` on the
+client. Handlers receive `z.output<typeof schema>` after synchronous parsing.
+For example, a room ID from a URL can arrive as a string and become a number.
+
+```ts
+const roomFromUrl = z.object({
+  room: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().positive()),
+})
+```
+
+With this schema, `{ room: '7' }` reaches the handler as `{ room: 7 }`.
+Validation failures return `invalid_args` before a query runs or a write begins.
+Use JSON values for client arguments and handler results.
+
+You can also supply a synchronous parser function or an object with
+`parse(value: unknown)`. Throw to reject invalid input. SqLive reads the
+input type from Standard Schema metadata when available. Otherwise it uses
+the parser's return type on both sides.
+
 ## Share an explicit contract instead
 
 For separate projects, put plain types in a shared file with no Node dependencies.
@@ -96,8 +117,8 @@ For separate projects, put plain types in a shared file with no Node dependencie
 import type { Operation } from '@danthegoodman/sqlive-protocol'
 
 export type ChatApi = {
-  queries: { recent: Operation<number, { id: number, body: string }[]> }
-  mutations: { post: Operation<string, number> }
+  queries: { recent: Operation<{ room: number, limit?: number | undefined }, { id: number, body: string }[]> }
+  mutations: { post: Operation<{ room: number, body: string }, { posted: boolean }> }
 }
 ```
 
@@ -112,8 +133,8 @@ const handlers = { queries: { recent }, mutations: { post } } satisfies Handlers
 const app = defineApp({ db, ...handlers })
 ```
 
-See [the server checks](test/contracts.ts) and [the browser-only project](test/browser)
-for examples including expected type errors.
+See [the Zod checks](test/schemas.ts), [parser checks](test/contracts.ts) and
+[browser-only project](test/browser) for examples including expected type errors.
 
 ## Release setup
 

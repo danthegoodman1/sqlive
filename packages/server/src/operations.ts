@@ -19,27 +19,41 @@ export interface MutationContext {
   tx: Transaction
 }
 
-interface Definition<C, I, O> {
-  args: Parser<I>
-  // A method signature would let a handler require fields missing from I.
-  handler: (context: C, args: I) => O
+// Standard Schema metadata carries the client input through defaults and transforms.
+interface SchemaInput<Input> {
+  readonly '~standard'?: { readonly types?: { readonly input: Input } | undefined }
 }
 
-export type Query<I = unknown, O = unknown> = Definition<QueryContext, I, O> & { kind: 'query' }
-export type Mutation<I = unknown, O = unknown> =
-  Definition<MutationContext, I, O | Promise<O>> & { kind: 'mutation' }
+interface Definition<C, Parsed, Result, Input> {
+  args: Parser<Parsed> & SchemaInput<Input>
+  handler: (context: C, args: Parsed) => Result
+}
+
+// Shared contracts must agree on the input in both directions, even when a
+// transform discards required client fields before calling the handler.
+export interface Query<in out Input = unknown, Result = unknown, Parsed = Input>
+  extends Definition<QueryContext, Parsed, Result, Input> {
+  kind: 'query'
+}
+
+export interface Mutation<in out Input = unknown, Result = unknown, Parsed = Input>
+  extends Definition<MutationContext, Parsed, Result | Promise<Result>, Input> {
+  kind: 'mutation'
+}
 
 type Synchronous<T> = Extract<T, PromiseLike<unknown>> extends never ? unknown : never
 
-export function query<I, O>(
-  definition: Definition<QueryContext, I, O> & Synchronous<I> & Synchronous<O>,
-): Query<I, O> {
+// Infer the input from the parser alone. Contextual typing from an inline
+// registry or a shared contract must not override a parser's argument type.
+export function query<Parsed, Result, Input = Parsed>(
+  definition: Definition<QueryContext, Parsed, Result, Input> & Synchronous<Parsed> & Synchronous<Result>,
+): Query<NoInfer<Input>, Result, Parsed> {
   return { ...definition, kind: 'query' }
 }
 
-export function mutation<I, O>(
-  definition: Definition<MutationContext, I, O | Promise<O>> & Synchronous<I>,
-): Mutation<I, O> {
+export function mutation<Parsed, Result, Input = Parsed>(
+  definition: Definition<MutationContext, Parsed, Result | Promise<Result>, Input> & Synchronous<Parsed>,
+): Mutation<NoInfer<Input>, Result, Parsed> {
   return { ...definition, kind: 'mutation' }
 }
 
@@ -49,12 +63,12 @@ export type Queries = Record<string, Query<any>>
 export type Mutations = Record<string, Mutation<any>>
 
 export type Contract<Q extends Queries, M extends Mutations> = {
-  queries: { [K in keyof Q]: Q[K] extends Query<infer I, infer O> ? Operation<I, O> : never }
-  mutations: { [K in keyof M]: M[K] extends Mutation<infer I, infer O> ? Operation<I, Awaited<O>> : never }
+  queries: { [K in keyof Q]: Q[K] extends Query<infer I, infer O, any> ? Operation<I, O> : never }
+  mutations: { [K in keyof M]: M[K] extends Mutation<infer I, infer O, any> ? Operation<I, Awaited<O>> : never }
 }
 
 /** Use with satisfies when the contract is written independently of the implementation. */
 export type Handlers<A extends Api> = {
-  queries: { [K in keyof A['queries']]: Query<A['queries'][K]['args'], A['queries'][K]['result']> }
-  mutations: { [K in keyof A['mutations']]: Mutation<A['mutations'][K]['args'], A['mutations'][K]['result']> }
+  queries: { [K in keyof A['queries']]: Query<A['queries'][K]['args'], A['queries'][K]['result'], any> }
+  mutations: { [K in keyof A['mutations']]: Mutation<A['mutations'][K]['args'], A['mutations'][K]['result'], any> }
 }
