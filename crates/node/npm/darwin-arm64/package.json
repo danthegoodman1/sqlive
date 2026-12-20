@@ -24,5 +24,6 @@
   ],
   "engines": {
     "node": ">=22"
-  }
+  },
+  "license": "(MIT OR Apache-2.0)"
 }

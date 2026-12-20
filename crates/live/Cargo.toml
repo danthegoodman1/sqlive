@@ -1,10 +1,15 @@
 [package]
-name = "sqlive"
-version = "0.1.0"
+name = "sqlive-rs"
+version.workspace = true
+license.workspace = true
 description = "Live queries for SQLite: versioned read sets and commit events"
+readme = "../../README.md"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+
+[lib]
+name = "sqlive"
 
 [dependencies]
 blake3.workspace = true

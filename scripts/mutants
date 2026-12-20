@@ -892,7 +892,7 @@ def catch(copy, target, seeds, chosen):
         print(build.stderr[-2000:] if build else "build timed out")
         return "did not build"
     layers = [
-        ("unit", "library unit tests", ["cargo", "test", "-q", "--release", "-p", "sqlive"]),
+        ("unit", "library unit tests", ["cargo", "test", "-q", "--release", "-p", "sqlive-rs"]),
         ("sim", "sim tests", ["cargo", "test", "-q", "--release", "-p", "sqlive-sim"]),
         ("chat", "chat tests", ["cargo", "test", "-q", "--release", "-p", "chat-example"]),
         ("seeds", "seeds", ["cargo", "run", "-q", "--release", "-p", "sqlive-sim", "--", "0",
