@@ -7,7 +7,7 @@ either one first.
 | Demo | Entry point | What stays online between requests |
 | --- | --- | --- |
 | [Live chat](#live-chat) | [`main.ts`](main.ts) | One process holds SQLite and the WebSocket connections. |
-| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | The gateway holds the WebSockets. A separate SQLite worker starts on a cache miss or write, then exits. |
+| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | The gateway holds WebSockets. The hypervisor starts a SQLite worker on a miss or write and saves its snapshot. |
 
 Both use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
 the shared TypeScript types. Inside `cache/`, the import `../app.js` points

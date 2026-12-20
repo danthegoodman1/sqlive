@@ -6,6 +6,7 @@ import { createClient } from '@danthegoodman/sqlive-client'
 import { createServer } from '@danthegoodman/sqlive-server/node'
 import type { ChatApi, Message } from '../app.js'
 import { gateway } from './gateway.js'
+import { hypervisor } from './hypervisor.js'
 import { fileStore, s3Store } from './store.js'
 
 const { SQLIVE_CACHE_GET_URL: getUrl, SQLIVE_CACHE_PUT_URL: putUrl } = process.env
@@ -14,7 +15,8 @@ const dir = mkdtempSync(join(tmpdir(), 'sqlive-cache-'))
 const store = getUrl && putUrl ? s3Store(getUrl, putUrl) : fileStore(join(dir, 'cache.json'))
 let server: ReturnType<typeof createServer> | undefined
 try {
-  const app = await gateway(join(dir, 'chat.db'), store)
+  const host = await hypervisor(join(dir, 'chat.db'), store)
+  const app = gateway(host)
   server = createServer(app)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
