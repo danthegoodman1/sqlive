@@ -21,24 +21,34 @@ export interface MutationContext {
 
 interface Definition<C, I, O> {
   args: Parser<I>
-  handler(context: C, args: I): O
+  // A method signature would let a handler require fields missing from I.
+  handler: (context: C, args: I) => O
 }
 
 export type Query<I = unknown, O = unknown> = Definition<QueryContext, I, O> & { kind: 'query' }
 export type Mutation<I = unknown, O = unknown> =
   Definition<MutationContext, I, O | Promise<O>> & { kind: 'mutation' }
 
+type Synchronous<T> = Extract<T, PromiseLike<unknown>> extends never ? unknown : never
+
 export function query<I, O>(
-  definition: Definition<QueryContext, I, O> & (O extends PromiseLike<unknown> ? never : unknown),
+  definition: Definition<QueryContext, I, O> & Synchronous<I> & Synchronous<O>,
 ): Query<I, O> {
   return { ...definition, kind: 'query' }
 }
 
-export function mutation<I, O>(definition: Definition<MutationContext, I, O | Promise<O>>): Mutation<I, O> {
+export function mutation<I, O>(
+  definition: Definition<MutationContext, I, O | Promise<O>> & Synchronous<I>,
+): Mutation<I, O> {
   return { ...definition, kind: 'mutation' }
 }
 
-export type Contract<Q extends Record<string, Query>, M extends Record<string, Mutation>> = {
+// Only the registry constraint erases the input type. Each entry retains the
+// parser and handler's shared type when deriving the client contract.
+export type Queries = Record<string, Query<any>>
+export type Mutations = Record<string, Mutation<any>>
+
+export type Contract<Q extends Queries, M extends Mutations> = {
   queries: { [K in keyof Q]: Q[K] extends Query<infer I, infer O> ? Operation<I, O> : never }
   mutations: { [K in keyof M]: M[K] extends Mutation<infer I, infer O> ? Operation<I, Awaited<O>> : never }
 }

@@ -1,6 +1,6 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Update } from '@danthegoodman/sqlive-protocol'
-import type { Contract, Mutation, Parser, Query } from './operations.js'
+import type { Contract, Mutations, Parser, Queries } from './operations.js'
 import { Subscriptions, type Evaluation } from './subscriptions.js'
 
 export * from './operations.js'
@@ -46,12 +46,24 @@ export class PublicError extends Error {
   }
 }
 
+function synchronous<T>(value: T): T {
+  if (value && typeof (value as { then?: unknown }).then === 'function') {
+    // JavaScript callers can bypass the static checks. Consume any rejection
+    // before reporting the invalid definition through the host's error hook.
+    Promise.resolve(value).catch(() => {})
+    throw new TypeError('Argument parsers and query handlers must be synchronous')
+  }
+  return value
+}
+
 function parse<T>(parser: Parser<T>, input: unknown): T {
+  let args: T
   try {
-    return typeof parser === 'function' ? parser(input) : parser.parse(input)
+    args = typeof parser === 'function' ? parser(input) : parser.parse(input)
   } catch {
     throw new PublicError('invalid_args', 'Invalid arguments')
   }
+  return synchronous(args)
 }
 
 function lookup<T>(registry: Record<string, T>, name: string): T {
@@ -89,7 +101,7 @@ async function readCall(request: Request): Promise<Call> {
   throw new PublicError('invalid_request', 'Expected a name and arguments')
 }
 
-export function defineApp<Q extends Record<string, Query>, M extends Record<string, Mutation>>(
+export function defineApp<Q extends Queries, M extends Mutations>(
   options: Options<Q, M>,
 ): Application<Contract<Q, M>> {
   const { db } = options
@@ -105,7 +117,7 @@ export function defineApp<Q extends Record<string, Query>, M extends Record<stri
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
-    const operation = lookup<Query>(options.queries, name)
+    const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
     const snapshot = db.snapshot()
     const readSets: ReadSet[] = []
@@ -117,11 +129,7 @@ export function defineApp<Q extends Record<string, Query>, M extends Record<stri
           return result.rows
         },
       }
-      const data = operation.handler({ db: reader, request }, args)
-      if (data instanceof Promise) {
-        data.catch(() => {})
-        throw new TypeError('Query handlers must be synchronous')
-      }
+      const data = synchronous(operation.handler({ db: reader, request }, args))
       return { data, version: snapshot.version, readSets }
     } finally {
       snapshot.close()
@@ -140,7 +148,7 @@ export function defineApp<Q extends Record<string, Query>, M extends Record<stri
         const { data, version } = evaluate(name, args, request)
         return new Response(encode({ data, version }), { headers })
       }
-      const operation = lookup<Mutation>(options.mutations, name)
+      const operation = lookup(options.mutations, name)
       const input = parse(operation.args, args)
       // Serialization is part of the transaction. A bad result must roll back.
       const { value, version } = await db.write(async tx =>

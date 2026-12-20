@@ -50,5 +50,13 @@ const bad: string = await client.mutate('post', { room: 1, body: 'hi' })
 defineApp({ db, queries: { post }, mutations: {} })
 // @ts-expect-error shared result signature excludes strings
 const wrong: Handlers<Chat>['queries']['recent'] = query({ args: room, handler: () => 'wrong' })
+const needsBody = query({ args: postArgs, handler: () => [] as Message[] })
+// @ts-expect-error the client calling recent only promises to send a room
+const incompatible: Handlers<Chat>['queries']['recent'] = needsBody
+const stricter = mutation({ args: () => ({ room: 1, body: 'hi', userId: 1 }), handler: () => 1 })
+// @ts-expect-error the shared mutation contract has no required userId
+const incompatibleMutation: Handlers<Chat>['mutations']['post'] = stricter
+// @ts-expect-error argument validation must finish before the handler starts
+mutation({ args: async () => 1, handler: () => 1 })
 // @ts-expect-error queries have a synchronous snapshot
 query({ args: room, handler: async () => 1 })

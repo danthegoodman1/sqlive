@@ -54,6 +54,13 @@ function setup(t, settings = {}) {
       }),
     },
     mutations: {
+      badParser: mutation({
+        args: async () => { throw new Error('rejected parser') },
+        handler({ tx }) {
+          tx.exec('DELETE FROM messages')
+          return null
+        },
+      }),
       edit: mutation({
         args(value) {
           const { room: id } = room.parse(value)
@@ -117,11 +124,11 @@ test('only registered operations are public and the host retains its own routes'
   assert.equal((await app.fetch(new Request('http://example.org/_sqlive/mutate', { method: 'POST', body: '{}' }))).status, 415)
 })
 
-test('a thrown or non-JSON mutation result rolls back without exposing details', async t => {
+test('invalid parsers, thrown errors and non-JSON results never commit or expose details', async t => {
   const { app, db, errors } = setup(t)
   const before = db.version
-  for (const args of [true, false]) {
-    const response = await http(app, 'mutate', { name: 'fail', args })
+  for (const [name, args] of [['fail', true], ['fail', false], ['badParser', null]]) {
+    const response = await http(app, 'mutate', { name, args })
     assert.equal(response.status, 500)
     assert.deepEqual(await response.json(), { error: { code: 'internal', message: 'Operation failed' } })
     assert.equal(db.version, before)
@@ -129,6 +136,7 @@ test('a thrown or non-JSON mutation result rolls back without exposing details',
   }
   assert.match(errors[0].message, /secret/)
   assert.ok(errors[1] instanceof TypeError)
+  assert.match(errors[2].message, /synchronous/)
 })
 
 test('equal outputs replace dependencies and follow the newly selected row', async t => {
