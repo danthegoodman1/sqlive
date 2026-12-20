@@ -1,7 +1,7 @@
 //! SqLive's benchmarks: write throughput, query latency, the read-set
 //! index, and memory per subscription and per retained event.
 //!
-//!     cargo run --release -p sqlive-bench [writes|queries|index|ranges|memory]
+//!     cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
 //!
 //! With no argument, every benchmark runs. Databases live in
 //! `target/bench`, on disk, since every commit waits for fsync;
@@ -11,6 +11,7 @@ mod index;
 mod memory;
 mod queries;
 mod ranges;
+mod scaling;
 mod writes;
 
 use sqlive::rusqlite::Transaction;
@@ -148,6 +149,9 @@ fn main() -> sqlive::Result<()> {
     }
     if runs("ranges") {
         ranges::run()?;
+    }
+    if runs("scaling") {
+        scaling::run()?;
     }
     if which.is_none() {
         // The memory benchmark counts every allocation, so it runs alone.

@@ -2,7 +2,7 @@
 // two compare directly: write throughput, query latency, and the read-set
 // index.
 //
-//     npm run bench [-- writes|queries|index]
+//     npm run bench [-- writes|queries|index|scaling]
 //
 // Databases live in target/bench at the repository root, on disk, since
 // every commit waits for fsync; `SQLIVE_BENCH_DIR` moves them. Run with
@@ -270,6 +270,49 @@ async function index() {
   db.close()
 }
 
+// Include the write and all ten re-queries and replacements in each timing.
+function scaling() {
+  const rooms = 10_000
+  const subscribers = 100_000
+  const commits = 256
+  const dir = freshDir('scaling')
+  console.log('\n## Scaling with 100,000 subscriptions across 10,000 rooms\n')
+  console.log('| Predicate order | Build ms | Write, match and refresh µs/commit |')
+  console.log('| --- | ---: | ---: |')
+  for (const [order, predicate] of [['Tenant first', 'tenant=?1 AND room=?2'], ['Room first', 'room=?2 AND tenant=?1']]) {
+    const db = new LiveDb(join(dir, order + '.db'))
+    db.writeSync((tx) => tx.exec('CREATE TABLE m(tenant INTEGER, room INTEGER, body TEXT); CREATE INDEX rooms ON m(tenant,room)'))
+    const sql = 'SELECT body FROM m WHERE ' + predicate + ' ORDER BY rowid'
+    const index = new ReadSetIndex()
+    const start = now()
+    const initial = db.snapshot()
+    for (let id = 0; id < subscribers; id++) {
+      index.insert(id, initial.query(sql, [42, id % rooms]).readSet)
+    }
+    initial.close()
+    const build = seconds(start)
+    const stream = db.changes()
+    const refresh = (i) => {
+      const room = (i * 7919) % rooms
+      db.writeSync((tx) => tx.run('INSERT INTO m VALUES(42, ?1, ?2)', [room, BODY]))
+      const hits = index.affected(stream.tryNext())
+      if (hits.length !== subscribers / rooms) throw new Error('missing subscriptions')
+      for (const [k, id] of hits.entries()) {
+        if (id !== room + k * rooms) throw new Error('wrong subscription')
+        const result = db.query(sql, [42, id % rooms])
+        if (result.rows.length !== 1 || result.rows[0].body !== BODY) throw new Error('wrong result')
+        index.insert(id, result.readSet)
+      }
+    }
+    for (let i = 0; i < 64; i++) refresh(i)
+    const timed = now()
+    for (let i = 64; i < 64 + commits; i++) refresh(i)
+    console.log(`| ${order} | ${(build * 1000).toFixed(1)} | ${micros(seconds(timed), commits)} |`)
+    db.close()
+  }
+}
+
 if (runs('writes')) await writes()
 if (runs('queries')) await queries()
 if (runs('index')) await index()
+if (runs('scaling')) scaling()

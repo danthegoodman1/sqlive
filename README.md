@@ -414,7 +414,7 @@ Measured on an Intel Core Ultra 9 285 (24 cores) with a Micron 2 TB NVMe drive
 live on the drive unless noted, since every commit waits for fsync.
 
 ```console
-cargo run --release -p sqlive-bench [writes|queries|index|ranges|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
 cargo build --release -p chat-example
 target/release/chat-load [ROOMS] [VIEWERS] [POSTS_PER_SECOND] [SECONDS]
 ```
@@ -535,9 +535,51 @@ ten of its room, so the cost per change stays level:
 | 1,000 | 8,167 | 8.2 | 10,000 |
 | 5,000 | 41,015 | 8.2 | 50,000 |
 
-A change reaches a read set through an equality or a bound on one of the table's
-columns. A read set with neither, such as a full scan, is reached by every change to
-its table, and is checked against them until one affects it.
+A change reaches a read set through one or more equalities or a range. A full
+scan checks the changes to its table until one affects it.
+
+### Compound filters and large updates
+
+For `WHERE tenant = ?1 AND room = ?2`, the index uses both values. A write
+to one room can skip other rooms in the same tenant. The index checks the
+full filter for each candidate, respecting each comparison's collation. Missing
+columns, lossy text and large values in later columns can widen the lookup.
+An `IN` list can supply the initial keys. The index avoids multiplying
+registrations across lists.
+
+The Rust `scaling` benchmark puts 100,000 subscriptions in one tenant with
+10,000 rooms and checks exactly which subscriptions match each insert.
+It also measures batches of changes that reach the same subscribers. When
+subscribers read the same columns, the index can share the work of checking
+which columns changed. Times are medians of three release runs on tmpfs,
+pinned to one core. Both versions ran the same benchmark.
+
+| Workload | At `e388028` (µs) | Now (µs) |
+| --- | ---: | ---: |
+| Match 10 subscriptions, tenant first | 2,125 | 0.442 |
+| Match 10 subscriptions, room first | 0.414 | 0.376 |
+| Match 972 inserts to 10,000 subscribers | 17,787 | 154.4 |
+| Match 1,100 updates to an unwatched column for 10,000 subscribers | 485,971 | 81.4 |
+| Check one update against 512 watched columns | 518.1 | 2.575 |
+| Run a new SQL text with 500 tables in the schema | 85.9 | 4.797 |
+| Run a cached query with 2,000 named parameters | 15,597 | 182.9 |
+
+The Node `scaling` benchmark includes a full commit, finding the ten affected
+keys, running those ten queries and replacing their read sets. Each run
+measures 256 commits after 64 warmups, with WAL and `synchronous = FULL`.
+The table gives the median of three runs. Waiting for the commit accounts
+for most of the remaining time on the NVMe drive.
+
+| Storage and predicate order | At `e388028` (µs/commit) | Now (µs/commit) |
+| --- | ---: | ---: |
+| NVMe, tenant first | 11,667.9 | 4,365.9 |
+| NVMe, room first | 4,383.1 | 4,378.4 |
+| tmpfs, tenant first | 6,290.6 | 61.7 |
+| tmpfs, room first | 61.6 | 59.6 |
+
+In a separate Rust heap measurement, the index and read sets used 235 bytes
+per subscription for both predicate orders. At `e388028` they used 232 bytes
+with tenant first and 237 bytes with room first.
 
 ### Time windows
 
@@ -718,12 +760,12 @@ so browsers reconnect at once, and then exits.
 cargo test --workspace
 cargo run --release -p sqlive-sim [-- SEED] [--seeds N]
 scripts/mutants
-cargo run --release -p sqlive-bench [writes|queries|index|ranges|memory]
+cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory]
 
 cd crates/node
 npm ci && npm run build
 npm test
-npm run bench [-- writes|queries|index]
+npm run bench [-- writes|queries|index|scaling]
 ```
 
 The simulator runs SQLite on a deterministic in-memory VFS with injected faults and
