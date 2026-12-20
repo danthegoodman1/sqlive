@@ -865,6 +865,19 @@ MUTANTS = [
         [("packages/example/cache/gateway.ts", "host.feed.since(saved.version)", "host.feed.since(host.feed.version)")],
     ),
     (
+        "confidential catalog misses moves out of a room",
+        [("packages/example/confidential/catalog.ts", "[change.old, change.new]", "[change.new]")],
+    ),
+    (
+        "confidential catalog ignores the LIMIT window",
+        [("packages/example/confidential/catalog.ts",
+          "return rows.filter(row => ReadSet.deserialize(row.dependencies).intersects(event))", "return rows")],
+    ),
+    (
+        "confidential gateway refreshes idle queries",
+        [("packages/example/confidential/gateway.ts", "return ids.filter(id => listeners.has(id))", "return ids")],
+    ),
+    (
         "SDK clients require parsed query arguments",
         [("packages/server/src/operations.ts", "Query<infer I, infer O, any> ? Operation<I, O>",
           "Query<any, infer O, infer Parsed> ? Operation<Parsed, O>")],

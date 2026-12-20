@@ -695,3 +695,11 @@ Status ledger:
 | Complete | Benchmark | A million distinct user IDs | The Rust and Node `restored` benchmarks check that a write matches exactly one subscription. Rust heap per entry fell from 471 bytes at `c1d0ccd` to 144 bytes. |
 | Complete | Work | Reduce SDK and gateway subscription overhead | SDK tests vary the number of reads per evaluation. Gateway tests cover shared listeners, disconnects during refresh and bounded retention of one-off reads. |
 | Complete | Example | Key snapshots by SQL and arguments | File and MinIO checks verify the object path. Tests cover changes to SQL, argument types, defaults and presigned paths. |
+
+## Confidential chat
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Example | [Tenant-side matching](packages/example/confidential/README.md) | The SQLite worker persists read sets, matches a commit, asks which affected IDs have listeners and refreshes them before exiting. The client receives the update in three total worker starts. |
+| Complete | Test | Private subscriptions and recovery | Two real sockets share a refresh. Tests reject corrupt and misdirected ciphertext and recover after a lost publication. Seeded writes compare persisted candidates with every read set and fresh SQL. The SDK suite caught planted bugs in room moves, window matching and idle refreshes. |
+| Complete | Benchmark | Private SQLite catalog and gateway index | `bench:confidential` compares both paths at 10,000, 100,000 and 1,000,000 registrations on NVMe. The million-query catalog used 141.42 MB. The median reopen, match and close took 85.41 µs with warm filesystem caches. |

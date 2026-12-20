@@ -1,17 +1,18 @@
-# Two ways to run the same chat app
+# Three ways to run the same chat app
 
-These are **two independent demos**. Each starts its own server and client,
+These are **three independent demos**. Each starts its own server and client,
 uses a fresh temporary SQLite database, and cleans up when it exits. Run
-either one first.
+any one on its own.
 
 | Demo | Entry point | What stays online between requests |
 | --- | --- | --- |
 | [Live chat](#live-chat) | [`main.ts`](main.ts) | One process holds SQLite and the WebSocket connections. |
 | [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | A gateway holds WebSockets. A hypervisor starts SQLite on demand and publishes changes in the background. |
+| [Confidential chat](confidential/README.md) | [`confidential/main.ts`](confidential/main.ts) | A gateway holds sockets and ciphertext. The tenant's SQLite worker keeps a private, persistent index and matches changes when it wakes. |
 
-Both use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
-the shared TypeScript types. Inside `cache/`, the import `../app.js` points
-to the compiled version of that file. Each demo has its own `main.ts`.
+All three use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
+the shared TypeScript types. The import `../app.js` points to the compiled
+version of that file. Each demo has its own `main.ts`.
 
 ## Setup
 
@@ -90,3 +91,15 @@ Watch `wakes` stay at 1 when the client subscribes. See the
 [cached chat sequence diagram](cache/README.md#request-sequence) for the
 four worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
 replace the temporary file store.
+
+## Confidential chat
+
+Use Node.js 22.13 or newer for the built-in SQLite module.
+
+```sh
+npm --prefix packages run example:confidential
+```
+
+Watch the client decrypt the update after three worker starts. See the
+[request sequence and benchmarks](confidential/README.md) for how the
+worker checks saved read sets without sharing row changes with the gateway.

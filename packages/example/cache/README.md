@@ -4,8 +4,8 @@ A browser can read room 7 and subscribe while its SQLite worker is stopped.
 **A successful post confirms the SQLite commit.** The HTTP response can
 return while the change notification and snapshot upload are still pending.
 
-This is a separate demo from [live chat](../README.md#live-chat). Both use
-the [same typed chat app](../app.ts). The [entry point](main.ts) connects
+This is one of [three independent demos](../README.md) of the
+[same typed chat app](../app.ts). The [entry point](main.ts) connects
 four components.
 
 | Component | Responsibility |

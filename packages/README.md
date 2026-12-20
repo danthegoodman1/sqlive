@@ -24,7 +24,7 @@ npm test
 
 The tests run [live chat](example/README.md#live-chat), strict TypeScript
 checks, HTTP and WebSocket integration tests and seeded subscription tests.
-See [both chat demos](example/README.md) to run either example on its own.
+See [three ways to run chat](example/README.md) to try each example on its own.
 
 ## Cached chat with SQLite offline
 
@@ -40,6 +40,18 @@ npm run example:cache
 
 See [Scaling WebSocket gateways](../docs/gateways.md) for a design with
 one SQLite writer and independent subscription indexes across processes.
+
+## Confidential chat
+
+The [third demo](example/confidential/README.md) keeps the read sets,
+commit events and plaintext inside the tenant worker and authorized client.
+The gateway routes encrypted snapshots by opaque ID. Use Node.js 22.13 or
+newer. Run from `packages/` after setup.
+
+```sh
+npm run example:confidential
+npm run bench:confidential -- 10000
+```
 
 ## Infer a client from Zod schemas and server handlers
 
