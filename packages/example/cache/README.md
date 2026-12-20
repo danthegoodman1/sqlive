@@ -29,6 +29,61 @@ room 7 again. The counters are cumulative.
 initial rows from storage after the first worker exits. The final read returns
 the same `Hello SqLive` message delivered over the WebSocket.
 
+## Request sequence
+
+Each bar on the SQLite worker line represents one short-lived process.
+The gateway accepts the subscription after the first worker exits and keeps
+the WebSocket open through both writes.
+
+```mermaid
+sequenceDiagram
+    accTitle: Cached chat with three SQLite worker starts
+    accDescr: A cold read and two writes each start a worker. Subscribing and reading the final result use storage only. The room 7 post triggers a refresh and a WebSocket update.
+    participant C as Chat client
+    participant G as Gateway
+    participant S as File or S3
+    participant W as SQLite worker
+
+    C->>G: HTTP query for room 7
+    G->>S: Load snapshot
+    S-->>G: Cache miss
+    G->>+W: Query room 7
+    W-->>-G: Rows and read sets
+    G->>S: Save snapshot
+    G-->>C: Empty list
+
+    C->>G: Subscribe over WebSocket
+    Note over W: Offline
+    G->>S: Load snapshot
+    S-->>G: Cached snapshot
+    G-->>C: Initial rows over WebSocket
+
+    C->>G: HTTP post to room 8
+    G->>S: Load snapshot
+    S-->>G: Rows and read sets
+    G->>+W: Commit and check read sets
+    W-->>-G: Room 7 unaffected
+    G->>S: Save new version, same rows
+    G-->>C: HTTP response
+
+    C->>G: HTTP post to room 7
+    G->>S: Load snapshot
+    S-->>G: Rows and read sets
+    G->>+W: Commit and check read sets
+    Note over W: Rerun room 7 query
+    W-->>-G: Updated rows and read sets
+    G->>S: Save updated snapshot
+    S-->>G: Saved
+    G-->>C: Hello SqLive over WebSocket
+    G-->>C: HTTP response
+
+    C->>G: HTTP query for room 7
+    Note over W: Offline
+    G->>S: Load snapshot
+    S-->>G: Cached snapshot
+    G-->>C: Hello SqLive
+```
+
 ## How the cache stays current
 
 The worker returns the query result and its serialized read sets to the gateway.

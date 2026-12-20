@@ -39,12 +39,54 @@ Before []
 Received Hello SqLive
 ```
 
+### Request sequence
+
+The server keeps SQLite open for the entire demo. Subscribing runs a fresh
+query so the server can track which changes affect room 7.
+
+```mermaid
+sequenceDiagram
+    accTitle: Live chat with one open database
+    accDescr: The client reads room 7, subscribes and posts a message. The server matches the commit to the subscription, reruns the query and sends the updated rows over the WebSocket.
+    participant C as Chat client
+    participant S as SqLive server
+    participant D as LiveDb (SQLite)
+
+    S->>+D: Open chat.db
+    C->>S: HTTP query for room 7
+    S->>D: Read recent messages
+    D-->>S: Rows and read set
+    S-->>C: Empty list
+
+    C->>S: Subscribe to room 7 over WebSocket
+    S->>D: Read a fresh snapshot
+    D-->>S: Rows, version and read set
+    Note over S: Index the read set
+    S-->>C: Initial snapshot over WebSocket
+
+    C->>S: HTTP post to room 7
+    S->>D: Insert Hello SqLive and commit
+    par Confirm the write
+        S-->>C: HTTP response
+    and Refresh the subscription
+        D-->>S: Commit event
+        Note over S: Room 7 matches
+        S->>D: Rerun the query
+        D-->>S: Updated rows and read set
+        S-->>C: Hello SqLive over WebSocket
+    end
+    C->>S: Close WebSocket
+    S->>D: Close chat.db
+    deactivate D
+```
+
 ## Cached chat
 
 ```sh
 npm --prefix packages run example:cache
 ```
 
-Watch `wakes` stay at 1 when the client subscribes. The
-[cached chat walkthrough](cache/README.md) explains the counters, the
-temporary file store and the optional S3 setup.
+Watch `wakes` stay at 1 when the client subscribes. See the
+[cached chat sequence diagram](cache/README.md#request-sequence) for the
+three worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
+replace the temporary file store.
