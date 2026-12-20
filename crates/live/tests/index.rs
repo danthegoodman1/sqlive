@@ -272,10 +272,16 @@ fn intervals_handle_overlapping_inverted_lossy_and_missing_columns() {
         "SELECT * FROM r WHERE a BETWEEN 1 AND 10",
         "SELECT * FROM r WHERE a >= 5 AND a <= 15",
         "SELECT * FROM r WHERE a > 5 AND a < 10",
+        "SELECT * FROM r WHERE a < 10 AND a >= 5",
+        // A bound on a different column or collation cannot close the range.
+        "SELECT * FROM r WHERE a >= 5 AND v < 6",
+        "SELECT * FROM r WHERE b >= 'b' AND b COLLATE BINARY < 'b'",
         // Disjoint high interval.
         "SELECT * FROM r WHERE a BETWEEN 20 AND 30",
         // Inverted interval: matches no normal row, but lossy/missing still matches.
         "SELECT * FROM r WHERE a BETWEEN 15 AND 5",
+        "SELECT * FROM r WHERE b > 'z' AND b < 'a'",
+        "SELECT * FROM r WHERE v < 5 AND v >= 15",
         // Text interval under NOCASE.
         "SELECT * FROM r WHERE b BETWEEN 'b' AND 'f'",
         // Virtual column interval (column omitted from RowChange).
@@ -336,7 +342,7 @@ fn intervals_handle_overlapping_inverted_lossy_and_missing_columns() {
     }
 
     // Remove half the intervals and verify the remaining ones still match.
-    for key in [0u32, 2, 4, 6] {
+    for key in (0..queries.len() as u32).step_by(2) {
         assert!(index.remove(&key).is_some());
         brute.remove(&key);
     }

@@ -1,10 +1,60 @@
 //! Scripted runs of situations a random seed reaches only by chance.
 
-use sqlive::{Error, LiveDb, Options};
+use sqlive::{Error, LiveDb, Options, ReadSetIndex};
 use sqlive_sim::vfs::{FaultConfig, SimVfs};
 
 fn options(vfs: &SimVfs) -> Options {
     Options::default().with_vfs(Some(vfs.name().to_owned()))
+}
+
+#[test]
+fn indexed_windows_follow_rows_across_shared_endpoints() -> sqlive::Result<()> {
+    let vfs = SimVfs::new(19, FaultConfig::none());
+    let db = LiveDb::open_with("windows.db", options(&vfs))?;
+    db.write(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE events (ts INTEGER);
+             INSERT INTO events VALUES (10), (15), (20), (25);",
+        )
+    })?;
+    let queries = [
+        "SELECT ts FROM events WHERE ts >= 10 AND ts < 20 ORDER BY ts",
+        "SELECT ts FROM events WHERE ts < 30 AND ts >= 20 ORDER BY ts",
+        "SELECT ts FROM events WHERE ts >= 10 AND ts <= 20 ORDER BY ts",
+        "SELECT ts FROM events WHERE ts >= 10 ORDER BY ts LIMIT 2",
+        "SELECT ts FROM events WHERE ts <= 20 ORDER BY ts DESC NULLS FIRST LIMIT 2",
+    ];
+    let query = |sql: &str| db.query(sql, (), |row| row.get::<_, i64>(0));
+    let mut index = ReadSetIndex::new();
+    let mut held = Vec::new();
+    for (key, sql) in queries.iter().enumerate() {
+        let result = query(sql)?;
+        index.insert(key, result.read_set);
+        held.push(result.rows);
+    }
+    let mut changes = db.changes();
+    for write in [
+        "UPDATE events SET ts = 20 WHERE ts = 15",
+        "INSERT INTO events VALUES (10), (19), (30), (NULL)",
+        "DELETE FROM events WHERE ts = 20",
+        "UPDATE events SET ts = ts + 10",
+    ] {
+        db.write(|tx| tx.execute_batch(write))?;
+        let event = changes.try_next().unwrap()?;
+        let affected: Vec<_> = index.affected(&event).collect();
+        for (key, sql) in queries.iter().enumerate() {
+            let fresh = query(sql)?;
+            let hit = affected.contains(&key);
+            assert_eq!(hit, index.get(&key).unwrap().intersects(&event), "{sql}");
+            if hit {
+                index.insert(key, fresh.read_set);
+                held[key] = fresh.rows;
+            } else {
+                assert_eq!(held[key], fresh.rows, "{sql} after {write}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
