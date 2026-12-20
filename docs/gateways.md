@@ -2,13 +2,18 @@
 
 Keep one SQLite writer per database. Let any gateway accept a WebSocket.
 Each gateway holds the rows, read sets and sockets for its active queries.
-The writer can sleep while gateways serve cached results.
+The writer can sleep while gateways serve cached results. **A mutation
+returns after its SQLite commit.** Ordered publication and snapshot
+refreshes run independently of the HTTP response.
 
 SqLive supplies the [read sets and commit events](../README.md#send-commits-to-independent-gateways).
 As in [cached chat](../packages/example/cache/README.md), the hypervisor
 starts the SQLite worker and owns snapshot uploads. With multiple gateways,
 give each gateway read access to the private snapshot store and a subscription
 to ordered commit notifications. Only the hypervisor needs write access.
+It can start without downloading snapshots or knowing which queries are
+active. The demo uses an [in-process topic](../packages/example/cache/fanout.ts)
+and [tests two independent gateway indexes](../packages/test/cache.test.mjs).
 
 ## Subscribe while the writer sleeps
 
@@ -51,29 +56,40 @@ Serialize the final handoff with processing the next commit. On a cache
 miss, an intersecting commit or unavailable replay, request a snapshot
 checked through at least the required version.
 
-## Fan out each commit
+## Acknowledge the mutation and fan out the commit
 
-The worker opens `db.changes()` before taking writes and returns
-`event.serialize()` to the hypervisor for publication. Fan out **every
-version**, including empty commits. Route by tenant, database and
-generation. Every interested gateway needs its own copy in version order.
+Record pending work durably before starting the mutation. The worker opens
+`db.changes()` before taking writes and returns the committed result and
+`event.serialize()` to the hypervisor. Return the result immediately and
+publish **every version**, including empty commits, in the background.
+Route by tenant, database and generation. Every interested gateway needs
+its own copy in version order.
 Consumers competing for one queue would split the updates between gateways.
 Different databases can progress independently.
 
 ```mermaid
 sequenceDiagram
     accTitle: Only the gateway watching room 7 needs new rows
-    accDescr: The hypervisor publishes commit 42 to both gateways. Gateway B skips it. Gateway A requests a refresh and gets the new rows after the hypervisor saves the snapshot.
+    accDescr: Gateway A can acknowledge the commit while publication is pending. Both gateways receive the event, only A needs new rows, and snapshot upload runs independently.
+    participant C as Client
     participant A as Gateway A, room 7
     participant H as Hypervisor
     participant W as SQLite worker
     participant F as Ordered fanout
     participant B as Gateway B, room 8
     participant S as Snapshot store
-    A->>H: Post to room 7
+    C->>A: Post to room 7
+    A->>H: Forward post
+    H->>H: Record pending work
     H->>W: Run mutation
-    W-->>H: Serialized commit 42
-    H->>F: Publish commit 42
+    W-->>H: Result and commit 42
+    par Confirm the write
+        H-->>A: Committed at 42
+        A-->>C: HTTP success
+    and Publish in version order
+        H-)F: Commit 42
+        F-->>H: Accepted
+    end
     par Each gateway checks its own index
         F-->>B: Commit 42
         B->>B: No matches, advance to 42
@@ -84,23 +100,35 @@ sequenceDiagram
     A->>H: Refresh room 7 through 42
     H->>W: Evaluate room 7 once
     W-->>H: Rows, read sets and version
-    H->>S: PUT snapshot
-    S-->>H: Saved
-    H-->>A: Updated snapshot
-    A->>A: Replace read sets and push public rows
+    par Deliver the refresh
+        H-->>A: Updated snapshot
+        A->>A: Replace read sets
+        A-->>C: WebSocket update
+    and Persist the cache
+        H-)S: PUT snapshot
+    end
 ```
 
 A match means the result *might* have changed. If a snapshot covering
 version 42 is already published, use it. Otherwise the hypervisor can combine
 concurrent refresh requests for the same key. The worker uses
 `app.evaluate(name, args, request)` to get rows, version and read sets together.
-The hypervisor saves the snapshot and returns it directly to waiting gateways
-to avoid a second trip to storage.
+Return the snapshot directly to waiting gateways and upload it independently.
+Serialize PUTs for the same key or use conditional writes to prevent older
+uploads from replacing newer versions.
+
+The HTTP response and WebSocket update can arrive in either order. An
+optimistic UI can show a pending message until the subscription includes
+it. For reconciliation across retries, include a client-generated mutation
+ID in the write and the returned rows. A successful response confirms the
+write, while an immediate cached read can still return the earlier result.
 
 ## Match events locally
 
-For the chat query with its default limit, one SQL read produces one read set
-per room. The gateway below handles one authorized scope in one database.
+The [demo gateway](../packages/example/cache/gateway.ts) keeps a separate
+entry per validated query. For the chat query with its default limit, one
+SQL read produces one read set per room. The simplified loop below handles
+one authorized scope in one database.
 Call `install` after catching up a subscription. Serialize installs, removals
 and calls to `apply` for the database. The caller supplies snapshot loading
 and delivery to local sockets. Set `through` to the last version checked,
@@ -155,11 +183,17 @@ old and new values from every table touched by a transaction.
   last checked version. If replay is unavailable, buffer new events and
   refresh every active query for that database before resuming.
 - **Crash after commit.** SqLive's change log is in memory. A lost final
-  notification leaves no later gap to detect. Record pending work durably
-  before the write, retry with an idempotency key and clear the work only
-  after durable publication. On recovery compare SQLite's version with the
-  last published version. If events are gone, publish a reset through the
-  current version so gateways refresh and cold readers reject older pages.
+  notification leaves no later gap to detect. Keep a durable pending marker
+  until the broker accepts every outstanding commit. Schedule recovery even
+  if there is no further traffic. Compare SQLite's version with the last
+  published version. Replay available events or publish a reset through
+  the current version. The demo's [local checkpoint](../packages/example/cache/hypervisor.ts)
+  lets a restarted process establish that version with one SQLite wake.
+- **Background failure.** Retry publication with the same database generation
+  and version. Retrying the mutation SQL could duplicate a successful write.
+  If a request itself has an unknown outcome, deduplicate by mutation ID
+  inside its transaction. A lost PUT is recoverable from SQLite because
+  each gateway checks a snapshot against the stream before using it.
 - **Gateway restart.** Clients reconnect to any gateway. Rebuild its local
   index from snapshots and replay. Keep each page's last checked version
   separate from its read set's original query version.

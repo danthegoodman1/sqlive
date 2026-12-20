@@ -1,131 +1,137 @@
 # Cached chat with SQLite offline
 
-This demo keeps a WebSocket open while the SQLite worker is stopped. It
-runs independently of [live chat](../README.md#live-chat). The `../app.js`
-import in [`worker.ts`](worker.ts) loads the [shared chat app](../app.ts).
-The [entry point](main.ts) wires together three roles.
+A browser can read room 7 and subscribe while its SQLite worker is stopped.
+**A successful post confirms the SQLite commit.** The HTTP response can
+return while the change notification and snapshot upload are still pending.
+
+This is a separate demo from [live chat](../README.md#live-chat). Both use
+the [same typed chat app](../app.ts). The [entry point](main.ts) connects
+four components.
 
 | Component | Responsibility |
 | --- | --- |
-| [Gateway](gateway.ts) | Holds WebSockets, serves cached rows from memory and forwards misses and mutations. |
-| [Hypervisor](hypervisor.ts) | Starts the worker, saves its snapshot to a file or S3 and releases the result to the gateway after the PUT succeeds. |
-| [SQLite worker](worker.ts) | Runs the application, checks read sets and returns an updated snapshot before exiting. |
+| [Gateway](gateway.ts) | Owns sockets and a local read-set index. Loads one snapshot on a cache miss and requests refreshes for matching subscriptions. |
+| [Hypervisor](hypervisor.ts) | Starts SQLite workers, returns mutation results and runs two background queues for commit publication and snapshot uploads. |
+| [SQLite worker](worker.ts) | Opens the database for one query or mutation and exits. It receives no storage URLs. |
+| [Ordered fanout](fanout.ts) | Delivers every commit to each gateway and keeps the last 64 notices for replay. |
 
-The gateway and hypervisor share one Node.js process for this demo. Only
-the hypervisor receives the object store. The worker runs in a child
-process without the presigned URLs.
+The gateway, hypervisor and fanout run in one Node.js process here. The
+[tests](../../test/cache.test.mjs) also run two independent gateways with
+different subscriptions against the same writer.
 
 ## Run it
 
-After the [one-time setup](../README.md#setup), run the following from the
-repository root. The default store uses a temporary file and needs no credentials.
+After [setup](../README.md#setup), run this from the repository root.
+The default store uses temporary files and needs no credentials.
 
 ```sh
 npm --prefix packages run example:cache
 ```
 
-The [client](main.ts) reads room 7, subscribes, posts to two rooms and reads
-room 7 again. The counters are cumulative.
+Watch the counters. `wakes` counts worker starts, `evaluations` counts SQL
+query evaluations and `hits` counts results served from memory or storage.
 
-| Step | Worker starts (`wakes`) | Reads from cache (`hits`) | Query runs (`evaluations`) |
+| Step | Wakes | Evaluations | Hits |
 | --- | ---: | ---: | ---: |
-| First read of room 7 | 1 | 0 | 1 |
+| First read of room 7 | 1 | 1 | 0 |
 | Subscribe to room 7 | 1 | 1 | 1 |
 | Post to room 8 | 2 | 1 | 1 |
-| Post to room 7 | 3 | 1 | 2 |
-| Read room 7 again | 3 | 2 | 2 |
+| Post to room 7 and receive its WebSocket update | 4 | 2 | 1 |
+| Read room 7 again | 4 | 2 | 2 |
 
-**Subscribing leaves `wakes` at 1.** The hypervisor loads the snapshot
-once at startup and shares the last successful upload with the gateway in memory.
-Subscriptions, both posts and the final read need no further GETs. The final
-read returns the same `Hello SqLive` message delivered over the WebSocket.
+The room 7 post uses two short-lived workers. One commits the write. The
+other runs only after a gateway sees a matching subscription. Concurrent
+refreshes of the same query share one evaluation.
 
 ## Request sequence
 
-Each bar on the SQLite worker line represents one short-lived process.
-The gateway accepts the subscription after the first worker exits and keeps
-the WebSocket open through both writes.
+There are no snapshot GETs at boot or on either post. The gateway makes
+one GET on the first read. Background arrows show work that the HTTP
+response does not wait for.
 
 ```mermaid
 sequenceDiagram
-    accTitle: Cached chat with three SQLite worker starts
-    accDescr: The hypervisor loads the cache once, starts a worker on a miss or write and saves each snapshot. The gateway serves subscribers from memory and sends updates after storage confirms the save.
+    accTitle: Cached reads and asynchronous publication
+    accDescr: The gateway loads room 7 on demand. Both posts return after commit. Only the room 7 event triggers a query and a WebSocket update. The hypervisor uploads snapshots in the background.
     participant C as Chat client
     participant G as Gateway
     participant H as Hypervisor
     participant W as SQLite worker
+    participant F as Fanout
     participant S as File or S3
 
-    H->>S: GET snapshot at startup
-    S-->>H: Empty on first run
-    C->>G: HTTP query for room 7
-    G->>H: Cache miss
-    H->>+W: Query room 7
-    W-->>-H: Rows and read sets
-    H->>S: PUT snapshot
-    S-->>H: Saved
-    H-->>G: Published snapshot
+    C->>G: Read room 7
+    G->>S: GET room 7
+    S-->>G: Miss
+    G->>H: Request room 7
+    H->>+W: Evaluate query
+    W-->>-H: Rows and read set
+    H-->>G: Snapshot
     G-->>C: Empty list
+    H-)S: PUT room 7
 
-    C->>G: Subscribe over WebSocket
+    C->>G: Subscribe to room 7
     Note over W: Offline
-    G-->>C: Initial rows from memory
+    G-->>C: Rows from memory
 
-    C->>G: HTTP post to room 8
+    C->>G: Post to room 8
     G->>H: Forward post
-    H->>+W: Commit and check read sets
-    W-->>-H: Room 7 unaffected
-    H->>S: PUT new version, same rows
-    S-->>H: Saved
-    H-->>G: No room updates
-    G-->>C: HTTP response
+    H->>+W: Commit
+    W-->>-H: Result and event
+    H-->>G: Committed
+    G-->>C: HTTP success
+    H-)F: Publish commit
+    F-->>G: Room 8 changed
+    G->>G: No match
 
-    C->>G: HTTP post to room 7
+    C->>G: Post to room 7
     G->>H: Forward post
-    H->>+W: Commit and check read sets
-    Note over W: Rerun room 7 query
-    W-->>-H: Updated rows and read sets
-    H->>S: PUT updated snapshot
-    S-->>H: Saved
-    H-->>G: Published snapshot
+    H->>+W: Commit
+    W-->>-H: Result and event
+    H-->>G: Committed
+    G-->>C: HTTP success
+    H-)F: Publish commit
+    F-->>G: Room 7 changed
+    G->>H: Refresh room 7
+    H->>+W: Evaluate query
+    W-->>-H: Rows and read set
+    H-->>G: Updated snapshot
     G-->>C: Hello SqLive over WebSocket
-    G-->>C: HTTP response
-
-    C->>G: HTTP query for room 7
-    Note over W: Offline
+    H-)S: PUT room 7
+    C->>G: Read room 7
     G-->>C: Hello SqLive from memory
 ```
 
-## How the cache stays current
+## Freshness and recovery
 
-Each read set describes which rows and columns could change a query result.
-On a write, the hypervisor passes the last saved snapshot to the worker.
-The worker checks its read sets against the commit. The room 8 post skips
-the room 7 query. The room 7 post reruns it. After the worker exits, the
-hypervisor uploads the snapshot and returns it directly to the gateway.
+Reads are eventually consistent. A read immediately after a post can still
+return the previous rows. An optimistic UI can keep the pending message
+visible until the subscription catches up. The demo waits for background
+work during shutdown with `app.drain()`.
 
-The [integration tests](../../test/cache.test.mjs) check that 100 subscribers
-share one startup GET, that a delayed upload holds back delivery and that
-a restart restores the saved rows and version while SQLite stays offline.
-If an upload fails, the hypervisor withholds cached rows until the next
-request catches up from SQLite.
+Each stored query has its own version and serialized read set. A new
+gateway checks commits since that version, including any that arrived
+during the GET. If the history has a gap or the result could have changed,
+the gateway requests a fresh evaluation. An inactive query can stay in
+storage until the next read.
+
+The hypervisor marks a small local checkpoint pending before a mutation.
+It clears the marker after ordered publication catches up. On an unclean
+restart, it checks SQLite's version once and starts a new feed there.
+This makes older snapshots miss safely even if the last commit never
+reached fanout. A failed PUT can leave an older object behind, which goes
+through the same validation. The demo retries publications in order and
+reports exhausted retries at shutdown.
 
 ## Use S3 or MinIO
 
-Set `SQLIVE_CACHE_GET_URL` and `SQLIVE_CACHE_PUT_URL` to presigned GET and PUT
-URLs for the same fresh, private object. Run the same command. The first GET
-must return 404. The [store](store.ts) leaves the remote object available
-for inspection after the demo deletes its temporary database. Use a new key
-for each run and keep the object private because read sets can contain query
-parameters.
+Set `SQLIVE_CACHE_GET_URL` and `SQLIVE_CACHE_PUT_URL` to presigned URLs
+for the same fresh private object and run the command above. This pair
+covers room 7 with the default limit. Room 8 has no subscribers and needs
+no snapshot. The first GET should return 404. Use a new key on each run
+because the demo creates a new database and leaves the remote object for
+inspection. Read sets can contain query parameters.
 
-## Scope
-
-This loopback demo serializes requests through one gateway and stores all
-public chat results in one JSON object keyed by the arguments to `recent`.
-The hypervisor remembers a failed upload in memory. Production use would also
-require tenant isolation, authorization and durable recovery if the hypervisor
-crashes between a commit and an upload.
-
-[Scaling WebSocket gateways](../../../docs/gateways.md) shows how multiple
-gateways can follow the same commits and refresh only their own subscriptions.
+See [Scaling WebSocket gateways](../../../docs/gateways.md) for the
+production design, including tenant isolation, durable delivery and
+recovery across separate processes.

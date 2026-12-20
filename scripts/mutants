@@ -842,13 +842,15 @@ MUTANTS = [
     ),
     (
         "cached chat refreshes unrelated rooms",
-        [("packages/example/cache/worker.ts", "cache.version !== before", "cache.version !== db.version")],
+        [("packages/example/cache/gateway.ts", "event ? index.affected(event) : pages.keys()", "pages.keys()")],
     ),
     (
-        "hypervisor publishes before storage confirms the upload",
-        [("packages/example/cache/hypervisor.ts",
-          "await store.put(JSON.stringify(result.cache))\n      cache = result.cache\n      needsRefresh = false",
-          "cache = result.cache\n      needsRefresh = false\n      await store.put(JSON.stringify(result.cache))")],
+        "mutation waits for publication",
+        [("packages/example/cache/hypervisor.ts", "return reply", "await events.drain(); return reply")],
+    ),
+    (
+        "gateway skips replay after a cold GET",
+        [("packages/example/cache/gateway.ts", "host.feed.since(saved.version)", "host.feed.since(host.feed.version)")],
     ),
     (
         "SDK clients require parsed query arguments",

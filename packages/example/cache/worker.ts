@@ -1,56 +1,50 @@
-// One invocation per cache miss or mutation. Only this process opens SQLite.
+// One invocation for a mutation, a query, or recovery. Only this process opens SQLite.
 import { existsSync, readFileSync } from 'node:fs'
-import { LiveDb, ReadSet } from '@danthegoodman/sqlive'
-import { paths, type Call, type Failure, type Result } from '@danthegoodman/sqlive-protocol'
-import { PublicError } from '@danthegoodman/sqlive-server'
-import { chat, type Message } from '../app.js'
+import { LiveDb } from '@danthegoodman/sqlive'
+import { paths, type Failure, type Result } from '@danthegoodman/sqlive-protocol'
+import { chat, type ChatApi, type Message } from '../app.js'
 
-type Page = { data: Message[], readSets: string[] }
-export type Cache = { version: number, pages: Record<string, Page> }
-export type WorkerReply = { cache: Cache, updated: string[], reply?: Result | Failure }
+export type Page = Result<Message[]> & { readSet: string }
+export type Mutation = { reply: Result | Failure, event?: string }
 
-const { cache, call }: { cache: Cache, call: Call } = JSON.parse(readFileSync(0, 'utf8'))
+type Job = { name: 'recent', args: ChatApi['queries']['recent']['args'] } | { name: 'post', args: unknown }
+const call: Job | null = JSON.parse(readFileSync(0, 'utf8'))
 const path = process.argv[2]!
 const fresh = !existsSync(path)
 const db = new LiveDb(path)
 if (fresh) db.writeSync(tx => tx.exec('CREATE TABLE messages (id INTEGER PRIMARY KEY, room INTEGER, body TEXT)'))
 const app = chat(db)
-const before = db.version
-const changes = db.changes()
-const result: WorkerReply = { cache, updated: [] }
-try {
-  const keys = new Set(Object.keys(cache.pages))
+
+async function run(): Promise<Page | Mutation | number> {
+  if (!call) return db.version
   if (call.name === 'recent') {
-    keys.add(JSON.stringify(call.args))
-  } else {
+    const { data, version, readSets } = app.evaluate('recent', call.args, new Request('http://localhost'))
+    // The chat handler issues exactly one SELECT.
+    return { data, version, readSet: readSets[0]!.serialize().toString('base64') }
+  }
+
+  const changes = db.changes()
+  try {
     const response = await app.fetch(new Request('http://localhost' + paths.mutate, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(call),
     }))
-    result.reply = await response.json()
+    const reply: Result | Failure = await response.json()
+    if ('error' in reply) return { reply }
+    // Lag after a successful commit calls for a reset through the committed version.
+    try {
+      return { reply, event: changes.tryNext()?.serialize().toString('base64') }
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ERR_SQLIVE_LAGGED') return { reply }
+      throw error
+    }
+  } finally {
+    changes.close()
   }
+}
 
-  // This app commits at most once per wake. The event log lives in memory,
-  // so refresh all pages if the last stored version missed a commit.
-  const event = changes.tryNext()
-  function needsQuery(page?: Page) {
-    if (!page || fresh || cache.version !== before) return true
-    if (!event) return db.version !== before
-    return page.readSets.some(bytes => ReadSet.deserialize(Buffer.from(bytes, 'base64')).intersects(event))
-  }
-
-  for (const key of keys) {
-    if (!needsQuery(cache.pages[key])) continue
-    const { data, readSets } = app.evaluate('recent', JSON.parse(key), new Request('http://localhost'))
-    cache.pages[key] = { data, readSets: readSets.map(set => set.serialize().toString('base64')) }
-    result.updated.push(key)
-  }
-  cache.version = db.version
-} catch (error) {
-  if (!(error instanceof PublicError)) throw error
-  result.reply = { error: { code: error.code, message: error.message } }
+try {
+  process.stdout.write(JSON.stringify(await run()))
 } finally {
-  changes.close()
   app.close()
   db.close()
 }
-process.stdout.write(JSON.stringify(result))

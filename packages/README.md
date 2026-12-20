@@ -29,9 +29,10 @@ See [both chat demos](example/README.md) to run either example on its own.
 ## Cached chat with SQLite offline
 
 The [second demo](example/cache/README.md) runs the same queries and mutations
-with a separate SQLite worker. A small hypervisor starts the worker and saves
-its snapshots to a temporary file or S3. The gateway serves subscribers from
-memory. After setup, run it from `packages/`.
+with a short-lived SQLite worker. The gateway loads snapshots on demand.
+Mutations return after SQLite commits. A hypervisor publishes commit events
+and uploads snapshots to a temporary directory or S3 in the background.
+After setup, run it from `packages/`.
 
 ```sh
 npm run example:cache

@@ -345,8 +345,9 @@ await client.mutate('post', { room: 7, body: 'Hello' })
 
 The [two chat demos](packages/example/README.md) share one app. Live chat
 keeps SQLite open. In [cached chat](packages/example/cache/README.md), a
-hypervisor saves snapshots to a file or S3. The gateway serves subscribers
-from memory while SQLite is offline.
+gateway loads snapshots on demand and serves subscribers while SQLite is
+offline. Mutations return after commit while a hypervisor publishes events
+and saves snapshots in the background.
 The [SDK guide](packages/README.md) also shows how to share a contract
 that both client and server can type-check.
 
