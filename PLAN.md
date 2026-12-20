@@ -664,6 +664,8 @@ Status ledger:
 | --- | --- | --- | --- |
 | Complete | Work | Named queries, transactional mutations and subscriptions | `packages/example` runs the typed client against a temporary SQLite database over HTTP and WebSocket. |
 | Complete | Test | Inferred and shared contracts | `packages/test/contracts.ts` and the separate browser project check operation names, arguments and results, including expected compile errors. |
+| Complete | Example | Cached chat with SQLite offline | Gateways load query snapshots on demand and match serialized commits locally. The hypervisor acknowledges committed mutations independently of ordered fanout and snapshot uploads. Verified file storage and MinIO with presigned URLs. |
+| Complete | Test | Cache hits, selective refresh and publication | `packages/test/cache.test.mjs` covers 100 subscribers, two independent gateways, blocked publishers, retries, races with the first GET and recovery after a lost final event. The tests caught `cached chat refreshes unrelated rooms`, `mutation waits for publication` and `gateway skips replay after a cold GET`. |
 | Complete | Test | Zod defaults and transforms | `packages/test/schemas.ts` catches the mutant `SDK clients require parsed query arguments`. The chat example uses Zod 4. The packed server and client also ran with a plain parser in a project without Zod. |
 | Complete | Test | Subscription correctness | Seeded transactions compare live answers to fresh SQL. The SDK tests catch the mutant `unchanged SDK results keep stale read sets`. |
 | Complete | Test | Selective releases | Git fixtures cover SDK-only changes, dependent protocol bumps, the bootstrap boundary and retry behavior. |
@@ -675,3 +677,12 @@ Status ledger:
 | Complete | Work | Versioned read sets in Rust and Node.js | `ReadSet::to_bytes` and `ReadSet::from_bytes` share one codec with `serialize()` and `ReadSet.deserialize()`. A caller can rebuild the index and resume from the last commit it checked. Gaps still require a fresh query. |
 | Complete | Test | Round trips and recovery | `crates/live/tests/read_sets.rs` covers typed bounds, windows, reopen and lag. `crates/node/test/changes.test.mjs` fixes the v1 bytes for a windowed query. The simulator restores held read sets on each restart and checks live rows against fresh queries. |
 | Complete | Gate | Local checks | `scripts/check 10000` and the TypeScript check passed. The simulator caught the planted bug `restored read set skips the next commit`. |
+
+## Sending commit events to independent gateways
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Portable commit events | `CommitEvent::to_bytes` and `CommitEvent::from_bytes` share the Rust codec with Node's `serialize()` and `CommitEvent.deserialize()`. The existing read set format stays unchanged. |
+| Complete | Test | Remote matching and replication | `crates/live/tests/commit_events.rs` and `crates/node/test/changes.test.mjs` cover typed rows, invalidations, independent indexes and damaged bytes. The simulator matches decoded events against the original commits and checks replicas against SQLite dumps. |
+| Complete | Guide | [Scaling WebSocket gateways](docs/gateways.md) | Rendered both sequence diagrams and ran the TypeScript snippet in two independent processes after removing the writer's database. Verified selective refresh, duplicates, replay gaps and stale snapshots. |
+| Complete | Gate | Local checks | `scripts/check 10000`, Node's TypeScript check and the Node 22 suite with 20 seeds passed. The simulator caught `decoded update swaps the old and new rows`. |

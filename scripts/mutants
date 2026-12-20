@@ -798,6 +798,11 @@ MUTANTS = [
           "let version = u64::from_le_bytes(self.take()?).saturating_add(1);")],
     ),
     (
+        "decoded update swaps the old and new rows",
+        [("crates/live/src/event/codec.rs", "1 => (Op::Update, Some(row()?), Some(row()?)),",
+          "1 => { let old = row()?; (Op::Update, Some(row()?), Some(old)) },")],
+    ),
+    (
         "a compound lookup ignores the suffix collation",
         [(INDEX, "hash_equality(value, *collation, hash)",
           "hash_equality(value, Collation::Binary, hash)")],
@@ -834,6 +839,18 @@ MUTANTS = [
         "unchanged SDK results keep stale read sets",
         [("packages/server/src/subscriptions.ts", "const serialized = encode(data)",
           "const serialized = encode(data)\n      if (watch.last === serialized) return")],
+    ),
+    (
+        "cached chat refreshes unrelated rooms",
+        [("packages/example/cache/gateway.ts", "event ? index.affected(event) : pages.keys()", "pages.keys()")],
+    ),
+    (
+        "mutation waits for publication",
+        [("packages/example/cache/hypervisor.ts", "return reply", "await events.drain(); return reply")],
+    ),
+    (
+        "gateway skips replay after a cold GET",
+        [("packages/example/cache/gateway.ts", "host.feed.since(saved.version)", "host.feed.since(host.feed.version)")],
     ),
     (
         "SDK clients require parsed query arguments",
@@ -947,7 +964,7 @@ def catch(copy, target, seeds, chosen):
                                 "> /dev/null && node --test --test-timeout=60000 test/*.test.mjs"]),
         ("sdk", "SDK tests", ["sh", "-c", "cd crates/node && node scripts/build.mjs --profile release "
                               "&& cd ../../packages && npm ci --ignore-scripts --prefer-offline --no-audit "
-                              "&& npm run build && npm run typecheck && node --test --test-timeout=20000 test/*.test.mjs"]),
+                              "&& npm test"]),
     ]
     chosen = set(chosen.split(","))
     for key, layer, command in layers:

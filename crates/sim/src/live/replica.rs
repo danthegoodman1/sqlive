@@ -428,6 +428,11 @@ impl Replica {
                 }
                 Some(Err(e)) => return Err(format!("{} replica stream failed: {e}", self.name)),
                 Some(Ok(event)) => {
+                    // Replay the bytes a remote consumer receives. The oracle
+                    // checks the replica against independent SQLite dumps.
+                    let event = CommitEvent::from_bytes(&event.to_bytes()).map_err(|e| {
+                        format!("{} decoding event {}: {e}", self.name, event.version)
+                    })?;
                     drained.events += 1;
                     drained.changes += event.changes.len() as u64;
                     drained.schema_changed |= event.schema_changed;

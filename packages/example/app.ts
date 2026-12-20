@@ -8,9 +8,10 @@ export interface Message {
 }
 
 const room = z.object({ room: z.number().int().positive() })
+export const recentArgs = room.extend({ limit: z.number().int().min(1).max(50).default(50) })
 
 const recent = query({
-  args: room.extend({ limit: z.number().int().min(1).max(50).default(50) }),
+  args: recentArgs,
   handler: ({ db }, { room, limit }) => db.query<Message>(
     'SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT ?', [room, limit],
   ),

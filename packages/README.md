@@ -22,10 +22,24 @@ npm ci
 npm test
 ```
 
-The test command includes the [chat example](example/main.ts), strict TypeScript
-checks, an HTTP/WebSocket round trip and seeded subscription tests. The example
-starts a loopback server on a free port, posts a message and receives it over a
-subscription. It removes its temporary database when it exits.
+The tests run [live chat](example/README.md#live-chat), strict TypeScript
+checks, HTTP and WebSocket integration tests and seeded subscription tests.
+See [both chat demos](example/README.md) to run either example on its own.
+
+## Cached chat with SQLite offline
+
+The [second demo](example/cache/README.md) runs the same queries and mutations
+with a short-lived SQLite worker. The gateway loads snapshots on demand.
+Mutations return after SQLite commits. A hypervisor publishes commit events
+and uploads snapshots to a temporary directory or S3 in the background.
+After setup, run it from `packages/`.
+
+```sh
+npm run example:cache
+```
+
+See [Scaling WebSocket gateways](../docs/gateways.md) for a design with
+one SQLite writer and independent subscription indexes across processes.
 
 ## Infer a client from Zod schemas and server handlers
 

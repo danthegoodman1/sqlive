@@ -164,6 +164,10 @@ export interface RowChange {
 /** The net row changes of one committed transaction. */
 export declare class CommitEvent {
   private constructor()
+  /** Encodes the original native event, including the old and new row values. */
+  serialize(): Buffer
+  /** Restores trusted bytes without a database. Throws ERR_SQLIVE_INVALID_COMMIT_EVENT on invalid input. */
+  static deserialize(bytes: Uint8Array, options?: Pick<Options, 'safeIntegers'>): CommitEvent
   readonly version: number
   /** The transaction changed the schema or ran `VACUUM`; `changes` is empty. Reload what you hold. */
   readonly schemaChanged: boolean

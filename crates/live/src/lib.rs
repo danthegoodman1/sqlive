@@ -7,6 +7,7 @@
 //! query when its read set intersects an event.
 
 mod capture;
+mod codec;
 mod compare;
 mod constraints;
 mod db;

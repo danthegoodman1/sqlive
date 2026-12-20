@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ReadSetIndex } from '../index.mjs'
+import { CommitEvent, ReadSetIndex } from '../index.mjs'
 import { Prng, oracle, plain, seed, settle, tempDb } from './helpers.mjs'
 
 const STEPS = Number.parseInt(process.env.SQLIVE_STEPS ?? '200', 10)
@@ -172,9 +172,10 @@ for (let s = seed(); s < seed() + SEEDS; s++) {
       await settle()
 
       for (let event = events.tryNext(); event !== undefined; event = events.tryNext()) {
-        replica.apply(event)
+        const received = CommitEvent.deserialize(event.serialize())
+        replica.apply(received)
         const expected = [...readSets].filter(([, readSet]) => readSet.intersects(event)).map(([key]) => key).sort((a, b) => a - b)
-        assert.deepEqual(index.affected(event), expected, `${label}: index agrees with intersects`)
+        assert.deepEqual(index.affected(received), expected, `${label}: remote index agrees with local intersects`)
       }
       replica.check(sqlite, label)
 

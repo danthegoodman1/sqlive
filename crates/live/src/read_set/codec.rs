@@ -1,22 +1,17 @@
-//! The Rust and Node bindings share this format. Tags are explicit so
-//! reordering a Rust enum or changing an in-memory optimization is harmless.
-//! V1 uses little-endian numbers. Counts and byte lengths below 255 take one
-//! byte, larger ones use 255 followed by a u64. Strings are UTF-8.
+//! Read sets use the same encoding for values and lengths as commit events.
 
 use super::{ColumnsRead, ReadSet, TableRead, Tables};
+use crate::codec::{Decoder, Encoder};
 use crate::{Collation, Condition, Constraint, Error, Filter, Range, Result, Value};
 use std::sync::Arc;
 
 const HEADER: &[u8] = b"SQLR\x01";
-// Catch accidental damage even when a changed byte is still a valid bound.
-const CHECKSUM: usize = 8;
 
 impl ReadSet {
     /// Encodes this read set, including its snapshot version and bound values.
     /// The bytes contain neither the query's rows nor a history of commits.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Encoder(Vec::with_capacity(128));
-        out.0.extend_from_slice(HEADER);
+        let mut out = Encoder::new(HEADER);
         out.0.extend_from_slice(&self.version.to_le_bytes());
         out.0.push(self.every_commit.into());
         let tables = self.tables.as_slice();
@@ -24,9 +19,7 @@ impl ReadSet {
         for table in tables {
             out.table(table);
         }
-        let hash = blake3::hash(&out.0);
-        out.0.extend_from_slice(&hash.as_bytes()[..CHECKSUM]);
-        out.0
+        out.finish()
     }
 
     /// Restores a read set saved by [`Self::to_bytes`]. Returns
@@ -35,34 +28,13 @@ impl ReadSet {
     /// Only reuse bytes from a trusted source for the same database and query.
     /// Follow every intervening commit or re-query if any are missing.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (data, checksum) = bytes
-            .split_last_chunk::<CHECKSUM>()
-            .ok_or(Error::InvalidReadSet)?;
-        let payload = data.strip_prefix(HEADER).ok_or(Error::InvalidReadSet)?;
-        if &blake3::hash(data).as_bytes()[..CHECKSUM] != checksum {
-            return Err(Error::InvalidReadSet);
-        }
-        Decoder(payload).read_set().ok_or(Error::InvalidReadSet)
+        Decoder::new(bytes, HEADER)
+            .and_then(|mut decoder| decoder.read_set())
+            .ok_or(Error::InvalidReadSet)
     }
 }
 
-struct Encoder(Vec<u8>);
-
 impl Encoder {
-    fn len(&mut self, n: usize) {
-        if n < 255 {
-            self.0.push(n as u8);
-        } else {
-            self.0.push(255);
-            self.0.extend_from_slice(&(n as u64).to_le_bytes());
-        }
-    }
-
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.len(bytes.len());
-        self.0.extend_from_slice(bytes);
-    }
-
     fn table(&mut self, table: &TableRead) {
         let columns = &table.columns;
         self.bytes(columns.name.as_bytes());
@@ -132,88 +104,12 @@ impl Encoder {
             }
         }
     }
-
-    fn value(&mut self, value: &Value) {
-        match value {
-            Value::Null => self.0.push(0),
-            Value::Integer(i) => {
-                self.0.push(1);
-                self.0.extend_from_slice(&i.to_le_bytes());
-            }
-            Value::Real(r) => {
-                self.0.push(2);
-                self.0.extend_from_slice(&r.to_le_bytes());
-            }
-            Value::Text(text) => {
-                self.0.push(3);
-                self.bytes(text.as_bytes());
-            }
-            Value::Blob(bytes) => {
-                self.0.push(4);
-                self.bytes(bytes);
-            }
-        }
-    }
 }
 
-struct Decoder<'a>(&'a [u8]);
-
 impl<'a> Decoder<'a> {
-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (head, rest) = self.0.split_first_chunk()?;
-        self.0 = rest;
-        Some(*head)
-    }
-
-    fn byte(&mut self) -> Option<u8> {
-        Some(self.take::<1>()?[0])
-    }
-
-    fn flag(&mut self) -> Option<bool> {
-        match self.byte()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-
-    fn len(&mut self) -> Option<usize> {
-        match self.byte()? {
-            255 => usize::try_from(u64::from_le_bytes(self.take()?))
-                .ok()
-                .filter(|&n| n >= 255),
-            n => Some(n.into()),
-        }
-    }
-
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let len = self.len()?;
-        let (bytes, rest) = self.0.split_at_checked(len)?;
-        self.0 = rest;
-        Some(bytes)
-    }
-
-    fn text(&mut self) -> Option<&'a str> {
-        std::str::from_utf8(self.bytes()?).ok()
-    }
-
     fn column(&mut self) -> Option<&'a str> {
         let name = self.text()?;
         (!name.bytes().any(|b| b.is_ascii_uppercase() || b == 0)).then_some(name)
-    }
-
-    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
-        // Each item uses at least one byte. Grow only as items decode so a
-        // bogus count cannot drive a large allocation.
-        let count = self.len()?;
-        if count > self.0.len() {
-            return None;
-        }
-        let mut items = Vec::new();
-        for _ in 0..count {
-            items.push(item(self)?);
-        }
-        Some(items)
     }
 
     fn read_set(&mut self) -> Option<ReadSet> {
@@ -221,7 +117,7 @@ impl<'a> Decoder<'a> {
         let every_commit = self.flag()?;
         let mut tables = self.list(Self::table)?;
         // ReadSet::table binary-searches by the folded name.
-        if !self.0.is_empty() || !tables.is_sorted_by(|a, b| a.columns.key < b.columns.key) {
+        if !self.done() || !tables.is_sorted_by(|a, b| a.columns.key < b.columns.key) {
             return None;
         }
         let tables = match tables.len() {
@@ -309,23 +205,6 @@ impl<'a> Decoder<'a> {
     fn non_null(&mut self) -> Option<Value> {
         self.value().filter(|v| !matches!(v, Value::Null))
     }
-
-    fn value(&mut self) -> Option<Value> {
-        Some(match self.byte()? {
-            0 => Value::Null,
-            1 => Value::Integer(i64::from_le_bytes(self.take()?)),
-            2 => {
-                let real = f64::from_le_bytes(self.take()?);
-                if real.is_nan() {
-                    return None;
-                }
-                Value::Real(real)
-            }
-            3 => Value::Text(self.text()?.to_owned()),
-            4 => Value::Blob(self.bytes()?.to_vec()),
-            _ => return None,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -336,10 +215,7 @@ mod tests {
     fn rejects_malformed_payloads_even_with_a_valid_checksum() {
         // Version 1, every_commit false, one table "t", no columns or filter.
         let data = b"SQLR\x01\x01\0\0\0\0\0\0\0\0\x01\x01t\0\0\0\0";
-        let decode = |bytes: &[u8]| {
-            let hash = blake3::hash(bytes);
-            ReadSet::from_bytes(&[bytes, &hash.as_bytes()[..CHECKSUM]].concat())
-        };
+        let decode = |bytes: &[u8]| ReadSet::from_bytes(&Encoder(bytes.to_vec()).finish());
         assert!(decode(data).is_ok());
         for i in 0..data.len() {
             assert!(decode(&data[..i]).is_err());

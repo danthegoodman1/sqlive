@@ -31,6 +31,12 @@ function checkParams(params) {
   }
 }
 
+// Snapshot the view so even a shared backing buffer cannot change under Rust.
+function copyBytes(bytes) {
+  if (!types.isUint8Array(bytes)) throw new TypeError('expected a Uint8Array')
+  return new Uint8Array(bytes)
+}
+
 function cloneParam(value) {
   if (ArrayBuffer.isView(value)) {
     return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
@@ -211,9 +217,7 @@ class ReadSet {
   }
 
   static deserialize(bytes) {
-    if (!types.isUint8Array(bytes)) throw new TypeError('expected a Uint8Array')
-    // Snapshot the view so even a shared backing buffer cannot change under Rust.
-    return new ReadSet(kToken, native.readSetDeserialize(new Uint8Array(bytes)))
+    return new ReadSet(kToken, native.readSetDeserialize(copyBytes(bytes)))
   }
 
   /** The snapshot version the query read. */
@@ -290,6 +294,14 @@ class ReadSetIndex {
     return this.#native.affected(event)
   }
 }
+
+Object.defineProperty(CommitEvent, 'deserialize', {
+  configurable: true,
+  writable: true,
+  value: function deserialize(bytes, { safeIntegers = false } = {}) {
+    return native.commitEventDeserialize(copyBytes(bytes), safeIntegers)
+  },
+})
 
 // Events and read sets stay native; these make them pleasant to inspect.
 

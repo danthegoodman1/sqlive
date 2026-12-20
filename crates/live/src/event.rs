@@ -1,5 +1,7 @@
 //! Commit events: what one successful `write` changed.
 
+mod codec;
+
 use rusqlite::types::Value;
 use std::fmt;
 use std::mem::size_of;

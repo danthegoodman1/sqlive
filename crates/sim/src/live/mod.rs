@@ -725,7 +725,11 @@ impl Live {
     /// Checks that the index finds exactly the read sets, as last indexed,
     /// that `event` intersects, and returns how many.
     fn check_affected(&self, event: &CommitEvent) -> Result<usize, String> {
-        let found: Vec<u64> = self.index.affected(event).collect();
+        // The gateway sees the serialized commit. Compare its decisions
+        // against each read set tested with the original event.
+        let received = CommitEvent::from_bytes(&event.to_bytes())
+            .map_err(|e| format!("index decoding event {}: {e}", event.version))?;
+        let found: Vec<u64> = self.index.affected(&received).collect();
         let expected: Vec<u64> = self
             .indexed
             .iter()
