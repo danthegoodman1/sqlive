@@ -50,6 +50,65 @@ function setup(t, settings = {}) {
           return room ? db.query('SELECT body FROM messages WHERE id = ?', [room])[0].body : null
         },
       }),
+      mine: query({
+        args: room,
+        handler({ db, request }, { room }) {
+          runs.push(room)
+          const body = db.query('SELECT body FROM messages WHERE id = ?', [room])[0]?.body ?? null
+          return [request.headers.get('x-user'), body]
+        },
+      }),
+      lazy: query({
+        args: room,
+        handler(context, { room }) {
+          const { body } = context.db.query('SELECT body FROM messages WHERE id = ?', [room])[0]
+          return { body, get user() { return context.request.headers.get('x-user') } }
+        },
+      }),
+      renamed: query({
+        args: room,
+        handler(context, { room }) {
+          context.request = new Request(context.request, { headers: { 'x-user': 'renamed' } })
+          const { body } = context.db.query('SELECT body FROM messages WHERE id = ?', [room])[0]
+          return [context.request.headers.get('x-user'), body]
+        },
+      }),
+      remembered: query({
+        args: any,
+        handler(context, args) {
+          args.user ??= context.request.headers.get('x-user')
+          return [args.user, context.db.query('SELECT body FROM messages WHERE id = 1')[0].body]
+        },
+      }),
+      derived: query({
+        args: room,
+        handler(context, { room }) {
+          const child = Object.create(context)
+          child.request = new Request('http://localhost/', { headers: { 'x-user': 'child' } })
+          const { body } = context.db.query('SELECT body FROM messages WHERE id = ?', [room])[0]
+          return [child.request.headers.get('x-user'), context.request.headers.get('x-user'), body]
+        },
+      }),
+      // Its parser changes the arguments in place, to a Set that JSON writes as {}.
+      ids: query({
+        args(input) {
+          input.ids = new Set(input.ids)
+          return input
+        },
+        handler: ({ db }, { ids }) => [...ids].map(id => db.query('SELECT id, body FROM messages WHERE id = ?', [id])[0]),
+      }),
+      zero: query({
+        args: any,
+        handler: ({ db }, { n }) => [Object.is(n, -0) ? 'negative' : String(n), db.query('SELECT body FROM messages WHERE id = 1')[0].body],
+      }),
+      malformed: query({
+        args: any,
+        handler({ db }) {
+          const { body } = db.query('SELECT body FROM messages WHERE id = 1')[0]
+          if (body !== 'same') throw new PublicError(undefined, 'No code')
+          return body
+        },
+      }),
       restricted: query({
         args: any,
         handler({ request }) {
@@ -96,9 +155,9 @@ function http(app, path, body) {
   }))
 }
 
-function subscribe(app, name, args, id = 1) {
+function subscribe(app, name, args, id = 1, headers = {}) {
   const updates = []
-  const peer = app.openSocket(new Request('http://localhost/_sqlive/subscribe'), {
+  const peer = app.openSocket(new Request('http://localhost/_sqlive/subscribe', { headers }), {
     send: text => updates.push(JSON.parse(text)), close: () => {},
   })
   peer.message(JSON.stringify({ type: 'subscribe', id, name, args }))
@@ -228,6 +287,138 @@ test('seeded live results agree with fresh SQL after each committed transaction'
     await tick()
     const expected = db.query('SELECT body FROM messages JOIN selector ON messages.id = selector.room').rows[0].body
     assert.equal(updates.at(-1).data, expected)
+  }
+})
+
+test('viewers with the same arguments share one run per commit and keep their own ids', async t => {
+  const { app, db, runs } = setup(t)
+  const first = [7, 8, 9].map(id => subscribe(app, 'message', { room: 1 }, id))
+  const second = subscribe(app, 'message', { room: 2 })
+  runs.length = 0
+  for (const body of ['a', 'b']) {
+    db.writeSync(tx => tx.run('UPDATE messages SET body = ? || id', [body]))
+    await tick()
+  }
+  assert.deepEqual(runs.sort(), [1, 1, 2, 2])
+  for (const [i, { updates }] of first.entries()) {
+    assert.deepEqual(updates.map(x => x.data), ['same', 'a1', 'b1'])
+    assert.deepEqual(updates.at(-1), { id: 7 + i, version: db.version, data: 'b1' })
+  }
+  assert.deepEqual(second.updates.map(x => x.data), ['same', 'a2', 'b2'])
+  first[0].peer.close()
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'c'"))
+  await tick()
+  assert.deepEqual(first.map(x => x.updates.at(-1).data), ['b1', 'c', 'c'])
+})
+
+test('a handler that reads the request runs for each viewer', async t => {
+  const { app, db, runs } = setup(t)
+  const viewers = ['ann', 'bo'].map(user => subscribe(app, 'mine', { room: 1 }, 1, { 'x-user': user }))
+  runs.length = 0
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'next'"))
+  await tick()
+  assert.deepEqual(runs, [1, 1])
+  assert.deepEqual(viewers.map(x => x.updates.at(-1).data), [['ann', 'next'], ['bo', 'next']])
+})
+
+test('a result that reads the request late, or replaces it, stays with its viewer', async t => {
+  const { app, db } = setup(t)
+  const lazy = ['ann', 'bo'].map(user => subscribe(app, 'lazy', { room: 1 }, 1, { 'x-user': user }))
+  const renamed = subscribe(app, 'renamed', { room: 1 }, 1, { 'x-user': 'ann' })
+  const derived = subscribe(app, 'derived', { room: 1 }, 1, { 'x-user': 'ann' })
+  const remembered = ['ann', 'bo'].map(user => subscribe(app, 'remembered', {}, 1, { 'x-user': user }))
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'next'"))
+  await tick()
+  assert.deepEqual(remembered.map(x => x.updates.at(-1).data), [['ann', 'next'], ['bo', 'next']])
+  assert.deepEqual(lazy.map(x => x.updates.at(-1).data), [{ body: 'next', user: 'ann' }, { body: 'next', user: 'bo' }])
+  assert.deepEqual(renamed.updates.at(-1).data, ['renamed', 'next'])
+  assert.deepEqual(derived.updates.at(-1).data, ['child', 'ann', 'next'])
+})
+
+test('viewers share only when their original arguments match exactly', async t => {
+  const { app, db } = setup(t)
+  const ids = [[1], [2]].map(ids => subscribe(app, 'ids', { ids }))
+  const zeros = ['0', '-0', 'null', '1e400'].map(n => {
+    const updates = []
+    app.openSocket(new Request('http://localhost/_sqlive/subscribe'), {
+      send: text => updates.push(JSON.parse(text)), close: () => {},
+    }).message(`{"type":"subscribe","id":1,"name":"zero","args":{"n":${n}}}`)
+    return updates
+  })
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'next'"))
+  await tick()
+  assert.deepEqual(ids.map(x => x.updates.at(-1).data), [[{ id: 1, body: 'next' }], [{ id: 2, body: 'next' }]])
+  assert.deepEqual(zeros.map(x => x.at(-1).data), ['0', 'negative', 'null', 'Infinity'].map(n => [n, 'next']))
+})
+
+test('subscriptions with long arguments each run alone', async t => {
+  const { app, db } = setup(t)
+  const updates = []
+  const depth = 100_000
+  for (const id of [1, 2]) {
+    app.openSocket(new Request('http://localhost/_sqlive/subscribe'), {
+      send: text => updates.push(JSON.parse(text)), close: () => {},
+    }).message(`{"type":"subscribe","id":${id},"name":"current","args":${'['.repeat(depth)}${']'.repeat(depth)}}`)
+  }
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'next'"))
+  await tick()
+  assert.deepEqual(updates.map(x => [x.id, x.data]), [[1, 'same'], [2, 'same'], [1, 'next'], [2, 'next']])
+})
+
+test('an error that cannot be encoded closes its own socket and leaves the others live', async t => {
+  const { app, db } = setup(t)
+  let closed = 0
+  const broken = app.openSocket(new Request('http://localhost/_sqlive/subscribe'), { send() {}, close: () => { closed++ } })
+  broken.message(JSON.stringify({ type: 'subscribe', id: 1, name: 'malformed', args: null }))
+  const { updates } = subscribe(app, 'message', { room: 1 })
+  for (const body of ['first', 'second']) {
+    db.writeSync(tx => tx.run('UPDATE messages SET body = ?', [body]))
+    await tick()
+  }
+  assert.equal(closed, 1)
+  assert.deepEqual(updates.map(x => x.data), ['same', 'first', 'second'])
+})
+
+test('after a lag, viewers share the runs that catch them up', async t => {
+  const { app, db, runs } = setup(t, { logCapacity: 1 })
+  const viewers = [1, 2, 3].map(id => subscribe(app, 'message', { room: 1 }, id))
+  runs.length = 0
+  for (let i = 0; i < 8; i++) db.writeSync(tx => tx.run('UPDATE messages SET body = ? WHERE id = 1', [String(i)]))
+  await tick()
+  // One run for the event the stream already held, one after the lag.
+  assert.deepEqual(runs, [1, 1])
+  for (const { updates } of viewers) assert.equal(updates.at(-1).data, '7')
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'after' WHERE id = 1"))
+  await tick()
+  for (const { updates } of viewers) assert.equal(updates.at(-1).data, 'after')
+})
+
+test('seeded viewers who come and go each hold what fresh SQL returns', async t => {
+  const { app, db } = setup(t)
+  let seed = 23
+  const random = n => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed >>> 16) % n
+  }
+  const viewers = []
+  for (let step = 0; step < 300; step++) {
+    if (viewers.length < 12 && random(3) === 0) {
+      const name = random(2) ? 'message' : 'mine'
+      const [room, user] = [1 + random(2), 'user' + random(3)]
+      viewers.push({ name, room, user, ...subscribe(app, name, { room }, step, { 'x-user': user }) })
+    } else if (viewers.length && random(8) === 0) {
+      viewers.splice(random(viewers.length), 1)[0].peer.close()
+    }
+    db.writeSync(tx => {
+      for (let i = random(3); i >= 0; i--) {
+        tx.run('UPDATE messages SET body = ? WHERE id = ?', [String(random(5)), 1 + random(2)])
+      }
+    })
+    await tick()
+    for (const { name, room, user, updates } of viewers) {
+      const { body } = db.query('SELECT body FROM messages WHERE id = ?', [room]).rows[0]
+      assert.deepEqual(updates.at(-1).data, name === 'mine' ? [user, body] : body)
+    }
   }
 })
 

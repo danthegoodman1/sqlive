@@ -6,9 +6,27 @@ export interface Evaluation<T = unknown> extends Result<T> {
   readSets: ReadSet[]
 }
 
+/** What one run of a query handler returned. */
+export interface Run extends Evaluation {
+  /**
+   * Whether anything has read the caller's request, which makes the result
+   * that caller's alone. A getter in `data` can read it as late as encoding.
+   */
+  personal(): boolean
+}
+
+/** A run with its data as JSON. */
+interface Output {
+  version: number
+  serialized: string
+  readSets: ReadSet[]
+}
+
 interface Watch {
-  evaluate(): Evaluation
-  send(result: Result): void
+  /** Text that only the same operation and arguments share; undefined to run alone. */
+  key: string | undefined
+  run(): Run
+  send(version: number, serialized: string): void
   fail(error: unknown): void
   // All reads from one evaluation occupy a contiguous range in the index.
   first: number
@@ -29,10 +47,10 @@ export class Subscriptions {
     this.db = db
   }
 
-  subscribe(evaluate: Watch['evaluate'], send: Watch['send'], fail: Watch['fail']): () => void {
-    const watch: Watch = { evaluate, send, fail, first: 0, count: 0 }
+  subscribe(calls: Pick<Watch, 'key' | 'run' | 'send' | 'fail'>): () => void {
+    const watch: Watch = { ...calls, first: 0, count: 0 }
     this.watches.add(watch)
-    this.refresh(watch)
+    this.refresh([watch])
     return () => this.remove(watch)
   }
 
@@ -54,11 +72,33 @@ export class Subscriptions {
     }
   }
 
-  private refresh(watch: Watch) {
+  /**
+   * Brings each watch up to date. Watches with the same operation and
+   * arguments share one run, unless it read the caller's request.
+   */
+  private refresh(watches: Iterable<Watch>) {
+    const shared = new Map<string, Output>()
+    for (const watch of watches) this.update(watch, shared)
+  }
+
+  private output(watch: Watch, shared: Map<string, Output>): Output {
+    const { key } = watch
+    const known = key === undefined ? undefined : shared.get(key)
+    if (known) return known
+    const run = watch.run()
+    const encoded = encode(run.data)
+    // An unchanged result keeps the string its watch holds, so a refresh of
+    // many large results never holds each one twice.
+    const serialized = encoded === watch.last ? watch.last : encoded
+    const output = { version: run.version, serialized, readSets: run.readSets }
+    if (key !== undefined && !run.personal()) shared.set(key, output)
+    return output
+  }
+
+  private update(watch: Watch, shared: Map<string, Output>) {
     if (!this.watches.has(watch)) return
     try {
-      const { version, data, readSets } = watch.evaluate()
-      const serialized = encode(data)
+      const { version, serialized, readSets } = this.output(watch, shared)
       // Reuse the same IDs when possible. Even an unchanged result can
       // depend on a different set of rows, so always replace the read sets.
       if (watch.count !== readSets.length) {
@@ -72,7 +112,7 @@ export class Subscriptions {
       if (!this.stream) this.follow(this.db.changesSince(version))
       if (watch.last !== serialized) {
         watch.last = serialized
-        watch.send({ version, data })
+        watch.send(version, serialized)
       }
     } catch (error) {
       this.remove(watch)
@@ -87,7 +127,7 @@ export class Subscriptions {
         if (this.stream !== stream) return
         // Collect first. Rerunning a query can change its number of reads.
         const affected = new Set(this.index.affected(event).map(key => this.owners.get(key)!))
-        for (const watch of affected) this.refresh(watch)
+        this.refresh(affected)
       }
       if (this.stream === stream) this.stop(new Error('Database closed'))
     } catch (error) {
@@ -95,7 +135,9 @@ export class Subscriptions {
       if ((error as { code?: string }).code === 'ERR_SQLIVE_LAGGED' && !this.db.closed) {
         // Establish the new cursor before reading snapshots to avoid losing a commit.
         this.follow(this.db.changes())
-        for (const watch of this.watches) this.refresh(watch)
+        // A copy, since a watch that joins meanwhile can hold a newer result
+        // than a shared one.
+        this.refresh([...this.watches])
       } else {
         this.stop(error)
       }

@@ -849,8 +849,47 @@ MUTANTS = [
     ),
     (
         "unchanged SDK results keep stale read sets",
-        [("packages/server/src/subscriptions.ts", "const serialized = encode(data)",
-          "const serialized = encode(data)\n      if (watch.last === serialized) return")],
+        [("packages/server/src/subscriptions.ts",
+          "const { version, serialized, readSets } = this.output(watch, shared)",
+          "const { version, serialized, readSets } = this.output(watch, shared)\n"
+          "      if (watch.last === serialized) return")],
+    ),
+    (
+        "SDK viewers of one result each run its query",
+        [("packages/server/src/subscriptions.ts",
+          "if (key !== undefined && !run.personal()) shared.set(key, output)", "")],
+    ),
+    (
+        "an SDK result for one caller reaches another",
+        [("packages/server/src/subscriptions.ts", "if (key !== undefined && !run.personal())",
+          "if (key !== undefined)")],
+    ),
+    (
+        "an SDK result reads the request unnoticed while it is encoded",
+        [("packages/server/src/index.ts", "personal: () => personal",
+          "personal: (early => () => early)(personal)")],
+    ),
+    (
+        "an SDK run finds what the last one left on its arguments",
+        [("packages/server/src/index.ts", "key === undefined ? args : JSON.parse(key)[1]", "args")],
+    ),
+    (
+        "an SDK sharing key merges 0 and -0",
+        [("packages/server/src/index.ts", "return exact ? key : undefined", "void exact; return key")],
+    ),
+    (
+        "SDK subscriptions share runs whatever the length of their arguments",
+        [("packages/server/src/index.ts", "text.length <= maxShared", "text.length > 0")],
+    ),
+    (
+        "an SDK error that cannot be encoded stops every subscription",
+        [("packages/server/src/index.ts", "send(() => encode(update))",
+          "const text = encode(update); send(() => text)")],
+    ),
+    (
+        "SDK subscriptions share results across arguments",
+        [("packages/server/src/subscriptions.ts", "const { key } = watch",
+          "const key = watch.key?.split(',')[0]")],
     ),
     (
         "cached chat refreshes unrelated rooms",

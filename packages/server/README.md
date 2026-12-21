@@ -41,6 +41,11 @@ for mutations and sharing a contract with the client.
   A thrown error or invalid result rolls back. Return only after your writes finish.
 - The app indexes all reads on one change stream. It refreshes dependencies
   even if the data stays equal. Lag causes a fresh evaluation of every live query.
+- After a commit, subscriptions with the same operation and arguments share one
+  run of the handler and its JSON. A handler that reads `request`, as a permission
+  check does, runs for each subscription. Take everything that varies by caller
+  from `request` or the arguments. Subscribe messages over 1,024 characters
+  each run alone.
 - Trusted workers can call the same typed operations locally.
   `app.evaluate(name, args, request)` returns `{ data, version, readSets }`
   synchronously. Keep these native read sets private as they can contain bound

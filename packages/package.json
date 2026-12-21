@@ -22,6 +22,7 @@
     "example": "tsc -p example && node example/dist/main.js",
     "example:cache": "tsc -p example && node example/dist/cache/main.js",
     "example:encrypted": "tsc -p example && node example/dist/encrypted/main.js",
+    "bench:fanout": "tsc -p example && node bench/fanout.mjs",
     "bench:gateway": "tsc -p example && node bench/gateway.mjs"
   }
 }

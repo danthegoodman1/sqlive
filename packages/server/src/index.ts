@@ -1,7 +1,7 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
-import type { Contract, Mutations, Parser, Queries } from './operations.js'
-import { Subscriptions, type Evaluation } from './subscriptions.js'
+import type { Contract, Mutations, Parser, Queries, QueryContext } from './operations.js'
+import { Subscriptions, type Evaluation, type Run } from './subscriptions.js'
 
 export * from './operations.js'
 export type { Evaluation }
@@ -74,6 +74,26 @@ function lookup<T>(registry: Record<string, T>, name: string): T {
   return registry[name]!
 }
 
+/**
+ * Text that only the same operation and arguments share, or undefined when
+ * they hold a number JSON text would change: -0, or one parsed as infinite.
+ */
+function sharingKey(name: string, args: unknown): string | undefined {
+  let exact = true
+  const key = JSON.stringify([name, args], (_, value: unknown) => {
+    if (typeof value === 'number' && (Object.is(value, -0) || !Number.isFinite(value))) exact = false
+    return value
+  })
+  return exact ? key : undefined
+}
+
+/**
+ * The longest subscribe message, in characters, whose runs are shared. Sharing
+ * copies the arguments for each run, and V8 hashes strings over about 16,000
+ * characters by length alone, so long keys would collide.
+ */
+const maxShared = 1024
+
 const maxBytes = 1024 * 1024
 
 async function readCall(request: Request): Promise<Call> {
@@ -118,25 +138,41 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { error: { code: 'internal', message: 'Operation failed' } }
   }
 
-  function evaluate(name: string, input: unknown, request: Request): Evaluation {
+  function run(name: string, input: unknown, request: Request): Run {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
     const snapshot = db.snapshot()
     const readSets: ReadSet[] = []
-    try {
-      const reader = {
+    let personal = false
+    const context: QueryContext = {
+      db: {
         query<R>(sql: string, params?: Params): R[] {
           const result = snapshot.query<R>(sql, params)
           readSets.push(result.readSet)
           return result.rows
         },
-      }
-      const data = synchronous(operation.handler({ db: reader, request }, args))
-      return { data, version: snapshot.version, readSets }
+      },
+      get request() {
+        personal = true
+        return request
+      },
+      // Replaces it on the object assigned to, which may only inherit from this one.
+      set request(value) {
+        Object.defineProperty(this, 'request', { value, writable: true, enumerable: true, configurable: true })
+      },
+    }
+    try {
+      const data = synchronous(operation.handler(context, args))
+      return { data, version: snapshot.version, readSets, personal: () => personal }
     } finally {
       snapshot.close()
     }
+  }
+
+  function evaluate(name: string, input: unknown, request: Request): Evaluation {
+    const { data, version, readSets } = run(name, input, request)
+    return { data, version, readSets }
   }
 
   function commit(name: string, args: unknown, request: Request) {
@@ -179,8 +215,13 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     if (closed) shutdown()
     else sockets.add(shutdown)
 
-    function send(update: Update) {
-      try { socket.send(encode(update)) } catch { shutdown() }
+    // Encodes inside the guard, so a malformed PublicError costs one socket.
+    function send(text: () => string) {
+      try { socket.send(text()) } catch { shutdown() }
+    }
+    function fail(id: number, error: Failure) {
+      const update: Update = { id, ...error }
+      send(() => encode(update))
     }
     function message(text: string) {
       if (!sockets.has(shutdown)) return
@@ -196,17 +237,22 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       active.delete(id)
       if (command.type === 'unsubscribe') return
       if (active.size >= 256) {
-        send({ id, error: { code: 'limit', message: 'Too many subscriptions' } })
+        fail(id, { error: { code: 'limit', message: 'Too many subscriptions' } })
         return
       }
       const { name, args } = command
+      const key = text.length <= maxShared ? sharingKey(name, args) : undefined
       // The first callback runs synchronously and may fail or close the socket.
       active.set(id, () => {})
-      const stop = subscriptions.subscribe(
-        () => evaluate(name, args, request),
-        result => send({ id, ...result }),
-        error => { active.delete(id); send({ id, ...failure(error) }) },
-      )
+      const stop = subscriptions.subscribe({
+        key,
+        // Runs that may be shared each get a copy of the arguments, so nothing one
+        // leaves on them, such as the caller's name, reaches a later run.
+        run: () => run(name, key === undefined ? args : JSON.parse(key)[1], request),
+        // Every viewer of a result shares its JSON.
+        send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
+        fail: error => { active.delete(id); fail(id, failure(error)) },
+      })
       if (active.has(id)) active.set(id, stop)
       else stop()
     }
