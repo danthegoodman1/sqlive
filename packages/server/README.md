@@ -41,8 +41,12 @@ for mutations and sharing a contract with the client.
   A thrown error or invalid result rolls back. Return only after your writes finish.
 - The app indexes all reads on one change stream. It refreshes dependencies
   even if the data stays equal. Lag causes a fresh evaluation of every live query.
-  `app.evaluate(name, args, request)` returns data, version and native read sets for
-  trusted in-process callers. Read sets can contain bound parameters.
+- Trusted workers can call the same typed operations locally.
+  `app.evaluate(name, args, request)` returns `{ data, version, readSets }`
+  synchronously. Keep these native read sets private as they can contain bound
+  parameters. `await app.mutate(name, args, request)` returns `{ data, version }`
+  after commit. Both run the usual parsers and handlers and propagate errors
+  to the caller. Supply the authenticated request and keep private errors local.
 - The app owns its subscriptions. Call `app.close()` on shutdown and close the
   HTTP server and database separately.
 

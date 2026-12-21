@@ -1,5 +1,5 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
-import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Update } from '@danthegoodman/sqlive-protocol'
+import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
 import type { Contract, Mutations, Parser, Queries } from './operations.js'
 import { Subscriptions, type Evaluation } from './subscriptions.js'
 
@@ -18,6 +18,9 @@ export interface Application<A extends Api> {
   /** Evaluate locally for a trusted cache. Public responses never include read sets. */
   evaluate<N extends keyof A['queries'] & string>(name: N, args: A['queries'][N]['args'],
     request: Request): Evaluation<A['queries'][N]['result']>
+  /** Commit a named mutation locally with the same validation and rollback as fetch. */
+  mutate<N extends keyof A['mutations'] & string>(name: N, args: A['mutations'][N]['args'],
+    request: Request): Promise<Result<A['mutations'][N]['result']>>
   /** Disconnect listeners. The caller owns the database. */
   close(): void
 }
@@ -136,6 +139,14 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     }
   }
 
+  function commit(name: string, args: unknown, request: Request) {
+    if (closed) throw new PublicError('closed', 'Unavailable', 503)
+    const operation = lookup(options.mutations, name)
+    const input = parse(operation.args, args)
+    // Serialization is part of the transaction. A bad result must roll back.
+    return db.write(async tx => encode(await operation.handler({ tx, request }, input)))
+  }
+
   async function fetch(request: Request): Promise<Response> {
     const { pathname } = new URL(request.url)
     if (!pathname.startsWith('/_sqlive/')) return options.fetch?.(request) ?? new Response(null, { status: 404 })
@@ -143,16 +154,11 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     try {
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
-      if (closed) throw new PublicError('closed', 'Unavailable', 503)
       if (pathname === paths.query) {
         const { data, version } = evaluate(name, args, request)
         return new Response(encode({ data, version }), { headers })
       }
-      const operation = lookup(options.mutations, name)
-      const input = parse(operation.args, args)
-      // Serialization is part of the transaction. A bad result must roll back.
-      const { value, version } = await db.write(async tx =>
-        encode(await operation.handler({ tx, request }, input)))
+      const { value, version } = await commit(name, args, request)
       return new Response(`{"data":${value},"version":${version}}`, { headers })
     } catch (error) {
       return new Response(encode(failure(error)), { status: error instanceof PublicError ? error.status : 500, headers })
@@ -210,6 +216,10 @@ export function defineApp<Q extends Queries, M extends Mutations>(
   return {
     fetch, openSocket,
     evaluate: evaluate as Application<Contract<Q, M>>['evaluate'],
+    async mutate(name, args, request) {
+      const { value, version } = await commit(name, args, request)
+      return { data: JSON.parse(value), version }
+    },
     close() {
       closed = true
       for (const shutdown of sockets) shutdown()

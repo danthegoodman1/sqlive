@@ -5,5 +5,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["*.ts", "cache/*.ts"]
+  "include": ["*.ts", "cache/*.ts", "encrypted/*.ts"]
 }

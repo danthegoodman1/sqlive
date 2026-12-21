@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer as httpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,18 +14,33 @@ import { recentParams, recentSql } from '../example/dist/app.js'
 import { gateway } from '../example/dist/cache/gateway.js'
 import { hypervisor } from '../example/dist/cache/hypervisor.js'
 import { recentQuery, snapshotKey } from '../example/dist/cache/key.js'
-import { fileStore, objectName, s3Store } from '../example/dist/cache/store.js'
+import { watchRoom, withGateway } from '../example/dist/cache/serve.js'
+import { encryptedSnapshots, fileStore, s3Store } from '../example/dist/cache/store.js'
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'sqlive-cache-test-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let owner
   const database = join(dir, 'chat.db')
-  const store = fileStore(dir)
+  const objects = fileStore(dir)
+  const snapshots = encryptedSnapshots(randomBytes(64))
+  const store = snapshots.wrap(objects)
   t.mock.method(store, 'get')
   t.mock.method(store, 'put')
-  const start = () => hypervisor(database, page => store.put(page))
+  const start = async () => {
+    await owner?.sleep()
+    owner = await hypervisor(database, page => store.put(page), 10_000)
+    return owner
+  }
   const host = await start()
-  return { database, store, start, host, app: gateway(host, store.get) }
+  const app = gateway(host, store.get)
+  t.after(async () => {
+    app.close()
+    // Some tests deliberately break publication. Stop retries before deleting the files.
+    await Promise.allSettled([app.drain(), owner.drain()])
+    await owner.sleep()
+    await rm(dir, { recursive: true, force: true })
+  })
+  return { database, objects, snapshots, store, start, host, app }
 }
 
 async function call(app, path, name, args) {
@@ -36,6 +53,13 @@ async function call(app, path, name, args) {
 
 const read = (app, room) => call(app, 'query', 'recent', { room })
 const post = (app, room, body) => call(app, 'mutate', 'post', { room, body })
+
+// Release the mock broker on timeout so cleanup can still stop the writer.
+function barrier(t) {
+  const gate = Promise.withResolvers()
+  t.signal.addEventListener('abort', gate.resolve, { once: true })
+  return gate
+}
 
 async function watch(app, room, onUpdate) {
   const initial = Promise.withResolvers()
@@ -67,19 +91,120 @@ test('object names bind the exact SQL, operation and ordered parameters after va
   assert.notEqual(snapshotKey('q', 'SELECT ?', [7]), snapshotKey('q', 'SELECT ?', ['7']))
   assert.throws(() => snapshotKey('q', 'SELECT ?', [NaN]), TypeError)
 
-  const { app, store } = await setup(t)
+  const { app, store, snapshots } = await setup(t)
   await read(app, 7)
   await app.drain()
   assert.equal(store.get.mock.calls[0].arguments[0], key)
   assert.equal(store.put.mock.calls[0].arguments[0].key, key)
   assert.equal(await store.get(changed), undefined)
-  const url = 'https://example.org/bucket/generation/' + objectName(key)
-  assert.throws(() => s3Store(changed, url, url), /Presign/)
-  assert.throws(() => s3Store(key, url, url.replace('generation', 'other')), /Presign/)
-  const signed = s3Store(key, url + '?get', url + '?put')
+  const name = snapshots.name(key)
+  const url = 'https://example.org/bucket/generation/' + name
+  assert.throws(() => s3Store(snapshots.name(changed), url, url), /Presign/)
+  assert.throws(() => s3Store(name, url, url.replace('generation', 'other')), /Presign/)
+  const signed = s3Store(name, url + '?get', url + '?put')
   await assert.rejects(signed.get(changed), /No presigned URL/)
-  await assert.rejects(signed.put({ key: changed }), /No presigned URL/)
+  await assert.rejects(signed.put(changed, Buffer.alloc(0)), /No presigned URL/)
   app.close()
+})
+
+test('a file holds only ciphertext and damaged pages are refreshed from SQLite', async t => {
+  const { app, host, objects, snapshots, store } = await setup(t)
+  await post(app, 7, 'private message')
+  const expected = await read(app, 7)
+  await app.drain()
+  const { key } = recentQuery({ room: 7 })
+  const name = snapshots.name(key)
+  const bytes = await objects.get(name)
+  assert.doesNotMatch(bytes.toString(), /private message|readSet|generation/)
+  assert.ok(!bytes.includes((await store.get(key)).readSet))
+  assert.ok(!bytes.includes(key))
+  assert.equal(host.stats.evaluations, 1)
+  const cold = gateway(host, store.get)
+  assert.deepEqual(await read(cold, 7), expected)
+  assert.equal(host.stats.evaluations, 1)
+  bytes[13] ^= 1
+  await objects.put(name, bytes)
+  const next = gateway(host, store.get)
+  assert.deepEqual(await read(next, 7), expected)
+  assert.equal(host.stats.evaluations, 2)
+  await next.drain()
+  app.close()
+  cold.close()
+  next.close()
+})
+
+test('independent gateways share an encrypted S3 object only within the same scope and query', async t => {
+  assert.throws(() => encryptedSnapshots(randomBytes(32)), /two 256-bit keys/)
+  const secret = randomBytes(64)
+  const snapshots = encryptedSnapshots(secret)
+  const { key } = recentQuery({ room: 7 })
+  const name = snapshots.name(key)
+  assert.match(name, /^[a-zA-Z0-9_-]{43}\.bin$/)
+  assert.notEqual(name, encryptedSnapshots(randomBytes(64)).name(key))
+  assert.notEqual(name, encryptedSnapshots(secret).name(recentQuery({ room: 8 }).key))
+  assert.ok(!name.includes(key))
+  let saved
+  const bucket = httpServer(async (req, res) => {
+    if (req.method === 'PUT') {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      saved = Buffer.concat(chunks)
+      res.end()
+    } else if (!saved) res.writeHead(404).end()
+    else res.end(saved)
+  }).listen(0, '127.0.0.1')
+  await once(bucket, 'listening')
+  t.after(() => new Promise(resolve => bucket.close(resolve)))
+  const url = 'http://127.0.0.1:' + bucket.address().port + '/cache/' + name
+  const raw = s3Store(name, url + '?get', url + '?put')
+  const publisher = snapshots.wrap(raw)
+  const reader = encryptedSnapshots(secret).wrap(raw)
+  const page = { key, data: [{ id: 1, body: 'customer data' }], generation: 'test', version: 2, readSet: 'private' }
+  assert.equal(await reader.get(key), undefined)
+  await publisher.put(page)
+  assert.doesNotMatch(saved.toString(), /customer data|private|generation/)
+  const first = saved
+  await publisher.put(page)
+  assert.notDeepEqual(saved, first)
+  assert.deepEqual(await reader.get(key), page)
+  const swapped = { get: async () => saved }
+  assert.equal(await snapshots.wrap(swapped).get(recentQuery({ room: 8 }).key), undefined)
+  assert.equal(await encryptedSnapshots(randomBytes(64)).wrap(swapped).get(key), undefined)
+  saved = saved.subarray(0, 8)
+  assert.equal(await reader.get(key), undefined)
+})
+
+test('a new gateway restores a WebSocket from encrypted storage before waking SQLite', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sqlive-encrypted-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const database = join(dir, 'chat.db')
+  const secret = randomBytes(64)
+  const objects = new Map()
+  const get = t.mock.fn(async name => objects.get(name))
+  const snapshots = () => encryptedSnapshots(secret).wrap({
+    get, async put(name, bytes) { objects.set(name, bytes) },
+  })
+  const first = { id: 1, body: 'First message' }
+  await withGateway(database, snapshots(), async client => {
+    await client.mutate('post', { room: 7, body: first.body })
+    assert.deepEqual(await client.query('recent', { room: 7 }), [first])
+  })
+  assert.equal(objects.size, 1)
+  const [[name, bytes]] = objects
+  assert.ok(!bytes.includes(first.body))
+  await withGateway(database, snapshots(), async (client, app) => {
+    assert.equal(get.mock.callCount(), 1, 'boot needs no GET')
+    const updates = watchRoom(client, 7)
+    assert.deepEqual((await updates.read()).value, [first])
+    assert.deepEqual(app.stats, { wakes: 0, evaluations: 0, hits: 1 })
+    await client.mutate('post', { room: 7, body: 'Live update' })
+    assert.deepEqual((await updates.read()).value, [{ id: 2, body: 'Live update' }, first])
+    assert.deepEqual(app.stats, { wakes: 1, evaluations: 1, hits: 1 })
+  })
+  assert.equal(get.mock.callCount(), 2, 'only the initial query and cold subscription read storage')
+  assert.equal(objects.size, 1)
+  assert.notDeepEqual(objects.get(name), bytes)
+  assert.ok(!objects.get(name).includes('Live update'))
 })
 
 test('one-off reads evict the oldest idle query and leave active rooms alone', async t => {
@@ -150,6 +275,7 @@ test('100 subscribers share one lazy GET, and only the matching commit refreshes
   const room = { room: 7 }
   const writer = clients[0]
   assert.deepEqual(await writer.query('recent', room), [])
+  await app.sleep()
   const readers = clients.map(client => {
     const initial = Promise.withResolvers()
     const update = Promise.withResolvers()
@@ -171,7 +297,7 @@ test('100 subscribers share one lazy GET, and only the matching commit refreshes
   for (const reader of readers) assert.deepEqual(await reader.update, expected)
   await app.drain()
   assert.deepEqual(await writer.query('recent', room), expected)
-  assert.deepEqual(app.stats, { wakes: 4, hits: 101, evaluations: 2 })
+  assert.deepEqual(app.stats, { wakes: 2, hits: 101, evaluations: 2 })
   assert.equal(store.get.mock.callCount(), 1)
   assert.equal(store.put.mock.callCount(), 2)
 
@@ -187,8 +313,8 @@ test('100 subscribers share one lazy GET, and only the matching commit refreshes
 test('committed mutations return while both fanout and snapshot uploads are blocked', { timeout: 5000 }, async t => {
   const { database, app, host, store } = await setup(t)
   const upload = Promise.withResolvers()
-  const publishing = Promise.withResolvers()
-  const release = Promise.withResolvers()
+  const publishing = barrier(t)
+  const release = barrier(t)
   const put = store.put.mock.original
   store.put.mock.mockImplementationOnce(async page => {
     upload.resolve()
@@ -285,11 +411,31 @@ test('a cold gateway replays commits that race its GET, including changes with n
   cold.close()
 })
 
-test('an older publication cannot clear the recovery marker for a lost final commit', async t => {
+test('one pending marker covers a burst until sleep and ordered publication both finish', { timeout: 5000 }, async t => {
+  const { app, database, host } = await setup(t)
+  const version = async () => JSON.parse(await readFile(database + '.cursor', 'utf8')).version
+  const first = await post(app, 7, 'first')
+  await app.drain()
+  assert.equal(await version(), null, 'keep the marker between writes')
+  const publish = host.feed.publish
+  const release = barrier(t)
+  host.feed.publish = async notice => { await release.promise; await publish(notice) }
+  const last = await post(app, 7, 'last')
+  assert.equal(last.version, first.version + 1)
+  await app.sleep()
+  assert.equal(await version(), null, 'an asleep worker can still have unpublished commits')
+  release.resolve()
+  await app.drain()
+  assert.equal(await version(), last.version)
+  assert.equal(host.stats.wakes, 1)
+  app.close()
+})
+
+test('an older publication cannot clear the recovery marker for a lost final commit', { timeout: 5000 }, async t => {
   const { app, host, store, start } = await setup(t)
   await read(app, 7)
   await app.drain()
-  const release = Promise.withResolvers()
+  const release = barrier(t)
   const publish = host.feed.publish
   host.feed.publish = async notice => {
     if (notice.version > 2) throw new Error('Broker offline')

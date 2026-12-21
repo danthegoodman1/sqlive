@@ -861,8 +861,26 @@ MUTANTS = [
         [("packages/example/cache/hypervisor.ts", "return reply", "await events.drain(); return reply")],
     ),
     (
+        "sleep clears the marker before the last publication",
+        [("packages/example/cache/hypervisor.ts", "|| published !== submitted", "")],
+    ),
+    (
+        "a gateway writes a plaintext snapshot",
+        [("packages/example/cache/store.ts", "Buffer.concat([iv, body, cipher.final(), cipher.getAuthTag()])", "Buffer.from(JSON.stringify(snapshot))")],
+    ),
+    (
         "gateway skips replay after a cold GET",
         [("packages/example/cache/gateway.ts", "host.feed.since(saved.version)", "host.feed.since(host.feed.version)")],
+    ),
+    (
+        "a burst starts a worker for every request",
+        [("packages/example/cache/launch.ts", "clearTimeout(timer) if (!worker) {",
+          "await sleep(); if (!worker) {")],
+    ),
+    (
+        "local mutation ignores the supplied arguments",
+        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, args, request)",
+          "async mutate(name, args, request) { const { value, version } = await commit(name, {}, request)")],
     ),
     (
         "SDK clients require parsed query arguments",

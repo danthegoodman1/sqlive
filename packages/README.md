@@ -24,15 +24,15 @@ npm test
 
 The tests run [live chat](example/README.md#live-chat), strict TypeScript
 checks, HTTP and WebSocket integration tests and seeded subscription tests.
-See [both chat demos](example/README.md) to run either example on its own.
+See [three ways to run chat](example/README.md) to try each example on its own.
 
 ## Cached chat with SQLite offline
 
-The [second demo](example/cache/README.md) runs the same queries and mutations
-with a short-lived SQLite worker. The gateway loads snapshots on demand.
-Mutations return after SQLite commits. A hypervisor publishes commit events
-and uploads snapshots to a temporary directory or S3 in the background.
-After setup, run it from `packages/`.
+For a shared store, start with the [second demo](example/cache/README.md).
+The trusted gateway matches commits in memory, encrypts snapshots for
+storage and decrypts them on demand. The client API stays the same.
+The SQLite worker serves a burst and sleeps. After setup, run it from
+`packages/`.
 
 ```sh
 npm run example:cache
@@ -40,6 +40,21 @@ npm run example:cache
 
 See [Scaling WebSocket gateways](../docs/gateways.md) for a design with
 one SQLite writer and independent subscription indexes across processes.
+
+## Gateway encryption across a restart
+
+The [third demo](example/encrypted/README.md) starts a second gateway with
+an empty cache. It decrypts a snapshot from a shared KV store and restores
+a WebSocket subscription with zero SQLite wakes. The next post wakes the
+worker once. Run from `packages/` after setup.
+
+```sh
+npm run example:encrypted
+npm run bench:gateway -- 10000
+```
+
+The [benchmark guide](bench/README.md) covers encryption, worker reuse,
+indexed queries and matching at one million subscriptions.
 
 ## Infer a client from Zod schemas and server handlers
 

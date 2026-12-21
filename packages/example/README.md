@@ -1,17 +1,19 @@
-# Two ways to run the same chat app
+# Three chat examples
 
-These are **two independent demos**. Each starts its own server and client,
-uses a fresh temporary SQLite database, and cleans up when it exits. Run
-either one first.
+Run any demo on its own. Each starts its own server and client, uses a fresh
+temporary SQLite database and cleans up when it exits.
 
-| Demo | Entry point | What stays online between requests |
+| Demo | Entry point | What to watch |
 | --- | --- | --- |
-| [Live chat](#live-chat) | [`main.ts`](main.ts) | One process holds SQLite and the WebSocket connections. |
-| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | A gateway holds WebSockets. A hypervisor starts SQLite on demand and publishes changes in the background. |
+| [Live chat](#live-chat) | [`main.ts`](main.ts) | SQLite stays open while the server pushes new messages. |
+| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | The gateway serves a subscription from memory and encrypts snapshots for files or S3. |
+| [Gateway encryption](encrypted/README.md) | [`encrypted/main.ts`](encrypted/main.ts) | A fresh gateway decrypts a shared KV snapshot and restores a subscription while SQLite sleeps. |
 
-Both use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
-the shared TypeScript types. Inside `cache/`, the import `../app.js` points
-to the compiled version of that file. Each demo has its own `main.ts`.
+All three use [`app.ts`](app.ts) for the `recent` query, the `post` mutation
+and the shared TypeScript types. The import `../app.js` points to the
+compiled version of that file. The two gateway demos share the
+[server](cache/serve.ts), [worker](cache/launch.ts) and
+[encryption adapter](cache/store.ts).
 
 ## Setup
 
@@ -88,5 +90,16 @@ npm --prefix packages run example:cache
 
 Watch `wakes` stay at 1 when the client subscribes. See the
 [cached chat sequence diagram](cache/README.md#request-sequence) for the
-four worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
+two worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
 replace the temporary file store.
+
+## Gateway encryption
+
+```sh
+npm --prefix packages run example:encrypted
+```
+
+Watch gateway B restore the subscription with `wakes: 0`. The next post
+starts SQLite once and updates the same WebSocket. See the
+[sequence diagram](encrypted/README.md#request-sequence) and
+[benchmarks](../bench/README.md).

@@ -340,6 +340,11 @@ infers its types from the app through a type-only import. The
 validation. Clients send the schema inputs and handlers receive the parsed
 values, including defaults. Zod is optional.
 
+Trusted workers can call these operations locally. `app.evaluate(name, args,
+request)` returns data, version and native read sets. `await app.mutate(name,
+args, request)` returns data and the committed version. Both use the same
+argument validation and handlers as HTTP.
+
 ```ts
 import { createClient } from '@danthegoodman/sqlive-client'
 import type { ChatApi } from './app.js'
@@ -351,13 +356,16 @@ const stop = client.subscribe('recent', { room: 7 }, messages => {
 await client.mutate('post', { room: 7, body: 'Hello' })
 ```
 
-The [two chat demos](packages/example/README.md) share one app. Live chat
-keeps SQLite open. In [cached chat](packages/example/cache/README.md), a
-gateway loads snapshots on demand and serves subscribers while SQLite is
-offline. Mutations return after commit while a hypervisor publishes events
-and saves snapshots in the background.
-The [SDK guide](packages/README.md) also shows how to share a contract
-that both client and server can type-check.
+The [three chat demos](packages/example/README.md) share one typed app.
+[Live chat](packages/example/README.md#live-chat) keeps SQLite open.
+[Cached chat](packages/example/cache/README.md) lets the worker sleep between
+bursts while a trusted gateway holds active results in memory and encrypts
+snapshots for files or S3. [Gateway encryption](packages/example/encrypted/README.md)
+shows a fresh gateway decrypting a saved snapshot and restoring a WebSocket
+subscription without waking SQLite.
+
+See the [SDK guide](packages/README.md) for shared client and server types and
+the [benchmarks](packages/bench/README.md) for worker and storage costs.
 
 ## Node.js
 

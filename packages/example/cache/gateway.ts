@@ -1,17 +1,19 @@
 import { CommitEvent, ReadSet, ReadSetIndex } from '@danthegoodman/sqlive'
-import { isCall, isCommand, paths, type Failure, type Result } from '@danthegoodman/sqlive-protocol'
+import { isCall, isCommand, paths, type Failure } from '@danthegoodman/sqlive-protocol'
 import type { Socket } from '@danthegoodman/sqlive-server'
 import { recentQuery, type RecentQuery } from './key.js'
 import { serial, type Notice } from './fanout.js'
 import type { Hypervisor } from './hypervisor.js'
-import type { ObjectStore, Snapshot } from './store.js'
+import type { Snapshots, Snapshot } from './store.js'
 import type { Page } from './worker.js'
 
+const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
 const failure = { error: { code: 'invalid_args', message: 'Invalid chat request' } }
 
 interface Entry {
   query: RecentQuery
-  result: Result
+  version: number
+  body: string
   // A per-user query usually has just one listener.
   listeners?: Watch | Set<Watch>
 }
@@ -24,7 +26,8 @@ interface Watch {
 }
 
 function deliver({ socket, close, id, entry }: Watch) {
-  try { socket.send(JSON.stringify({ id, ...entry.result })) } catch { close() }
+  // The validated numeric subscription id is the only per-listener field.
+  try { socket.send('{"id":' + id + ',' + entry.body.slice(1)) } catch { close() }
 }
 
 function decode(notice: Notice) {
@@ -35,7 +38,7 @@ function decode(notice: Notice) {
   } catch { /* Treat an unreadable event as a reset. */ }
 }
 
-export function gateway(host: Hypervisor, get: ObjectStore['get']) {
+export function gateway(host: Hypervisor, get: Snapshots['get']) {
   const queue = serial()
   const pages = new Map<string, Entry>()
   const index = new ReadSetIndex<string>()
@@ -54,14 +57,15 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
 
   function install(query: RecentQuery, page: Page, set = ReadSet.deserialize(Buffer.from(page.readSet, 'base64'))) {
     const { key } = query
-    const result = { data: page.data, version: page.version }
+    const body = JSON.stringify({ data: page.data, version: page.version })
     index.insert(key, set)
     const existing = pages.get(key)
     if (existing) {
-      existing.result = result
+      existing.body = body
+      existing.version = page.version
       return existing
     }
-    const entry: Entry = { query, result, listeners: undefined }
+    const entry: Entry = { query, body, version: page.version }
     pages.set(key, entry)
     return entry
   }
@@ -105,11 +109,11 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
     const event = decode(notice)
     const affected = new Set(event ? index.affected(event) : pages.keys())
     if (notice.version > checked + 1) {
-      for (const [key, page] of pages) if (page.result.version < notice.version - 1) affected.add(key)
+      for (const [key, page] of pages) if (page.version < notice.version - 1) affected.add(key)
     }
     for (const key of affected) {
       const entry = pages.get(key)
-      if (!entry || entry.result.version >= notice.version) continue
+      if (!entry || entry.version >= notice.version) continue
       if (!entry.listeners) { evict(entry); continue }
       const page = await host.refresh(entry.query, notice.version)
       if (pages.get(key) !== entry) continue // last socket left during the refresh
@@ -131,6 +135,7 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
 
   return {
     get stats() { return { ...host.stats, hits } },
+    sleep: host.sleep,
     async fetch(request: Request) {
       const path = new URL(request.url).pathname
       const call: unknown = await request.json().catch(() => null)
@@ -138,21 +143,20 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
         // Mutations bypass the read queue, which may be waiting for storage.
         if (path === paths.mutate && call.name === 'post') {
           const reply = await host.mutate(call)
-          return Response.json(reply, { status: 'error' in reply ? 400 : 200 })
+          return Response.json(reply, { status: 'error' in reply ? 400 : 200, headers })
         }
         if (path === paths.query && call.name === 'recent') {
           const query = recentQuery(call.args)
           if (query) {
-            const result = await queue.run(async () => {
+            return queue.run(async () => {
               const entry = await read(query)
-              if ('error' in entry) return entry
+              if ('error' in entry) return Response.json(entry, { status: 400, headers })
               if (!entry.listeners) {
                 idle.add(entry)
                 if (idle.size > 128) evict(idle.values().next().value!)
               }
-              return entry.result
+              return new Response(entry.body, { headers })
             })
-            return Response.json(result, { status: 'error' in result ? 400 : 200 })
           }
         }
       }
@@ -187,6 +191,7 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
             const { id } = cmd
             stop(id)
             if (cmd.type === 'unsubscribe') return
+            if (active.size >= 256) return socket.close(1008, 'Too many subscriptions')
             const query = cmd.name === 'recent' && recentQuery(cmd.args)
             const entry = query ? await read(query) : failure
             if ('error' in entry) {
@@ -203,7 +208,7 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
             else if (entry.listeners) entry.listeners = new Set([entry.listeners, watch])
             else entry.listeners = watch
             active.set(id, watch)
-            socket.send(JSON.stringify({ id, ...entry.result }))
+            deliver(watch)
           }).catch(() => socket.close(1011, 'Subscription failed'))
         },
         close,
@@ -216,6 +221,7 @@ export function gateway(host: Hypervisor, get: ObjectStore['get']) {
     },
     close() {
       unsubscribe()
+      for (const socket of sockets) socket.close(1001, 'Closing')
       sockets.clear()
       for (const entry of pages.values()) evict(entry)
     },
