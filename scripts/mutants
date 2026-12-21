@@ -40,7 +40,6 @@ READ_SET_CODEC = "crates/live/src/read_set/codec.rs"
 CONSTRAINTS = "crates/live/src/constraints.rs"
 COMPARE = "crates/live/src/compare.rs"
 INDEX = "crates/live/src/index.rs"
-STORE = "crates/live/src/index/store.rs"
 HASH = "crates/live/src/hash.rs"
 CHAT = "examples/chat/src/lib.rs"
 NODE_VALUES = "crates/node/src/values.rs"
@@ -867,45 +866,16 @@ MUTANTS = [
     ),
     (
         "a gateway writes a plaintext snapshot",
-        [("packages/example/cache/store.ts", "box.seal([1, file], snapshot)", "Buffer.from(JSON.stringify(snapshot))")],
+        [("packages/example/cache/store.ts", "Buffer.concat([iv, body, cipher.final(), cipher.getAuthTag()])", "Buffer.from(JSON.stringify(snapshot))")],
     ),
     (
         "gateway skips replay after a cold GET",
         [("packages/example/cache/gateway.ts", "host.feed.since(saved.version)", "host.feed.since(host.feed.version)")],
     ),
     (
-        "private index misses moves out of a room",
-        [(STORE, "[&change.old, &change.new]", "[&change.new]")],
-    ),
-    (
-        "private index ignores the LIMIT window",
-        [(STORE, "changes.iter().any(|change| read.affected_by(change))", "true")],
-    ),
-    (
-        "private index loses the upper bin of a range",
-        [(STORE, "vec![a >> shift, b >> shift]", "vec![a >> shift]")],
-    ),
-    (
-        "private index forgets all but the first query dependency",
-        [("crates/node/index.js", "Array.from(reads, handleOf)", "Array.from(reads.slice(0, 1), handleOf)")],
-    ),
-    (
-        "confidential gateway refreshes idle queries",
-        [("packages/example/confidential/gateway.ts", "if (entry?.listeners) active.push(entry.request)",
-          "if (entry) active.push(entry.request)")],
-    ),
-    (
         "a burst starts a worker for every request",
-        [("packages/example/launch.ts", "clearTimeout(timer) if (!worker) {",
+        [("packages/example/cache/launch.ts", "clearTimeout(timer) if (!worker) {",
           "await sleep(); if (!worker) {")],
-    ),
-    (
-        "worker exits without flushing private subscriptions",
-        [("packages/example/confidential/worker.ts", "store.flush() } finally {", "} finally {")],
-    ),
-    (
-        "confidential gateway retains pages after worker loss",
-        [("packages/example/confidential/gateway.ts", "worker.onLoss(reset)", "")],
     ),
     (
         "local mutation ignores the supplied arguments",

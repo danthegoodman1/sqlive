@@ -24,8 +24,8 @@ stream since a valid older object can still be stale.
 This design trusts the gateway with plaintext. Bound the cache, keep
 customer data out of logs and restrict [process dumps](https://man7.org/linux/man-pages/man5/core.5.html).
 Commit events contain raw rows. Protect the fanout stream and any retained
-log separately. For a gateway that only handles ciphertext, see
-[tenant-side matching](#when-only-the-tenant-and-client-can-read-results).
+log separately. Run the [gateway encryption demo](../packages/example/encrypted/README.md)
+to see a new gateway recover a subscription from a shared KV store.
 
 SqLive supplies the [read sets and commit events](../README.md#send-commits-to-independent-gateways).
 As in [cached chat](../packages/example/cache/README.md), the hypervisor
@@ -236,24 +236,3 @@ old and new values from every table touched by a transaction.
 - **Gateway restart.** Clients reconnect to any gateway. Rebuild its local
   index from snapshots and replay. Keep each page's last checked version
   separate from its read set's original query version.
-
-## When only the tenant and client can read results
-
-Use [confidential chat](../packages/example/confidential/README.md).
-The trusted worker uses a [private index](../README.md#keep-a-private-index-between-wakes)
-to match each commit locally. The gateway only needs a mapping from
-opaque IDs to encrypted pages, encrypted requests and listeners.
-
-The example has one gateway and a volatile cache. To distribute it across
-gateways, scope IDs and keys by tenant, database generation and authorization
-group. Use one durable ordered stream per database. Publish affected IDs
-and versions, including an empty list for unrelated commits. Keep raw
-events and read sets in the tenant. Combine interested gateways' requests
-by ID so the worker can refresh each active query once. Gateways drop stale
-pages and accept only updates that cover the required version.
-
-Record pending work durably before acknowledging a mutation. Before sleep,
-flush the private index and hand off publication to a durable retry mechanism.
-On reconnect, replay from the page version through the live stream. A gap,
-lost registration or uncertain handoff requires invalidating the affected
-cache generation and resubscribing. A durable page cache is optional.

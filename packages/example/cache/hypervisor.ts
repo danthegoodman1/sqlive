@@ -2,9 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { setImmediate, setTimeout } from 'node:timers/promises'
 import type { Call } from '@danthegoodman/sqlive-protocol'
-import { tenantWorker } from '../launch.js'
-import { serial } from '../transport.js'
-import { fanout, type Notice } from './fanout.js'
+import { fanout, serial, type Notice } from './fanout.js'
+import { tenantWorker } from './launch.js'
 import type { RecentQuery } from './key.js'
 import type { Snapshots } from './store.js'
 import type { Mutation, Page } from './worker.js'
@@ -40,7 +39,7 @@ export async function hypervisor(database: string, put: Snapshots['put'], idleMs
   const writer = serial()
   const events = publisher()
   const snapshots = publisher()
-  const worker = tenantWorker(new URL('worker.js', import.meta.url), database, idleMs)
+  const worker = tenantWorker(database, idleMs)
   const stats = { get wakes() { return worker.starts }, evaluations: 0 }
 
   // A tiny local checkpoint belongs to the database. It contains no query state.

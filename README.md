@@ -280,30 +280,6 @@ update counts when it changes a column the table's `columns()` list, or any colu
 when `every_column()` is set. A table in an event's `whole_tables` affects each read
 set whose `reads_rows_of(table)` is true.
 
-## Keep a private index between wakes
-
-When a tenant's SQLite worker sleeps, `ReadSetStore` keeps its dependencies
-in a separate SQLite file. The worker can match a commit on its next wake
-without loading every subscription into memory.
-
-```rust
-let mut store = sqlive::ReadSetStore::open("queries.db")?;
-store.set("inbox", &[messages.read_set, counts.read_set])?;
-let affected = store.affected(&event)?;
-store.flush()?;
-```
-
-`set` replaces all reads for a string key. Pass `&[]` to remove it.
-`affected` returns each matching key once in sorted order, including staged
-changes. `flush` commits the batch. Dropping the store or a failed replacement
-discards the unflushed batch. Application writes commit separately.
-
-Use one owner and one private file per database generation. The index can
-contain bound values. Feed commits in order. After a gap, a lost batch or
-an index error, rebuild affected subscriptions before serving cached results.
-The [confidential chat worker](packages/example/confidential/worker.ts)
-shows how to keep this state inside the tenant.
-
 ## Save and restore read sets
 
 Save a read set alongside a cached result to resume watching it in another
@@ -381,16 +357,15 @@ await client.mutate('post', { room: 7, body: 'Hello' })
 ```
 
 The [three chat demos](packages/example/README.md) share one typed app.
-For a shared snapshot store, start with [cached chat](packages/example/cache/README.md).
-The trusted gateway keeps active results in memory and encrypts entire
-snapshots before writing them to storage. Clients use the ordinary API
-while the worker sleeps between bursts.
-
 [Live chat](packages/example/README.md#live-chat) keeps SQLite open.
-[Confidential chat](packages/example/confidential/README.md) also keeps
-plaintext out of the gateway by matching changes inside the tenant.
-See the [benchmarks](packages/bench/README.md) for the tradeoffs and the
-[SDK guide](packages/README.md) for shared client and server types.
+[Cached chat](packages/example/cache/README.md) lets the worker sleep between
+bursts while a trusted gateway holds active results in memory and encrypts
+snapshots for files or S3. [Gateway encryption](packages/example/encrypted/README.md)
+shows a fresh gateway decrypting a saved snapshot and restoring a WebSocket
+subscription without waking SQLite.
+
+See the [SDK guide](packages/README.md) for shared client and server types and
+the [benchmarks](packages/bench/README.md) for worker and storage costs.
 
 ## Node.js
 

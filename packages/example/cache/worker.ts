@@ -42,7 +42,7 @@ async function run(call: Job): Promise<Page | Mutation | number> {
 try {
   for await (const [call] of inbox) {
     if (call === 'sleep') break
-    process.send!({ result: await run(call) })
+    process.send!(await run(call))
   }
 } finally {
   changes.close()

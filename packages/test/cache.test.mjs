@@ -14,6 +14,7 @@ import { recentParams, recentSql } from '../example/dist/app.js'
 import { gateway } from '../example/dist/cache/gateway.js'
 import { hypervisor } from '../example/dist/cache/hypervisor.js'
 import { recentQuery, snapshotKey } from '../example/dist/cache/key.js'
+import { watchRoom, withGateway } from '../example/dist/cache/serve.js'
 import { encryptedSnapshots, fileStore, s3Store } from '../example/dist/cache/store.js'
 
 async function setup(t) {
@@ -133,6 +134,7 @@ test('a file holds only ciphertext and damaged pages are refreshed from SQLite',
 })
 
 test('independent gateways share an encrypted S3 object only within the same scope and query', async t => {
+  assert.throws(() => encryptedSnapshots(randomBytes(32)), /two 256-bit keys/)
   const secret = randomBytes(64)
   const snapshots = encryptedSnapshots(secret)
   const { key } = recentQuery({ room: 7 })
@@ -170,6 +172,39 @@ test('independent gateways share an encrypted S3 object only within the same sco
   assert.equal(await encryptedSnapshots(randomBytes(64)).wrap(swapped).get(key), undefined)
   saved = saved.subarray(0, 8)
   assert.equal(await reader.get(key), undefined)
+})
+
+test('a new gateway restores a WebSocket from encrypted storage before waking SQLite', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sqlive-encrypted-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const database = join(dir, 'chat.db')
+  const secret = randomBytes(64)
+  const objects = new Map()
+  const get = t.mock.fn(async name => objects.get(name))
+  const snapshots = () => encryptedSnapshots(secret).wrap({
+    get, async put(name, bytes) { objects.set(name, bytes) },
+  })
+  const first = { id: 1, body: 'First message' }
+  await withGateway(database, snapshots(), async client => {
+    await client.mutate('post', { room: 7, body: first.body })
+    assert.deepEqual(await client.query('recent', { room: 7 }), [first])
+  })
+  assert.equal(objects.size, 1)
+  const [[name, bytes]] = objects
+  assert.ok(!bytes.includes(first.body))
+  await withGateway(database, snapshots(), async (client, app) => {
+    assert.equal(get.mock.callCount(), 1, 'boot needs no GET')
+    const updates = watchRoom(client, 7)
+    assert.deepEqual((await updates.read()).value, [first])
+    assert.deepEqual(app.stats, { wakes: 0, evaluations: 0, hits: 1 })
+    await client.mutate('post', { room: 7, body: 'Live update' })
+    assert.deepEqual((await updates.read()).value, [{ id: 2, body: 'Live update' }, first])
+    assert.deepEqual(app.stats, { wakes: 1, evaluations: 1, hits: 1 })
+  })
+  assert.equal(get.mock.callCount(), 2, 'only the initial query and cold subscription read storage')
+  assert.equal(objects.size, 1)
+  assert.notDeepEqual(objects.get(name), bytes)
+  assert.ok(!objects.get(name).includes('Live update'))
 })
 
 test('one-off reads evict the oldest idle query and leave active rooms alone', async t => {

@@ -255,21 +255,6 @@ export declare class ReadSetIndex<K extends number | string = number | string> {
   affected(event: CommitEvent): K[]
 }
 
-/** Private SQLite catalog for one database. All methods run synchronously. */
-export declare class ReadSetStore {
-  /** Use a separate file with a single owner. */
-  constructor(path: string)
-  /** Replace the dependencies of a query. An empty array removes the key. */
-  set(key: string, reads: readonly ReadSet[]): void
-  /** Distinct matching keys in UTF-8 order, including staged changes. */
-  affected(event: CommitEvent): string[]
-  /** Durably commit all staged changes together. */
-  flush(): void
-  /** Discard unflushed changes and close. */
-  close(): void
-  [Symbol.dispose](): void
-}
-
 /**
  * The `code` an error carries: SQLite's name for a SQLite failure, such as
  * `SQLITE_CONSTRAINT_UNIQUE`, or one of SqLive's own.

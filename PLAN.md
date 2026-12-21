@@ -696,12 +696,12 @@ Status ledger:
 | Complete | Work | Reduce SDK and gateway subscription overhead | SDK tests vary the number of reads per evaluation. Gateway tests cover shared listeners, disconnects during refresh and bounded retention of one-off reads. |
 | Complete | Example | Key snapshots by SQL and arguments | File and MinIO checks verify the object path. Tests cover changes to SQL, argument types, defaults and presigned paths. |
 
-## Encrypted snapshots and confidential chat
+## Gateway encryption and worker reuse
 
 | Status | Type | Item | Evidence |
 | --- | --- | --- | --- |
-| Complete | Example | [Gateway encryption](packages/example/cache/README.md) | A real MinIO run stored a single encrypted object. A second process verified the page, version and read set. Tests cover wrong keys, swapped objects, bad ciphertext and 100 listeners. |
-| Complete | Work | Share a worker across a burst | Both demos wake twice. Recovery tests block the last publication, lose a final commit notice and kill a worker with unflushed metadata. |
-| Complete | API | Persist a private index of read sets | Rust and Node tests exercise replacement, removal, rollback, selective reads, range boundaries and multiple dependencies. The simulator compares both indexes with every saved read set and checks live results against fresh SQL. |
-| Complete | Example | [Tenant-side matching](packages/example/confidential/README.md) | The optional tenant worker calls typed local operations, sends the commit receipt, matches privately and refreshes each active ID once. Two sockets receive the same update. |
-| Complete | Benchmark | [Burst, query and storage measurements](packages/bench/README.md) | With encrypted storage, 100 posts took 9.23 s with separate workers and 0.70 s in one burst. At one million subscriptions the optional private catalog took 139.7 MB and a verified cold lookup read a median 88 KiB. |
+| Complete | Example | [Encrypt shared snapshots](packages/example/cache/README.md) | Five successive Node processes shared one encrypted MinIO object. Restoring an older object triggered one SQLite refresh, then the next process served the repaired page without a wake. Tests cover wrong keys, swapped objects, bad ciphertext and 100 listeners. |
+| Complete | Example | [Restore a subscription after a gateway restart](packages/example/encrypted/README.md) | A new gateway serves the initial WebSocket result with zero worker starts. A post wakes SQLite once, refreshes the same socket and replaces the encrypted object without another GET. |
+| Complete | API | Call typed mutations locally in the SQLite worker | SDK tests cover the committed version, arguments and errors. The chat worker uses the same operations as the HTTP server. |
+| Complete | Work | Share a worker across a burst | Tests block publication before and after sleep, lose a final commit notice and verify recovery. A two-gateway check delivered 8,192 updates to 2,048 WebSockets with four initial GETs. |
+| Complete | Benchmark | [Measure worker reuse, encrypted storage and matching](packages/bench/README.md) | With encrypted storage, 100 posts took 9.13 s with separate workers and 0.70 s in one burst. Median matching at one million room queries took 3.42 µs. |

@@ -9,7 +9,6 @@ export interface Message {
 
 const room = z.object({ room: z.number().int().positive() })
 export const recentArgs = room.extend({ limit: z.number().int().min(1).max(50).default(50) })
-export const postArgs = room.extend({ body: z.string().trim().min(1) })
 
 // Within a room, rowid order is message order. Stop after the latest LIMIT rows.
 export const schema = `
@@ -29,7 +28,7 @@ const recent = query({
 })
 
 const post = mutation({
-  args: postArgs,
+  args: room.extend({ body: z.string().trim().min(1) }),
   handler({ tx }, { room, body }) {
     tx.run('INSERT INTO messages (room, body) VALUES (?, ?)', [room, body])
     return { posted: true }

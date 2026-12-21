@@ -41,21 +41,20 @@ npm run example:cache
 See [Scaling WebSocket gateways](../docs/gateways.md) for a design with
 one SQLite writer and independent subscription indexes across processes.
 
-## Confidential chat
+## Gateway encryption across a restart
 
-Use the [third demo](example/confidential/README.md) when the gateway
-must also be unable to read results. Only the tenant worker matches
-changes. It feeds the read sets from
-`app.evaluate` to a private `ReadSetStore` and acknowledges `app.mutate`
-as soon as SQLite commits. The gateway routes encrypted pages by opaque ID
-and serves hits during sleep. Run from `packages/` after setup.
+The [third demo](example/encrypted/README.md) starts a second gateway with
+an empty cache. It decrypts a snapshot from a shared KV store and restores
+a WebSocket subscription with zero SQLite wakes. The next post wakes the
+worker once. Run from `packages/` after setup.
 
 ```sh
-npm run example:confidential
-npm run bench:confidential -- 10000
+npm run example:encrypted
+npm run bench:gateway -- 10000
 ```
 
-See the [benchmark guide](bench/README.md) for burst, history, range and cold storage tests.
+The [benchmark guide](bench/README.md) covers encryption, worker reuse,
+indexed queries and matching at one million subscriptions.
 
 ## Infer a client from Zod schemas and server handlers
 

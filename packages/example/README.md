@@ -1,21 +1,19 @@
-# Three ways to run the same chat app
+# Three chat examples
 
-These are **three independent demos**. Each starts its own server and client,
-uses a fresh temporary SQLite database, and cleans up when it exits. Run
-any one on its own. For a shared snapshot store, start with
-**[cached chat](cache/README.md)**.
+Run any demo on its own. Each starts its own server and client, uses a fresh
+temporary SQLite database and cleans up when it exits.
 
-| Demo | Entry point | What stays online between requests |
+| Demo | Entry point | What to watch |
 | --- | --- | --- |
-| [Live chat](#live-chat) | [`main.ts`](main.ts) | One process holds SQLite and the WebSocket connections. |
-| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | A trusted gateway keeps hot results in memory and encrypts snapshots for shared storage. |
-| [Confidential chat](confidential/README.md) | [`confidential/main.ts`](confidential/main.ts) | A gateway holds sockets and ciphertext. The tenant's SQLite worker keeps a private, persistent index and matches changes when it wakes. |
+| [Live chat](#live-chat) | [`main.ts`](main.ts) | SQLite stays open while the server pushes new messages. |
+| [Cached chat](cache/README.md) | [`cache/main.ts`](cache/main.ts) | The gateway serves a subscription from memory and encrypts snapshots for files or S3. |
+| [Gateway encryption](encrypted/README.md) | [`encrypted/main.ts`](encrypted/main.ts) | A fresh gateway decrypts a shared KV snapshot and restores a subscription while SQLite sleeps. |
 
-All three use [`app.ts`](app.ts) for the `recent` query, the `post` mutation and
-the shared TypeScript types. The import `../app.js` points to the compiled
-version of that file. Both gateways reuse [HTTP and WebSocket handling](transport.ts)
-and [worker startup and idle shutdown](launch.ts).
-Each demo has its own `main.ts`.
+All three use [`app.ts`](app.ts) for the `recent` query, the `post` mutation
+and the shared TypeScript types. The import `../app.js` points to the
+compiled version of that file. The two gateway demos share the
+[server](cache/serve.ts), [worker](cache/launch.ts) and
+[encryption adapter](cache/store.ts).
 
 ## Setup
 
@@ -95,13 +93,13 @@ Watch `wakes` stay at 1 when the client subscribes. See the
 two worker starts and [S3 setup](cache/README.md#use-s3-or-minio) to
 replace the temporary file store.
 
-## Confidential chat
+## Gateway encryption
 
 ```sh
-npm --prefix packages run example:confidential
+npm --prefix packages run example:encrypted
 ```
 
-The cold read starts the worker once. The subscription hits the encrypted
-cache while the worker sleeps. Both posts and the refresh share the second
-wake. See the [sequence diagram](confidential/README.md#request-sequence)
-and [benchmark guide](../bench/README.md).
+Watch gateway B restore the subscription with `wakes: 0`. The next post
+starts SQLite once and updates the same WebSocket. See the
+[sequence diagram](encrypted/README.md#request-sequence) and
+[benchmarks](../bench/README.md).

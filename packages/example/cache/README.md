@@ -86,8 +86,9 @@ the operation, exact SQL and validated positional arguments. For example,
 or limit changes its name. The store sees names, lengths and access patterns.
 
 Use separate keys per tenant, database generation and authorization scope.
-Protect gateway memory, logs, crash dumps and the commit stream. If gateways
-must also be unable to see plaintext, use [confidential chat](../confidential/README.md).
+Protect gateway memory, logs, crash dumps and the commit stream.
+[Gateway encryption across a restart](../encrypted/README.md) shows a
+fresh gateway reading and decrypting the object while SQLite sleeps.
 
 ## Use S3 or MinIO
 

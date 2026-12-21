@@ -25,3 +25,16 @@ export function fanout(version: number) {
     },
   }
 }
+
+// Each user of this helper has its own queue. A slow publisher never holds the writer.
+export function serial() {
+  let tail = Promise.resolve()
+  return {
+    run<T>(work: () => Promise<T>) {
+      const result = tail.then(work)
+      tail = result.then(() => {}, () => {})
+      return result
+    },
+    drain: () => tail,
+  }
+}

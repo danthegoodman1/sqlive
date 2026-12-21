@@ -5,7 +5,7 @@ mod common;
 
 use sqlive::rusqlite::params_from_iter;
 use sqlive::rusqlite::types::Value;
-use sqlive::{CommitEvent, LiveDb, ReadSet, ReadSetIndex, ReadSetStore};
+use sqlive::{CommitEvent, LiveDb, ReadSet, ReadSetIndex};
 use std::collections::BTreeMap;
 
 /// A small deterministic PRNG, so a failure replays.
@@ -177,33 +177,21 @@ fn affected_matches_testing_every_read_set() {
         commit(&db, &sql, &params);
     }
     let mut index = ReadSetIndex::new();
-    let path = common::temp_db("persistent");
-    let mut store = ReadSetStore::open(&path).unwrap();
-    let name = |id| format!("{id:02}");
     let mut brute: BTreeMap<u32, ReadSet> = BTreeMap::new();
     let (mut events, mut hits, mut batches, mut already_seen) = (0, 0, 0, 0);
     let mut earlier: Option<CommitEvent> = None;
     for step in 0..2000 {
-        if step % 113 == 0 {
-            store.flush().unwrap();
-            drop(store);
-            store = ReadSetStore::open(&path).unwrap();
-        }
         match rng.below(10) {
             // Subscribe, or re-run a subscription and replace its read set.
             0..=3 => {
                 let key = rng.below(60) as u32;
                 let (sql, params) = query(&mut rng);
                 let read_set = db.query(&sql, params, |_| Ok(())).unwrap().read_set;
-                store
-                    .set(&name(key), std::slice::from_ref(&read_set))
-                    .unwrap();
                 index.insert(key, read_set.clone());
                 brute.insert(key, read_set);
             }
             4 => {
                 let key = rng.below(60) as u32;
-                store.set(&name(key), &[]).unwrap();
                 assert_eq!(index.remove(&key).is_some(), brute.remove(&key).is_some());
             }
             _ => {
@@ -223,10 +211,6 @@ fn affected_matches_testing_every_read_set() {
                 };
                 let found: Vec<u32> = index.affected(&event).collect();
                 assert_eq!(found, intersecting(&event), "step {step}: {event:?}");
-                assert_eq!(
-                    store.affected(&event).unwrap(),
-                    found.iter().copied().map(name).collect::<Vec<_>>()
-                );
                 events += 1;
                 hits += found.len();
                 batches += usize::from(event.changes.len() > 1);
@@ -236,10 +220,6 @@ fn affected_matches_testing_every_read_set() {
                     let expected = intersecting(earlier);
                     let found: Vec<u32> = index.affected(earlier).collect();
                     assert_eq!(found, expected, "step {step}: {earlier:?}");
-                    assert_eq!(
-                        store.affected(earlier).unwrap(),
-                        expected.iter().copied().map(name).collect::<Vec<_>>()
-                    );
                     already_seen += brute
                         .values()
                         .filter(|read_set| read_set.version() >= earlier.version)
@@ -254,7 +234,6 @@ fn affected_matches_testing_every_read_set() {
     }
     let schema = commit(&db, "CREATE TABLE v (x)", &[]);
     assert_eq!(index.affected(&schema).count(), index.len());
-    assert_eq!(store.affected(&schema).unwrap().len(), index.len());
     assert!(
         events > 500 && hits > 0 && batches > 100 && already_seen > 0,
         "{events} events, {hits} hits, {batches} batches, {already_seen} read sets past an event"
@@ -547,11 +526,9 @@ fn compound_keys_recheck_both_images_and_unknown_columns() -> sqlive::Result<()>
     ];
     let mut index = ReadSetIndex::new();
     let mut brute = BTreeMap::new();
-    let mut store = ReadSetStore::open(":memory:")?;
     for (key, sql) in queries.iter().enumerate() {
         let rs = db.query(sql, (), |_| Ok(()))?.read_set;
         index.insert(key, ReadSet::from_bytes(&rs.to_bytes())?);
-        store.set(&key.to_string(), std::slice::from_ref(&rs))?;
         brute.insert(key, rs);
     }
     for (sql, expected) in [
@@ -570,11 +547,6 @@ fn compound_keys_recheck_both_images_and_unknown_columns() -> sqlive::Result<()>
             .map(|(&k, _)| k)
             .collect::<Vec<_>>();
         assert_eq!(hits, expected, "{sql}");
-        assert_eq!(
-            store.affected(&event)?,
-            expected.iter().map(usize::to_string).collect::<Vec<_>>(),
-            "{sql}"
-        );
         assert_eq!(index.affected(&event).collect::<Vec<_>>(), hits, "{sql}");
     }
     // Drop multiple compound registrations, then reuse those slots.
@@ -678,137 +650,5 @@ fn large_buckets_check_later_rows_and_flush_on_a_change_of_key() -> sqlive::Resu
         .collect();
     assert!(!expected.is_empty() && expected.len() < index.len());
     assert_eq!(index.affected(&event).collect::<Vec<_>>(), expected);
-    Ok(())
-}
-
-#[test]
-fn store_handles_several_reads_per_key_and_discards_unflushed_changes() -> sqlive::Result<()> {
-    let db = common::open("owner", "CREATE TABLE items(k, body)");
-    let path = common::temp_db("private");
-    let read = |k| {
-        db.query("SELECT body FROM items WHERE k=?", [k], |_| Ok(()))
-            .unwrap()
-            .read_set
-    };
-    let (a, b, c) = (read(1), read(2), read(3));
-    let mut store = ReadSetStore::open(&path)?;
-    store.set("both", &[a.clone(), b.clone()])?;
-    store.set("first", &[a])?;
-    store.flush()?;
-    let event = commit(&db, "INSERT INTO items VALUES(1,'one'), (2,'two')", &[]);
-    assert_eq!(store.affected(&event)?, ["both", "first"]);
-    store.set("both", &[c])?;
-    store.set("first", &[])?;
-    assert!(store.affected(&event)?.is_empty());
-    drop(store);
-    let mut store = ReadSetStore::open(&path)?;
-    assert_eq!(store.affected(&event)?, ["both", "first"]);
-    store.set("both", &[read(2)])?;
-    store.set("first", &[])?;
-    store.flush()?;
-    drop(store);
-    let store = ReadSetStore::open(&path)?;
-    assert!(store.affected(&event)?.is_empty());
-    let whole = CommitEvent {
-        version: db.version() + 1,
-        schema_changed: false,
-        changes: vec![],
-        whole_tables: vec!["ITEMS".into()],
-    };
-    assert_eq!(store.affected(&whole)?, ["both"]);
-    drop(store);
-    let conn = sqlive::rusqlite::Connection::open(&path)?;
-    conn.execute("UPDATE entries SET data=x'00'", [])?;
-    drop(conn);
-    assert!(matches!(
-        ReadSetStore::open(path)?.affected(&whole),
-        Err(sqlive::Error::InvalidReadSet)
-    ));
-    Ok(())
-}
-
-#[test]
-fn store_decodes_only_candidates_and_rolls_back_a_failed_batch() -> sqlive::Result<()> {
-    let db = common::open("selective", "CREATE TABLE items(k INTEGER)");
-    let path = common::temp_db("candidates");
-    let point = db
-        .query("SELECT k FROM items WHERE k=7", (), |_| Ok(()))?
-        .read_set;
-    let range = db
-        .query(
-            "SELECT k FROM items WHERE k BETWEEN 100 AND 110",
-            (),
-            |_| Ok(()),
-        )?
-        .read_set;
-    let mut store = ReadSetStore::open(&path)?;
-    store.set("seven", std::slice::from_ref(&point))?;
-    store.set("far", &[range])?;
-    store.flush()?;
-    drop(store);
-
-    let conn = sqlive::rusqlite::Connection::open(&path)?;
-    conn.execute_batch(
-        "UPDATE entries SET data=x'00' WHERE name='far';
-         CREATE TRIGGER fail BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'full'); END;",
-    )?;
-    drop(conn);
-    let mut store = ReadSetStore::open(&path)?;
-    store.set("seven", &[])?;
-    assert!(store.set("other", &[point]).is_err());
-    let event = commit(&db, "INSERT INTO items VALUES (7)", &[]);
-    assert_eq!(store.affected(&event)?, ["seven"]);
-    let event = commit(&db, "INSERT INTO items VALUES (101)", &[]);
-    assert!(matches!(
-        store.affected(&event),
-        Err(sqlive::Error::InvalidReadSet)
-    ));
-    Ok(())
-}
-
-#[test]
-fn store_batches_probe_both_images_and_all_range_endpoints() -> sqlive::Result<()> {
-    let db = common::open(
-        "ranges",
-        "CREATE TABLE t(k, u, body); INSERT INTO t VALUES (-5, 7, 'old')",
-    );
-    let mut store = ReadSetStore::open(":memory:")?;
-    let mut held = BTreeMap::new();
-    for k in -32..=32 {
-        for condition in [
-            "k=?",
-            "k>=?",
-            "k<=?",
-            "k= ? AND u=7",
-            "k BETWEEN ?1 AND ?2",
-            "k>=?1 AND k<?2",
-            "k IN (?1,?2)",
-        ] {
-            let mut params = vec![k];
-            if condition.contains("?2") {
-                params.push(k + 5);
-            }
-            let sql = format!("SELECT body FROM t WHERE {condition}");
-            let set = db.query(&sql, params, |_| Ok(()))?.read_set;
-            let name = format!("{condition}{k}");
-            store.set(&name, std::slice::from_ref(&set))?;
-            held.insert(name, set);
-        }
-    }
-    store.flush()?;
-    for sql in [
-        "UPDATE t SET k=17 WHERE k=-5",
-        "INSERT INTO t VALUES(16,7,'a'),(0,7,'b'),(-17,7,'c'),(25.5,7,'d')",
-        "UPDATE t SET body='new', k=k+1",
-        "DELETE FROM t",
-    ] {
-        let e = commit(&db, sql, &[]);
-        let expected: Vec<_> = held
-            .iter()
-            .filter(|(_, rs)| rs.intersects(&e))
-            .map(|(k, _)| k.clone())
-            .collect();
-        assert_eq!(store.affected(&e)?, expected, "{sql}");
-    }
     Ok(())
 }

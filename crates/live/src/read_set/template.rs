@@ -4,7 +4,6 @@
 
 use super::{Filter, ReadSet, RowChange, TableRead, Tables, Value, Version};
 use crate::Condition;
-use crate::codec::{Decoder, Encoder};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -72,29 +71,6 @@ fn operands(set: &mut ReadSet, mut visit: impl FnMut(&mut Value)) {
             }
         }
     }
-}
-
-// The disk index shares a shape by its canonical bytes. Operand order is
-// part of the store format. The standalone read set wire format stays intact.
-pub(crate) fn split(mut set: ReadSet) -> (Vec<u8>, Vec<u8>) {
-    let mut data = Encoder::new(&std::mem::take(&mut set.version).to_le_bytes());
-    operands(&mut set, |v| {
-        data.value(v);
-        *v = Value::Integer(0);
-    });
-    (set.to_bytes(), data.finish())
-}
-
-pub(crate) fn restore(shape: &[u8], data: &[u8]) -> Option<ReadSet> {
-    let mut set = ReadSet::from_bytes(shape).ok()?;
-    let mut data = Decoder::new(data, b"")?;
-    set.version = Version::from_le_bytes(data.take()?);
-    let mut valid = true;
-    operands(&mut set, |v| match data.value() {
-        Some(value) => *v = value,
-        None => valid = false,
-    });
-    (valid && data.done()).then_some(set)
 }
 
 pub(crate) fn resolve<'a>(values: &'a [Value], operand: &Value) -> &'a Value {

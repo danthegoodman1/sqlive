@@ -185,29 +185,6 @@ returns an independent read set. Neither retains an expanded copy in the index.
 A read set also has `version`, `everyCommit`, `tables` (each `{ name, columns,
 everyColumn, filter }`), `readsRowsOf(table)` and `toString()`.
 
-### Keep an index between wakes
-
-```js
-import { ReadSetStore } from '@danthegoodman/sqlive'
-
-const store = new ReadSetStore('queries.db')
-try {
-  store.set('inbox', [messages.readSet, counts.readSet])
-  const ids = store.affected(event)
-  store.flush()
-} finally {
-  store.close()
-}
-```
-
-Use a separate private SQLite file with one owner per database generation.
-Calls are synchronous. `set` replaces every read set for a Unicode string key.
-An empty array removes the key. `affected` sees staged changes and returns the
-matching keys once each in UTF-8 order. `flush` commits the batch. Closing
-the store discards unflushed changes. Application commits are independent.
-Apply events in order and invalidate cached results on a gap, lost batch
-or index failure. The file can contain bound parameters.
-
 ### Save and restore read sets
 
 ```js
