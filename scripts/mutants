@@ -133,6 +133,11 @@ MUTANTS = [
         "commits wait for the WAL only at checkpoints",
         [(DB, 'conn.pragma_update(None, "synchronous", "FULL")?;', 'conn.pragma_update(None, "synchronous", "NORMAL")?;')],
     ),
+    # SQLite calls fdatasync on Linux alone.
+    *([(
+        "SQLite syncs commits with fsync",
+        [(".cargo/config.toml", "-DHAVE_FDATASYNC=1", "-DHAVE_FDATASYNC=0")],
+    )] if sys.platform == "linux" else []),
     (
         "a commit that failed is published anyway",
         [(DB, "Ok(seen) if seen + 1 == version => Err(error.into()),",
@@ -1015,7 +1020,9 @@ def run(cwd, env, command):
     """The finished process, or None if it ran past the step timeout. The
     step runs in its own process group, which is killed however the step
     ends, so a hung test binary never outlives it."""
-    process = subprocess.Popen(command, cwd=cwd, env={**os.environ, **env},
+    # The shell's SQLite flags would override the copy's .cargo/config.toml.
+    inherited = {name: value for name, value in os.environ.items() if name != "LIBSQLITE3_FLAGS"}
+    process = subprocess.Popen(command, cwd=cwd, env={**inherited, **env},
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                start_new_session=True)
     try:

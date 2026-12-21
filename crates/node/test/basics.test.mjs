@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -18,6 +19,13 @@ test('the CommonJS and ES module entries export the same classes', () => {
   const cjs = require('../index.js')
   assert.equal(cjs.LiveDb, LiveDb)
   assert.equal(cjs.ReadSet, ReadSet)
+})
+
+// SQLite falls back to `fsync` when `.cargo/config.toml` stops reaching its build.
+test('on Linux, commits sync with fdatasync', { skip: process.platform !== 'linux' }, () => {
+  const binding = require('../binding.js')
+  const { id } = Object.values(require.cache).find((module) => module.id.endsWith('.node') && module.exports === binding)
+  assert.ok(readFileSync(id).includes('\0fdatasync\0'), `${id} does not import fdatasync`)
 })
 
 test('values round-trip with their storage classes', async (t) => {
