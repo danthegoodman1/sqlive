@@ -132,7 +132,7 @@ async function writes() {
       if (sync) {
         db.writeSync((tx) => tx.run(INSERT, [i % 100, i, BODY]))
         // Yields between commits, as a server between requests.
-        await new Promise((resolve) => setImmediate(resolve))
+        await setImmediate()
       } else {
         await db.write((tx) => tx.run(INSERT, [i % 100, i, BODY]))
       }

@@ -24,6 +24,17 @@ cargo add sqlive-rs
 The crate bundles SQLite built with `SQLITE_ENABLE_PREUPDATE_HOOK`. For Node.js,
 `npm install @danthegoodman/sqlive` ([Node.js](#nodejs)).
 
+On Linux, add this to your project's `.cargo/config.toml`:
+
+```toml
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"
+```
+
+SQLite then commits with `fdatasync` in place of `fsync`, which halves the wait for
+the drive once commits [overwrite the WAL](#writes). Commits stay as durable. The npm
+package is built this way.
+
 ## Open a database
 
 ```rust
@@ -481,7 +492,7 @@ await db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (?, ?)'
 
 Measured on an Intel Core Ultra 9 285 (24 cores) with a Micron 2 TB NVMe drive
 (ext4), Linux 7.0, Rust 1.98.0, and the SQLite that rusqlite 0.41 bundles. Databases
-live on the drive unless noted, since every commit waits for fsync.
+live on the drive unless noted, since every commit waits for it to sync.
 
 ```console
 cargo run --release -p sqlive-bench [writes|queries|index|ranges|scaling|memory|restored]
@@ -496,14 +507,19 @@ settings, WAL and `synchronous = FULL`. Rows are chat rows with a 60-byte body.
 
 | Workload | SqLive commits/s | SqLive rows/s | rusqlite rows/s | SqLive / rusqlite |
 | --- | ---: | ---: | ---: | ---: |
-| Insert 1 row per commit | 232 | 232 | 231 | 1.00 |
-| Insert 1,000 rows per commit | 148 | 147,521 | 144,276 | 1.02 |
-| Update 1,000 rows per commit | 179 | 178,608 | 225,373 | 0.79 |
-| Delete 1,000 rows per commit | 151 | 150,899 | 158,668 | 0.95 |
+| Insert 1 row per commit | 350 | 350 | 315 | 1.11 |
+| Insert 1,000 rows per commit | 212 | 212,028 | 231,118 | 0.92 |
+| Update 1,000 rows per commit | 349 | 349,398 | 401,845 | 0.87 |
+| Delete 1,000 rows per commit | 294 | 293,978 | 312,086 | 0.94 |
 
-Every commit waits for fsync, about 4.3 ms on this drive, so the drive sets the pace
-and the ratios move between runs: across three runs they ranged from 0.79 to 1.02.
-With the databases on tmpfs (`SQLIVE_BENCH_DIR`), where fsync costs nothing, what
+Every commit waits for the drive to sync, so the drive sets the pace and the ratios
+move between runs: across three runs they ranged from 0.80 to 1.11. A sync takes about
+4 ms while the WAL grows, since the drive also flushes the file's new size. After the
+first checkpoint, commits overwrite the WAL from its start and a sync takes about 2 ms.
+Both sides build SQLite with [`HAVE_FDATASYNC`](#install); without it, every sync takes
+4 ms.
+
+With the databases on tmpfs (`SQLIVE_BENCH_DIR`), where a sync costs nothing, what
 SqLive itself adds shows:
 
 | Workload on tmpfs | SqLive commits/s | SqLive rows/s | rusqlite rows/s | SqLive / rusqlite |
@@ -723,14 +739,15 @@ room. The server and the load generator share the machine.
 
 | Rooms × viewers each | Posts/s | Delivered | Delivery p50 | p90 | p99 | Server RSS | Server CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 × 10 | 100 | 30,000 of 30,000 | 4.6 ms | 8.8 ms | 35.2 ms | 226 MB | 38% of a core |
-| 10 × 1,000 | 50 | 1,500,000 of 1,500,000 | 6.1 ms | 10.6 ms | 19.5 ms | 221 MB | 114% of a core |
-| 1,000 × 1 | 400 asked, 222 reached | 6,000 of 6,000 | 67.0 ms | 79.4 ms | 125.3 ms | 57 MB | 16% of a core |
+| 1,000 × 10 | 100 | 30,000 of 30,000 | 3.5 ms | 5.7 ms | 7.5 ms | 227 MB | 50% of a core |
+| 10 × 1,000 | 50 | 1,500,000 of 1,500,000 | 6.2 ms | 8.6 ms | 11.1 ms | 230 MB | 182% of a core |
+| 1,000 × 1 | 400 asked, 382 reached | 6,000 of 6,000 | 39.9 ms | 47.3 ms | 82.7 ms | 51 MB | 33% of a core |
 
-- Delivery takes about one commit: the post's own fsync is 4.3 ms at the median.
+- Delivery takes about one commit: at 100 posts per second, a post takes 3.0 ms at the
+  median.
 - 10,000 viewers joined in 1.1 s, about 9,300 per second, and each held about 20 KB of
   server memory, most of it connection buffers.
-- Posts top out at 222 per second, the drive's fsync rate for single-row commits.
+- Posts top out at about 380 per second, the drive's sync rate for single-row commits.
   Asked for more, posts queue, and delivery waits behind them. Batching several posts
   into one commit would raise the ceiling.
 - Every commit changes every room's counters, so each viewer gets its counters at
@@ -767,10 +784,10 @@ pool suits queries that run longer than that. Building the 100,000 read sets too
 
 | Writes on the drive, rows/s | Rust | Node `write` | Node `writeSync` |
 | --- | ---: | ---: | ---: |
-| Insert 1 row per commit | 239 | 242 | 243 |
-| Insert 1,000 rows per commit | 151,443 | 121,470 | 122,623 |
-| Update 1,000 rows per commit | 193,140 | 202,161 | 209,055 |
-| Delete 1,000 rows per commit | 170,298 | 161,722 | 161,283 |
+| Insert 1 row per commit | 350 | 334 | 352 |
+| Insert 1,000 rows per commit | 212,028 | 160,520 | 178,332 |
+| Update 1,000 rows per commit | 349,398 | 332,315 | 349,422 |
+| Delete 1,000 rows per commit | 293,978 | 273,489 | 298,975 |
 
 | Writes on tmpfs, rows/s | Rust | Node `write` | Node `writeSync` |
 | --- | ---: | ---: | ---: |
@@ -779,7 +796,7 @@ pool suits queries that run longer than that. Building the 100,000 read sets too
 | Update 1,000 rows per commit | 1,628,531 | 1,522,088 | 1,769,155 |
 | Delete 1,000 rows per commit | 1,648,565 | 1,421,712 | 1,628,857 |
 
-On the drive, fsync sets the pace in both. On tmpfs, `write` adds about 16 µs to a
+On the drive, syncs set the pace in both. On tmpfs, `write` adds about 16 µs to a
 commit, for the hops to the writer thread and back, and each `tx.run` costs about
 0.8 µs more than a Rust statement, for the call and its SQL text and parameters.
 
@@ -788,11 +805,11 @@ how long the event loop stalled:
 
 | Commits by | Timer ticks | Gap p50 | p99 | Max |
 | --- | ---: | ---: | ---: | ---: |
-| `write` | 3,952 | 1.06 ms | 1.94 ms | 2.01 ms |
-| `writeSync` | 999 | 4.03 ms | 7.90 ms | 9.99 ms |
+| `write` | 2,733 | 1.09 ms | 1.69 ms | 2.15 ms |
+| `writeSync` | 999 | 2.10 ms | 4.95 ms | 9.88 ms |
 
 `write` leaves the loop free while the drive syncs; `writeSync` holds it for each
-fsync.
+sync.
 
 ## Example: live chat
 

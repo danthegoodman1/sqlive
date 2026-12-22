@@ -1,3 +1,10 @@
+# SQLite calls `fsync` unless its build promises a working `fdatasync`, which
+# skips the file's timestamps. A commit that overwrites the WAL then waits for
+# one flush of the drive instead of two. This changes Linux builds alone:
+# SQLite calls `fsync` on macOS either way, and Windows has neither.
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"
+
 # A Node addon is a shared library, which musl targets build only against a
 # dynamic C runtime.
 [target.x86_64-unknown-linux-musl]

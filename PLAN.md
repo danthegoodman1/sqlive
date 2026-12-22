@@ -705,3 +705,12 @@ Status ledger:
 | Complete | API | Call typed mutations locally in the SQLite worker | SDK tests cover the committed version, arguments and errors. The chat worker uses the same operations as the HTTP server. |
 | Complete | Work | Share a worker across a burst | Tests block publication before and after sleep, lose a final commit notice and verify recovery. A two-gateway check delivered 8,192 updates to 2,048 WebSockets with four initial GETs. |
 | Complete | Benchmark | [Measure worker reuse, encrypted storage and matching](packages/bench/README.md) | With encrypted storage, 100 posts took 9.13 s with separate workers and 0.70 s in one burst. Median matching at one million room queries took 3.42 µs. |
+
+## Commit sync cost
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Commit with `fdatasync` on Linux | `.cargo/config.toml` builds SQLite with `HAVE_FDATASYNC`, so the Node addons carry it. Rust apps set the flag themselves, as the README's "Install" shows. |
+| Complete | Test | Each commit syncs the WAL once | `crates/live/tests/syncs.rs` counts SQLite's calls: ten commits make ten syncs. The simulator's VFS replaces those calls, so its crash tests cover when SQLite syncs. |
+| Complete | Test | The addon imports `fdatasync` | `on Linux, commits sync with fdatasync` in `crates/node/test/basics.test.mjs` reads the loaded addon's imports, and catches `SQLite syncs commits with fsync`. |
+| Complete | Benchmark | Same code with the flag off and on | 1,000 single-row commits on the drive ran at 232 a second with `fsync` and 350 with `fdatasync`. `chat-load 1000 1000 400 15` reached 217 and 382 posts a second, with median delivery at 73.0 ms and 39.9 ms. |
