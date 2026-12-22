@@ -46,18 +46,13 @@ for mutations and sharing a contract with the client.
   check does, runs for each subscription. Take everything that varies by caller
   from `request` or the arguments. Subscribe messages over 1,024 characters
   each run alone.
-- Each run gets its own copy of the arguments, of what the parser returns and of
-  `request`, so a parser or handler may change them in place. A copy covers plain
-  objects, arrays, `Map`, `Set` and `Date`. Every run shares class instances, such as
-  a database handle or a session object on `request`, so leave those unchanged.
-- A getter on a copy runs on that copy and returns copies too, so change an object
-  through the property that holds it. A getter that caches may keep values it loads,
-  such as a session, but a part of `this` belongs to one run.
-- The copied `request` is a plain `Request`, whose `json()` and other standard members
-  are `Request`'s own. It keeps every property its host set, and what a class that
-  extends `Request` adds, whose methods run on the original. Assigning to one of
-  these properties changes the copy alone. Copies share one body, which can be read
-  once. A mutation's copy aborts when the original does.
+- Each run gets its own copy of the arguments and of what the parser returns, so a
+  parser or handler may change them in place. A copy covers plain objects, arrays,
+  `Map`, `Set` and `Date`. Every run shares class instances.
+- Handlers get the `request` your host passed. After each run of a query, SqLive puts
+  back its headers and own properties, so `request.user ??= load()` loads again on the
+  next run. Every run shares what those properties hold, such as a session, so leave
+  that unchanged in a query. A mutation's changes stay, so it can save a session.
 - A handler that catches a failed query and returns a result runs again after any
   commit, since SQLite does not say which rows would mend the query.
 - Trusted workers can call the same typed operations locally.

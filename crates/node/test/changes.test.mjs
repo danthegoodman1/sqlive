@@ -182,6 +182,7 @@ test('nothing a caller does to a subscription changes what it reads', async (t) 
   const subscription = db.subscribe(sql, { list: 5, blob: buffer })
   const { value } = await subscription.next()
   new Uint8Array(buffer)[0] = 0
+  assert.ok(subscription.params.hasOwnProperty('list'))
   subscription.params.list = 6
   subscription.params.blob[0] = 0
   assert.throws(() => { subscription.params = { list: 6 } }, TypeError)

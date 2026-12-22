@@ -85,10 +85,8 @@ function cloneParam(value) {
 function cloneParams(params) {
   if (params === undefined || params === null) return params
   if (Array.isArray(params)) return params.map(cloneParam)
-  // Without a prototype, `__proto__` is an ordinary name.
-  const copy = Object.create(null)
-  for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value)
-  return copy
+  // It defines each property, so `__proto__` is an ordinary name.
+  return Object.fromEntries(Object.entries(params).map(([key, value]) => [key, cloneParam(value)]))
 }
 
 // Rows. Native calls pack every row's values into a buffer of tags and

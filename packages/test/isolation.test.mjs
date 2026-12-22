@@ -138,166 +138,91 @@ test('what a handler changes on the request reaches neither its next run nor its
   assert.equal(request.headers.get('x-id'), null)
 })
 
-test('a run’s request carries its URL, method, headers and the properties its host set', t => {
+test('handlers get the host’s own request, which can lead to its user', async t => {
   const { db } = setup(t)
-  const session = { roles: ['admin'] }
-  const request = Object.assign(new Request('http://localhost/path?q=1', { headers: { cookie: 'a=b' } }), { session })
+  const users = new WeakMap()
+  const user = ({ request }) => users.get(request) ?? null
+  const app = defineApp({
+    db,
+    queries: {
+      // A caller without a user would see every room.
+      rooms: query({ args: any, handler: context => context.db.query('SELECT id FROM rooms WHERE :user IS NULL OR owner = :user', { user: user(context) }) }),
+    },
+    mutations: { whoami: mutation({ args: any, handler: user }) },
+  })
+  t.after(() => app.close())
+  db.writeSync(tx => tx.exec("INSERT INTO rooms VALUES (2, 'bo')"))
+  const known = request => { users.set(request, 'ann'); return request }
+  const post = (path, name) => known(new Request('http://localhost/_sqlive/' + path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, args: {} }),
+  }))
+  const socket = open(app, known(requestFor('ann')))
+  socket.subscribe(1, 'rooms', {})
+  db.writeSync(tx => tx.exec("INSERT INTO rooms VALUES (3, 'ann'), (4, 'bo')"))
+  await tick()
+  assert.deepEqual(socket.last(1).data, [{ id: 1 }, { id: 3 }])
+  assert.deepEqual(app.evaluate('rooms', {}, known(requestFor('ann'))).data, [{ id: 1 }, { id: 3 }])
+  assert.deepEqual((await (await app.fetch(post('query', 'rooms'))).json()).data, [{ id: 1 }, { id: 3 }])
+  assert.equal((await app.mutate('whoami', {}, known(requestFor('ann')))).data, 'ann')
+  assert.equal((await (await app.fetch(post('mutate', 'whoami'))).json()).data, 'ann')
+})
+
+test('a query leaves its request’s headers and own properties as they were', t => {
+  const { db } = setup(t)
+  let edit
   const app = defineApp({
     db, mutations: {},
     queries: {
-      seen: query({
+      edit: query({ args: any, handler: ({ request }) => edit(request) ?? null }),
+      outer: query({
         args: any,
         handler({ request }) {
-          request.session.roles.push('extra')
-          return [request instanceof Request, request.url, request.method, request.headers.get('cookie'), request.session.roles.length]
+          request.user = 'outer'
+          app.evaluate('edit', {}, request)
+          return [request.user, request.headers.get('x-user')]
         },
       }),
     },
   })
-  for (let run = 0; run < 2; run++) {
-    assert.deepEqual(app.evaluate('seen', {}, request).data, [true, 'http://localhost/path?q=1', 'GET', 'a=b', 2])
-  }
-  assert.deepEqual(session, { roles: ['admin'] })
-})
-
-// Calls a query, twice, whose handler is `read`.
-function seen(t, request, read) {
-  const { db } = setup(t)
-  const app = defineApp({ db, mutations: {}, queries: { seen: query({ args: any, handler: ({ request }) => read(request) }) } })
-  app.evaluate('seen', {}, request)
-  return app.evaluate('seen', {}, request).data
-}
-
-test('a run’s request keeps hidden properties, symbols and references its host set', t => {
-  const user = { name: 'ann', roles: ['reader'] }
-  const principal = Symbol('principal')
-  const request = Object.assign(requestFor('ann'), { user, allowed: new Set([user]), [principal]: user })
-  request.context = { request, headers: request.headers }
-  Object.defineProperty(request, 'hidden', { value: user })
-  Object.defineProperty(request, 'session', { get() { return { user, id: this.headers.get('x-user') } } })
-  Object.defineProperty(request, 'private', { get() { throw new Error('signed out') } })
-  assert.deepEqual(seen(t, request, own => {
-    own.user.roles.push('admin')
-    own.headers.set('x-user', 'bo')
-    assert.throws(() => own.private, /signed out/)
-    return [own.allowed.has(own.user), own[principal] === own.user, own.hidden === own.user, own.session.user === own.user,
-      own.session.id, own.user.roles.length, own.context.request === own, own.context.headers === own.headers, Object.keys(own)]
-  }), [true, true, true, true, 'bo', 2, true, true, ['user', 'allowed', 'context']])
-  assert.equal(request.headers.get('x-user'), 'ann')
-  const quiet = new Request('http://localhost/', { mode: 'no-cors' })
-  assert.equal(seen(t, quiet, own => own.mode), 'no-cors')
-  assert.deepEqual(user.roles, ['reader'])
-})
-
-test('a session its host loads or replaces through accessors stays apart from what a run changes', t => {
-  const { db } = setup(t)
-  const app = defineApp({
-    db, mutations: {},
-    queries: {
-      load: query({ args: any, handler: () => ({ user: 'ann', roles: [] }) }),
-      visit: query({
-        args: any,
-        handler({ request }) {
-          const { user, roles } = request.session
-          roles.push('admin')
-          request.session = { user: 'bo', roles }
-          return [user, request.session.user, roles.length]
-        },
-      }),
-    },
-  })
-  const request = requestFor('ann')
-  let session
+  const kind = Symbol('kind')
+  const request = Object.assign(requestFor('ann'), { user: 'ann', gone: 1, empty: undefined, [kind]: 'human' })
+  request.headers.append('cookie', 'a=1')
+  request.headers.append('cookie', 'b=2')
+  Object.defineProperty(request, 'hidden', { value: 1, writable: true, configurable: true })
+  let loads = 0
   Object.defineProperty(request, 'session', {
-    get: () => session ??= app.evaluate('load', {}, requestFor('ann')).data,
-    set(value) { session = value },
-  })
-  for (let run = 0; run < 3; run++) assert.deepEqual(app.evaluate('visit', {}, request).data, ['ann', 'bo', 1])
-  assert.deepEqual(session, { user: 'ann', roles: [] })
-})
-
-test('a run’s request keeps what a class extending Request adds', t => {
-  class Authenticated extends Request {
-    #user = { roles: ['reader'] }
-    get user() { return this.#user }
-    allows(role) { return this.#user.roles.includes(role) }
-  }
-  const request = new Authenticated('http://localhost/', { headers: { 'x-id': '1' } })
-  assert.deepEqual(seen(t, request, own => {
-    own.user.roles.push('admin')
-    own.headers.set('x-id', own.headers.get('x-id') + '!')
-    return [own.user.roles, own.allows('reader'), own.allows('admin'), own.headers.get('x-id')]
-  }), [['reader', 'admin'], true, false, '1!'])
-})
-
-test('requests that share a session object keep their HTTP calls apart', async t => {
-  const { db } = setup(t)
-  const visit = ({ request }) => [request.session.visits.push(1), request.bodyUsed]
-  const app = defineApp({
-    db,
-    queries: { visit: query({ args: any, handler: visit }) },
-    mutations: { visit: mutation({ args: any, handler: visit }) },
-  })
-  const session = { visits: [] }
-  for (const path of ['query', 'mutate', 'query', 'mutate']) {
-    const request = new Request('http://localhost/_sqlive/' + path, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'visit', args: {} }),
-    })
-    const response = await app.fetch(Object.assign(request, { session }))
-    assert.deepEqual((await response.json()).data, [1, true])
-  }
-  assert.deepEqual(session, { visits: [] })
-})
-
-test('a copied request forwards, clones and aborts like the original', async t => {
-  const { db } = setup(t)
-  const abort = new AbortController()
-  let listeners = 0
-  const { addEventListener, removeEventListener } = EventTarget.prototype
-  const app = defineApp({
-    db,
-    queries: { aborted: query({ args: any, handler: ({ request }) => request.signal.aborted }) },
-    mutations: {
-      forward: mutation({
-        args: any,
-        async handler({ request }) {
-          request.headers.delete('authorization')
-          const clone = request.clone()
-          const sent = new Request(request)
-          return [sent.redirect, sent.credentials, sent.headers.get('authorization'), await sent.text(),
-            clone.headers.get('authorization'), await clone.text()]
-        },
-      }),
-      reread: mutation({ args: any, handler: ({ request }) => request.text().catch(error => error.name) }),
-      wait: mutation({
-        args: any,
-        async handler({ tx, request }) {
-          tx.exec('DELETE FROM messages')
-          abort.abort(new Error('gone'))
-          request.signal.throwIfAborted()
-          return null
-        },
-      }),
+    configurable: true,
+    get() {
+      const value = { load: ++loads }
+      Object.defineProperty(this, 'session', { value })
+      return value
     },
   })
-  const post = (body = 'hello') => new Request('http://localhost/', {
-    method: 'POST', body, headers: { authorization: 'token' }, redirect: 'manual', credentials: 'include', signal: abort.signal,
-  })
-  assert.deepEqual((await app.mutate('forward', {}, post())).data, ['manual', 'include', null, 'hello', null, 'hello'])
-  const used = post()
-  await used.text()
-  assert.equal((await app.mutate('reread', {}, used)).data, 'TypeError')
-  const request = post()
-  t.mock.method(request.signal, 'addEventListener', function (...args) { listeners++; return addEventListener.apply(this, args) })
-  t.mock.method(request.signal, 'removeEventListener', function (...args) { listeners--; return removeEventListener.apply(this, args) })
-  assert.equal(app.evaluate('aborted', {}, request).data, false)
-  await assert.rejects(app.mutate('wait', {}, request), /gone/)
-  assert.equal(listeners, 0)
-  assert.equal(app.evaluate('aborted', {}, request).data, true)
-  assert.equal(db.query('SELECT count(*) n FROM messages').rows[0].n, 3)
+  const state = () => [Object.getOwnPropertyDescriptors(request), [...request.headers]]
+  const before = state()
+  for (edit of [
+    own => { own.user = 'bo'; own.empty = 0; own[kind] = 'bot'; own.hidden = 2 },
+    own => { delete own.gone; own.extra = 1; own[Symbol('extra')] = 1 },
+    own => { own.headers.set('x-user', 'bo'); own.headers.append('x-extra', '1') },
+    own => { own.headers.delete('cookie'); own.headers.append('x-user', 'bo') },
+    own => { own.session.load = 0 },
+    own => { own.user = 'bo'; own.headers.delete('x-user'); throw new Error('failed') },
+  ]) {
+    try { app.evaluate('edit', {}, request) } catch (error) { assert.match(error.message, /failed/) }
+    assert.deepEqual(state(), before)
+  }
+  edit = own => own.session.load
+  assert.deepEqual([app.evaluate('edit', {}, request).data, app.evaluate('edit', {}, request).data], [2, 3])
+  edit = own => { own.user = 'inner'; own.headers.set('x-user', 'inner') }
+  assert.deepEqual(app.evaluate('outer', {}, request).data, ['outer', 'ann'])
+  assert.deepEqual(state(), before)
+  edit = own => own?.user
+  for (const [stub, user] of [[undefined, null], [{ user: 'ann' }, 'ann'], [Object.freeze(requestFor('ann')), null]]) {
+    assert.equal(app.evaluate('edit', {}, stub).data, user)
+  }
 })
 
-test('local mutations get their own request, and read its body', async t => {
+test('what a mutation changes on its request stays, so a session can be saved', async t => {
   const { db } = setup(t)
   const app = defineApp({
     db, queries: {},
@@ -305,20 +230,19 @@ test('local mutations get their own request, and read its body', async t => {
       visit: mutation({
         args: any,
         async handler({ request }) {
-          request.headers.set('x-visits', Number(request.headers.get('x-visits')) + 1)
           request.session.visits++
-          return [request.headers.get('x-visits'), request.session.visits, request.body && await request.text()]
+          request.headers.delete('authorization')
+          const sent = new Request(request)
+          return [request.session.save(), sent.headers.get('authorization'), await sent.text()]
         },
       }),
+      none: mutation({ args: any, handler: () => 1 }),
     },
   })
-  const plain = Object.assign(requestFor('ann'), { session: { visits: 0 } })
-  for (let run = 0; run < 2; run++) assert.deepEqual((await app.mutate('visit', {}, plain)).data, ['1', 1, null])
-  const posted = Object.assign(new Request('http://localhost/', { method: 'POST', body: 'hello' }), { session: { visits: 0 } })
-  assert.deepEqual((await app.mutate('visit', {}, posted)).data, ['1', 1, 'hello'])
-  assert.equal(posted.bodyUsed, true)
-  assert.equal(posted.headers.get('x-visits'), null)
-  assert.deepEqual([plain.session, posted.session], [{ visits: 0 }, { visits: 0 }])
+  const session = { visits: 0, save: () => session.visits }
+  const post = () => Object.assign(new Request('http://localhost/', { method: 'POST', body: 'hello', headers: { authorization: 'token' } }), { session })
+  for (const visits of [1, 2]) assert.deepEqual((await app.mutate('visit', {}, post())).data, [visits, null, 'hello'])
+  assert.equal((await app.mutate('none', {}, undefined)).data, 1)
 })
 
 test('a query that fails runs again after a commit that changes only rows', async t => {

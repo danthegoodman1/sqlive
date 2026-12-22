@@ -1,7 +1,7 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
 import type { Contract, Mutations, Parser, Queries, QueryContext } from './operations.js'
-import { copy, copyRequest } from './isolate.js'
+import { copy, remember } from './isolate.js'
 import { Subscriptions, type Evaluation, type Run } from './subscriptions.js'
 
 export * from './operations.js'
@@ -153,7 +153,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     const readSets: ReadSet[] = []
     let personal = false
     let failed = false
-    let own: Request | undefined
+    let restore: (() => void) | undefined
     const context: QueryContext = {
       db: {
         query<R>(sql: string, params?: Params): R[] {
@@ -169,7 +169,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
       get request() {
         personal = true
-        return own ??= copyRequest(request)
+        restore ??= remember(request)
+        return request
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
       set request(value) {
@@ -183,6 +184,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       return { data, version: snapshot.version, readSets, personal: () => personal }
     } finally {
       snapshot.close()
+      restore?.()
     }
   }
 
@@ -191,21 +193,12 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { data, version, readSets }
   }
 
-  async function commit(name: string, args: unknown, request: Request) {
+  function commit(name: string, args: unknown, request: Request) {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.mutations, name)
     const input = parse(operation.args, args)
-    const controller = new AbortController()
-    const abort = () => controller.abort(request.signal.reason)
-    request.signal.addEventListener('abort', abort)
-    try {
-      const own = copyRequest(request, controller.signal)
-      // Serialization is part of the transaction. A bad result must roll back.
-      return await db.write(async tx => encode(await operation.handler({ tx, request: own }, input)))
-    } finally {
-      // A host can use one request for many calls.
-      request.signal.removeEventListener('abort', abort)
-    }
+    // Serialization is part of the transaction. A bad result must roll back.
+    return db.write(async tx => encode(await operation.handler({ tx, request }, input)))
   }
 
   async function fetch(request: Request): Promise<Response> {

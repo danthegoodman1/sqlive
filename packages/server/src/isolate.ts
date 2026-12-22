@@ -1,7 +1,7 @@
 import { types } from 'node:util'
 
-// A subscription runs its handler again after each commit. These copies keep what
-// one run changes in place from reaching a later run or another caller.
+// A subscription runs its handler again after each commit. These keep what one run
+// changes in place from reaching a later run or another caller.
 
 /** Whether a value is a plain object, whatever realm made it. */
 function isPlain(prototype: object | null) {
@@ -44,20 +44,19 @@ function graph() {
     } else {
       return item
     }
-    pair(item, made)
+    copies.set(item, made)
+    // A getter can return part of the copy it runs on.
+    copies.set(made, made)
     pending.push(() => {
       for (const key of Reflect.ownKeys(item)) {
         if (key === 'length' && Array.isArray(item)) continue
-        property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)
+        const { value, get, set, enumerable } = Object.getOwnPropertyDescriptor(item, key)!
+        Object.defineProperty(made, key, get || set
+          ? { get: get && getter(get), set, enumerable, configurable: true }
+          : { value: visit(value, theirs), writable: true, enumerable, configurable: true })
       }
     })
     return made
-  }
-
-  /** Records that `made` is the copy of `item`. A getter can return part of the copy it runs on. */
-  function pair(item: object, made: object) {
-    copies.set(item, made)
-    copies.set(made, made)
   }
 
   /**
@@ -73,76 +72,41 @@ function graph() {
     return own
   }
 
-  /** Gives `made` a copy of a property. A getter runs on `made`, and returns copies. */
-  function property(made: object, key: PropertyKey, { value, get, set, enumerable }: PropertyDescriptor, theirs = none) {
-    Object.defineProperty(made, key, get || set
-      ? { get: get && getter(get), set, enumerable, configurable: true }
-      : { value: visit(value, theirs), writable: true, enumerable, configurable: true })
-  }
-
-  function fill() {
-    for (let next = pending.pop(); next; next = pending.pop()) next()
-  }
   function whole<T>(value: T, theirs = none): T {
     const made = visit(value, theirs) as T
-    fill()
+    for (let next = pending.pop(); next; next = pending.pop()) next()
     return made
   }
-  return { whole, property, fill, pair }
+  return whole
 }
 
-/** Accessors that keep an assignment on the copy, where a host's setter could store it for later runs. */
-function assignable(key: PropertyKey, get: (() => unknown) | undefined, enumerable?: boolean): PropertyDescriptor {
-  return {
-    get,
-    set(value: unknown) { Object.defineProperty(this, key, { value, writable: true, enumerable, configurable: true }) },
-    enumerable,
-  }
-}
-
+/** A copy of plain data. A getter on it runs on the copy, and returns copies. */
 export function copy<T>(value: T): T {
-  return graph().whole(value)
+  return graph()(value)
 }
 
 /**
- * A request like the one given, with its own headers, the properties its host set,
- * and the members that a class extending `Request` adds. Both read one body.
- *
- * The copy starts out aborted if the original is, and otherwise follows `signal`
- * when given one. Following the original's own would leave a listener on it.
+ * Returns a function that puts a request's headers and own properties back as they are
+ * now. A socket's runs share one request, so what a run stores there, as
+ * `request.user ??= load()` does, would go stale in the runs after it. What those
+ * properties hold belongs to the host, and keeps its changes.
  */
-export function copyRequest(request: Request, signal?: AbortSignal): Request {
-  const { url, method, headers, body, bodyUsed, mode, referrer, referrerPolicy, credentials, cache, redirect, integrity } = request
-  const used = body && (bodyUsed || body.locked)
-  const made = new Request(url, {
-    method, headers, referrer, referrerPolicy, credentials, cache, redirect, integrity,
-    // Fetch refuses to construct a request that navigates, or one in no-cors mode with a stream.
-    mode: mode === 'navigate' || (body && mode === 'no-cors') ? undefined : mode,
-    signal: request.signal.aborted ? request.signal : signal,
-    keepalive: request.keepalive && !body,
-    body: used ? new ReadableStream() : body,
-    duplex: 'half',
-  } as RequestInit)
-  // Reading a used body fails, on the copy too.
-  if (used) void made.body!.cancel()
-  const { property, fill, pair } = graph()
-  pair(request, made)
-  pair(request.headers, made.headers)
-  pair(request.signal, made.signal)
-  for (const key of Reflect.ownKeys(request)) {
-    if (key === 'url' || key === 'method' || key === 'headers' || Object.hasOwn(made, key)) continue
-    const own = Object.getOwnPropertyDescriptor(request, key)!
-    property(made, key, own.get || own.set ? assignable(key, own.get, own.enumerable) : own)
-  }
-  for (let from = Object.getPrototypeOf(request); from && from !== Request.prototype; from = Object.getPrototypeOf(from)) {
-    for (const key of Reflect.ownKeys(from)) {
-      if (key in Request.prototype || Object.hasOwn(made, key)) continue
-      const { value, get, enumerable } = Object.getOwnPropertyDescriptor(from, key)!
-      // These may need private fields, which only the original has.
-      property(made, key, typeof value === 'function' ? { value: value.bind(request), enumerable }
-        : get ? assignable(key, get.bind(request), enumerable) : { value, enumerable })
+export function remember(request: Request): () => void {
+  if (!request) return () => {}
+  const headers = request.headers as Headers | undefined
+  const entries = typeof headers?.append === 'function' ? [...headers] : undefined
+  const own = Object.getOwnPropertyDescriptors(request) as Record<PropertyKey, PropertyDescriptor>
+  return () => {
+    for (const key of Reflect.ownKeys(request)) if (!Object.hasOwn(own, key)) Reflect.deleteProperty(request, key)
+    for (const key of Reflect.ownKeys(own)) {
+      const was = own[key]!
+      const now = Reflect.getOwnPropertyDescriptor(request, key)
+      if (!now || !Object.is(now.value, was.value) || now.get !== was.get || now.set !== was.set) Reflect.defineProperty(request, key, was)
     }
+    if (!headers || !entries) return
+    const current = [...headers]
+    if (current.length === entries.length && current.every(([name, value], i) => name === entries[i]![0] && value === entries[i]![1])) return
+    for (const [name] of current) headers.delete(name)
+    for (const [name, value] of entries) headers.append(name, value)
   }
-  fill()
-  return made
 }

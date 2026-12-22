@@ -895,57 +895,45 @@ MUTANTS = [
           "const text = encode(update); send(() => text)")],
     ),
     (
-        "an SDK handler keeps its changes to the request",
-        [("packages/server/src/index.ts", "own ??= copyRequest(request)", "own ??= request")],
+        "an SDK query keeps what it stored on its request",
+        [("packages/server/src/index.ts", "restore?.()", "void restore")],
     ),
     (
-        "an SDK mutation keeps its changes to the request",
-        [("packages/server/src/index.ts", "const own = copyRequest(request, controller.signal)", "const own = request")],
+        "an SDK query keeps properties it adds to its request",
+        [(ISOLATE, "if (!Object.hasOwn(own, key)) Reflect.deleteProperty(request, key)", "void key")],
     ),
     (
-        "an SDK mutation outlives its aborted request",
-        [("packages/server/src/index.ts", "copyRequest(request, controller.signal)", "copyRequest(request)")],
+        "an SDK query keeps symbol and hidden properties it changes",
+        [(ISOLATE, "for (const key of Reflect.ownKeys(own)) {", "for (const key of Object.keys(own)) {")],
     ),
     (
-        "an SDK mutation leaves a listener on its request",
-        [("packages/server/src/index.ts", "request.signal.removeEventListener('abort', abort)", "void abort")],
+        "an SDK query keeps its changes to its request's headers",
+        [(ISOLATE, "for (const [name] of current) headers.delete(name)", "return")],
     ),
     (
-        "an SDK run loses hidden and symbol properties of its request",
-        [(ISOLATE, "Reflect.ownKeys(request)", "Object.keys(request)")],
+        "an SDK handler gets another object for its request",
+        [("packages/server/src/index.ts", "restore ??= remember(request) return request",
+          "restore ??= remember(request); return new Request(request)")],
     ),
     (
-        "an SDK run's request splits a value two properties share",
-        [(ISOLATE, "property(made, key, own.get || own.set", "graph().property(made, key, own.get || own.set")],
+        "an SDK mutation gets another object for its request",
+        [("packages/server/src/index.ts", "operation.handler({ tx, request }, input)", "operation.handler({ tx, request: request && new Request(request) }, input)")],
     ),
     (
-        "an SDK run's request loses what its class adds",
-        [(ISOLATE, "from && from !== Request.prototype;", "from && !(from instanceof Request) && from !== Request.prototype;")],
+        "a getter runs on the object an SDK handler's copy came from",
+        [(ISOLATE, "{ get: get && getter(get), set,", "{ get: get && getter(get.bind(item)), set,")],
     ),
     (
-        "an SDK mutation cannot read its request's body",
-        [(ISOLATE, "body: used ? new ReadableStream() : body", "body: used ? new ReadableStream() : null")],
-    ),
-    (
-        "an SDK run reads a used body as empty",
-        [(ISOLATE, "if (used) void made.body!.cancel()", "")],
+        "a copy of a copy splits a value nested in what its getter returns",
+        [(ISOLATE, "{ value: visit(value, theirs), writable", "{ value: visit(value, none), writable")],
     ),
     (
         "an SDK run changes an object from another realm",
         [(ISOLATE, "return !prototype || !Object.getPrototypeOf(prototype)", "return !prototype || prototype === Object.prototype")],
     ),
     (
-        "a getter runs on the object an SDK handler's copy came from",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)",
-          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from, theirs)")],
-    ),
-    (
         "a copy of a copy splits what its getter returns",
         [(ISOLATE, "|| theirs(item)) return item", ") return item")],
-    ),
-    (
-        "a request's properties lead back to the original",
-        [(ISOLATE, "pair(request, made)", ""), (ISOLATE, "pair(request.headers, made.headers)", "")],
     ),
     (
         "a getter hands an SDK handler the original value",
@@ -958,15 +946,6 @@ MUTANTS = [
     (
         "a copy of a copy splits a value its getter kept from an earlier one",
         [(ISOLATE, "item => copies.get(item) === item || theirs(item)", "theirs === none ? item => copies.get(item) === item : theirs")],
-    ),
-    (
-        "a copy of a copy splits a value nested in what its getter returns",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)",
-          "property(made, key, Object.getOwnPropertyDescriptor(item, key)!)")],
-    ),
-    (
-        "an SDK run replaces its host's session through a setter",
-        [(ISOLATE, "own.get || own.set ? assignable(key, own.get, own.enumerable) : own", "own")],
     ),
     (
         "an SDK handler changes a default its parser keeps",
@@ -1147,7 +1126,8 @@ MUTANTS = [
     ),
     (
         "a subscription drops a parameter named __proto__",
-        [(NODE_JS, "const copy = Object.create(null)", "const copy = {}")],
+        [(NODE_JS, "return Object.fromEntries(Object.entries(params).map(([key, value]) => [key, cloneParam(value)]))",
+          "const copy = {}; for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value); return copy")],
     ),
     (
         "a buffer from another realm stays shared",
