@@ -878,8 +878,8 @@ MUTANTS = [
         [("packages/server/src/index.ts", "return exact ? key : undefined", "void exact; return key")],
     ),
     (
-        "SDK subscriptions share runs whatever the length of their arguments",
-        [("packages/server/src/index.ts", "text.length <= maxShared", "text.length > 0")],
+        "SDK subscriptions with long arguments share runs",
+        [("packages/server/src/index.ts", "const maxShared = 1024", "const maxShared = 8192")],
     ),
     (
         "an SDK error that cannot be encoded stops every subscription",

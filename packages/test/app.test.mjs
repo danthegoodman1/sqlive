@@ -351,7 +351,24 @@ test('viewers share only when their original arguments match exactly', async t =
   assert.deepEqual(zeros.map(x => x.at(-1).data), ['0', 'negative', 'null', 'Infinity'].map(n => [n, 'next']))
 })
 
-test('subscriptions with long arguments each run alone', async t => {
+test('subscriptions share runs only for messages up to 1,024 characters', async t => {
+  const { app, db, runs } = setup(t)
+  const command = pad => ({ type: 'subscribe', id: 1, name: 'message', args: { room: 1, pad } })
+  const spare = 1024 - JSON.stringify(command('')).length
+  for (const [length, expected] of [[spare, [1]], [spare + 1, [1, 1]]]) {
+    const viewers = [1, 2].map(() => subscribe(app, 'message', command('p'.repeat(length)).args))
+    runs.length = 0
+    db.writeSync(tx => tx.run('UPDATE messages SET body = ?', [String(length)]))
+    await tick()
+    assert.deepEqual(runs, expected)
+    for (const { peer, updates } of viewers) {
+      assert.equal(updates.at(-1).data, String(length))
+      peer.close()
+    }
+  }
+})
+
+test('deeply nested arguments subscribe', async t => {
   const { app, db } = setup(t)
   const updates = []
   const depth = 100_000
