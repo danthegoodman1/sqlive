@@ -24,17 +24,18 @@ function isPlain(object) {
   return prototype === null || Object.getPrototypeOf(prototype) === null
 }
 
+const COLLECTIONS = new Set(['[object Map]', '[object Set]', '[object URLSearchParams]', '[object Headers]', '[object FormData]'])
+
 /**
  * Whether an object holds its values some other way than under named properties, as a
- * map, URLSearchParams, promise or date does. Every parameter would bind `NULL`.
+ * map, URLSearchParams, promise or date does. The parameters it holds would bind `NULL`.
  */
 function isContainer(object) {
   return (
     ArrayBuffer.isView(object) ||
     types.isAnyArrayBuffer(object) ||
     (!isPlain(object) && (
-      types.isMap(object) ||
-      types.isSet(object) ||
+      COLLECTIONS.has(Object.prototype.toString.call(object)) ||
       types.isPromise(object) ||
       types.isDate(object) ||
       types.isRegExp(object) ||

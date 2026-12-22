@@ -167,7 +167,7 @@ test('handlers get the host’s own request, which can lead to its user', async 
   assert.equal((await (await app.fetch(post('mutate', 'whoami'))).json()).data, 'ann')
 })
 
-test('a query leaves its request’s headers and own properties as they were', t => {
+test('what a query assigns to its request is undone', t => {
   const { db } = setup(t)
   let edit
   const app = defineApp({
@@ -184,8 +184,7 @@ test('a query leaves its request’s headers and own properties as they were', t
       }),
     },
   })
-  const kind = Symbol('kind')
-  const request = Object.assign(requestFor('ann'), { user: 'ann', gone: 1, empty: undefined, [kind]: 'human' })
+  const request = Object.assign(requestFor('ann'), { user: 'ann', gone: 1, empty: undefined })
   request.headers.append('cookie', 'a=1')
   request.headers.append('cookie', 'b=2')
   Object.defineProperty(request, 'hidden', { value: 1, writable: true, configurable: true })
@@ -201,8 +200,9 @@ test('a query leaves its request’s headers and own properties as they were', t
   const state = () => [Object.getOwnPropertyDescriptors(request), [...request.headers]]
   const before = state()
   for (edit of [
-    own => { own.user = 'bo'; own.empty = 0; own[kind] = 'bot'; own.hidden = 2 },
-    own => { delete own.gone; own.extra = 1; own[Symbol('extra')] = 1 },
+    own => { own.user = 'bo'; own.empty = 0; own.hidden = 2 },
+    own => { delete own.gone; own.extra = 1 },
+    own => { Object.defineProperty(own, 'user', { writable: false, enumerable: false }) },
     own => { own.headers.set('x-user', 'bo'); own.headers.append('x-extra', '1') },
     own => { own.headers.delete('cookie'); own.headers.append('x-user', 'bo') },
     own => { own.session.load = 0 },
@@ -216,10 +216,108 @@ test('a query leaves its request’s headers and own properties as they were', t
   edit = own => { own.user = 'inner'; own.headers.set('x-user', 'inner') }
   assert.deepEqual(app.evaluate('outer', {}, request).data, ['outer', 'ann'])
   assert.deepEqual(state(), before)
+  // Frameworks keep state they load once under symbols.
+  const cache = Symbol('cache')
+  edit = own => { own[cache] = 1 }
+  app.evaluate('edit', {}, request)
+  assert.equal(request[cache], 1)
   edit = own => own?.user
   for (const [stub, user] of [[undefined, null], [{ user: 'ann' }, 'ann'], [Object.freeze(requestFor('ann')), null]]) {
     assert.equal(app.evaluate('edit', {}, stub).data, user)
   }
+})
+
+test('a result’s getters see what the handler assigned, and leave nothing behind', async t => {
+  const { db } = setup(t)
+  const app = defineApp({
+    db, mutations: {},
+    queries: {
+      rooms: query({
+        args: any,
+        handler(context) {
+          context.request.user = context.request.headers.get('x-user')
+          context.request.headers.set('x-role', 'reader')
+          return context.db.query('SELECT id, owner FROM rooms ORDER BY id').map(room => ({
+            id: room.id,
+            get mine() { return room.owner === context.request.user },
+            get role() { return context.request.headers.get('x-role') },
+            get messages() { return context.request.count ??= context.db.query('SELECT count(*) n FROM messages')[0].n },
+          }))
+        },
+      }),
+    },
+  })
+  t.after(() => app.close())
+  const request = Object.assign(requestFor('ann'), { user: 'host' })
+  const socket = open(app, request)
+  socket.subscribe(1, 'rooms', {})
+  for (const messages of [3, 4]) {
+    const expected = [{ id: 1, mine: true, role: 'reader', messages }]
+    assert.deepEqual(socket.last(1).data, expected)
+    const call = new Request('http://localhost/_sqlive/query', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-user': 'ann' }, body: JSON.stringify({ name: 'rooms', args: {} }),
+    })
+    assert.deepEqual((await (await app.fetch(call)).json()).data, expected)
+    for (const each of [request, call]) assert.deepEqual([each.headers.get('x-role'), each.count], [null, undefined])
+    assert.equal(request.user, 'host')
+    db.writeSync(tx => tx.exec("INSERT INTO messages(room, body) VALUES (1, 'more')"))
+    await tick()
+  }
+})
+
+test('a query’s assignments go no further than its request, whatever accessors its host defined', t => {
+  const { db } = setup(t)
+  const roles = new WeakMap()
+  class Hosted extends Request {
+    #user
+    loads = 0
+    get user() { return this.#user }
+    set user(value) { this.#user = value }
+    get lazy() {
+      const value = this.headers.get('x-user')
+      Object.defineProperty(this, 'lazy', { value })
+      return value
+    }
+  }
+  const app = defineApp({
+    db, mutations: {},
+    queries: {
+      load: query({
+        args: any,
+        handler({ request }, next) {
+          request.user ??= next
+          request.role ??= next
+          return [request.user, request.role, request.lazy]
+        },
+      }),
+    },
+  })
+  const request = new Hosted('http://localhost/', { headers: { 'x-user': 'ann' } })
+  Object.defineProperty(request, 'role', { configurable: true, get() { return roles.get(this) }, set(value) { roles.set(this, value) } })
+  for (const next of ['reader', 'admin']) assert.deepEqual(app.evaluate('load', next, request).data, [next, next, 'ann'])
+  assert.deepEqual([request.user, roles.has(request), Object.hasOwn(request, 'lazy')], [undefined, false, false])
+  request.user = 'host'
+  assert.equal(app.evaluate('load', 'admin', request).data[0], 'host')
+})
+
+test('a query whose request cannot be put back fails, and so do those after it', t => {
+  const { db } = setup(t)
+  const errors = []
+  const app = defineApp({
+    db, mutations: {},
+    onError: error => errors.push(error.message),
+    queries: {
+      keep: query({ args: any, handler({ request }) { Object.defineProperty(request, 'role', { value: 'reader' }); return request.role } }),
+      role: query({ args: any, handler: ({ request }) => request.role }),
+      public: query({ args: any, handler: () => 'public' }),
+    },
+  })
+  const request = requestFor('ann')
+  const socket = open(app, request)
+  for (const [id, name] of ['keep', 'role', 'public'].entries()) socket.subscribe(id, name, {})
+  assert.deepEqual([0, 1, 2].map(id => socket.last(id).error?.code ?? socket.last(id).data), ['internal', 'internal', 'public'])
+  assert.equal(errors.length, 2)
+  for (const message of errors) assert.match(message, /configurable: true/)
 })
 
 test('what a mutation changes on its request stays, so a session can be saved', async t => {

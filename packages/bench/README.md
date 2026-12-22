@@ -43,10 +43,10 @@ npm --prefix packages run bench:fanout
 
 | Viewers | Handler ignores the request | Handler reads the request |
 | ---: | ---: | ---: |
-| 1 | 0.04 ms | 0.04 ms |
-| 100 | 0.09 ms | 1.97 ms |
-| 1,000 | 0.53 ms | 19.44 ms |
-| 5,000 | 2.81 ms | 100.94 ms |
+| 1 | 0.03 ms | 0.04 ms |
+| 100 | 0.09 ms | 2.00 ms |
+| 1,000 | 0.53 ms | 19.57 ms |
+| 5,000 | 2.83 ms | 101.67 ms |
 
 A handler that ignores the request runs once per commit for all its viewers.
 One that reads it, as a permission check does, runs for each viewer, with its

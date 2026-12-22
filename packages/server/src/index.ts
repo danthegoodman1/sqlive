@@ -145,7 +145,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { error: { code: 'internal', message: 'Operation failed' } }
   }
 
-  function run(name: string, input: unknown, request: Request): Run {
+  /** `finish` turns the result into what the caller keeps, while a getter in it can still read and query. */
+  function run<T>(name: string, input: unknown, request: Request, finish: (data: unknown) => T): Run<T> {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
@@ -153,6 +154,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     const readSets: ReadSet[] = []
     let personal = false
     let failed = false
+    let running = true
     let restore: (() => void) | undefined
     const context: QueryContext = {
       db: {
@@ -169,7 +171,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
       get request() {
         personal = true
-        restore ??= remember(request)
+        if (running) restore ??= remember(request)
         return request
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
@@ -178,18 +180,19 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
     }
     try {
-      const data = synchronous(operation.handler(context, args))
+      const data = finish(synchronous(operation.handler(context, args)))
       // The handler caught the error, and any commit might make the query succeed.
       if (failed) readSets.push(snapshot.query(everyCommit).readSet)
-      return { data, version: snapshot.version, readSets, personal: () => personal }
+      return { data, version: snapshot.version, readSets, personal }
     } finally {
+      running = false
       snapshot.close()
       restore?.()
     }
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
-    const { data, version, readSets } = run(name, copy(input), request)
+    const { data, version, readSets } = run(name, copy(input), request, data => data)
     return { data, version, readSets }
   }
 
@@ -209,8 +212,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
       if (pathname === paths.query) {
-        const { data, version } = run(name, args, request)
-        return new Response(encode({ data, version }), { headers })
+        const { data, version } = run(name, args, request, encode)
+        return new Response(`{"data":${data},"version":${version}}`, { headers })
       }
       const { value, version } = await commit(name, args, request)
       return new Response(`{"data":${value},"version":${version}}`, { headers })
@@ -270,7 +273,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
         key,
         // Each run gets its own copy of the arguments, so nothing a parser or
         // handler changes on them reaches a later run.
-        run: () => run(name, (JSON.parse(text) as Call).args, request),
+        run: () => run(name, (JSON.parse(text) as Call).args, request, encode),
         // Every viewer of a result shares its JSON.
         send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
         fail: error => { active.delete(id); fail(id, failure(error)) },

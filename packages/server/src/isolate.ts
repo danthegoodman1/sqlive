@@ -85,28 +85,58 @@ export function copy<T>(value: T): T {
   return graph()(value)
 }
 
+/** Requests that keep something a query stored on them. */
+const spoiled = new WeakSet<Request>()
+
+function unspoiled(request: Request) {
+  if (spoiled.has(request)) {
+    throw new TypeError('A query gave its request a property that cannot be undone. Define it with `configurable: true`')
+  }
+}
+
 /**
- * Returns a function that puts a request's headers and own properties back as they are
- * now. A socket's runs share one request, so what a run stores there, as
- * `request.user ??= load()` does, would go stale in the runs after it. What those
- * properties hold belongs to the host, and keeps its changes.
+ * Returns a function that undoes what a query assigns to its request's headers and
+ * properties. A socket's runs share one request, so `request.user ??= load()` would go
+ * stale in the runs after it. Frameworks keep their own state under symbols, so those
+ * stay. What the properties hold belongs to the host, and keeps its changes.
  */
 export function remember(request: Request): () => void {
   if (!request) return () => {}
+  unspoiled(request)
   const headers = request.headers as Headers | undefined
   const entries = typeof headers?.append === 'function' ? [...headers] : undefined
-  const own = Object.getOwnPropertyDescriptors(request) as Record<PropertyKey, PropertyDescriptor>
-  return () => {
-    for (const key of Reflect.ownKeys(request)) if (!Object.hasOwn(own, key)) Reflect.deleteProperty(request, key)
-    for (const key of Reflect.ownKeys(own)) {
-      const was = own[key]!
-      const now = Reflect.getOwnPropertyDescriptor(request, key)
-      if (!now || !Object.is(now.value, was.value) || now.get !== was.get || now.set !== was.set) Reflect.defineProperty(request, key, was)
+  const own = Object.getOwnPropertyDescriptors(request) as Record<string, PropertyDescriptor>
+  const names = Object.getOwnPropertyNames(request)
+  // Until then, an assignment to an accessor stays on the request, where a host's setter
+  // could store it, and a getter that replaces itself leaves a property to remove.
+  for (let from: object = request; from && from !== Request.prototype && from !== Object.prototype; from = Object.getPrototypeOf(from)) {
+    for (const name of Object.getOwnPropertyNames(from)) {
+      if (from !== request && (name in Request.prototype || Object.hasOwn(request, name))) continue
+      const { get, set, enumerable } = Object.getOwnPropertyDescriptor(from, name)!
+      if (get || set) Reflect.defineProperty(request, name, {
+        get,
+        set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable, configurable: true }) },
+        enumerable, configurable: true,
+      })
     }
-    if (!headers || !entries) return
-    const current = [...headers]
-    if (current.length === entries.length && current.every(([name, value], i) => name === entries[i]![0] && value === entries[i]![1])) return
-    for (const [name] of current) headers.delete(name)
-    for (const [name, value] of entries) headers.append(name, value)
+  }
+  return () => {
+    for (const name of Object.getOwnPropertyNames(request)) {
+      if (!Object.hasOwn(own, name) && !Reflect.deleteProperty(request, name)) spoiled.add(request)
+    }
+    for (const name of names) {
+      const was = own[name]!
+      if (Reflect.defineProperty(request, name, was)) continue
+      const now = Object.getOwnPropertyDescriptor(request, name)
+      if (!now || !Object.is(now.value, was.value) || now.get !== was.get || now.set !== was.set) spoiled.add(request)
+    }
+    if (headers && entries) {
+      const current = [...headers]
+      if (current.length !== entries.length || current.some(([name, value], i) => name !== entries[i]![0] || value !== entries[i]![1])) {
+        for (const [name] of current) headers.delete(name)
+        for (const [name, value] of entries) headers.append(name, value)
+      }
+    }
+    unspoiled(request)
   }
 }

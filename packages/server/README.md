@@ -49,10 +49,15 @@ for mutations and sharing a contract with the client.
 - Each run gets its own copy of the arguments and of what the parser returns, so a
   parser or handler may change them in place. A copy covers plain objects, arrays,
   `Map`, `Set` and `Date`. Every run shares class instances.
-- Handlers get the `request` your host passed. After each run of a query, SqLive puts
-  back its headers and own properties, so `request.user ??= load()` loads again on the
-  next run. Every run shares what those properties hold, such as a session, so leave
-  that unchanged in a query. A mutation's changes stay, so it can save a session.
+- Handlers get the `request` your host passed. Once a query's result is encoded, SqLive
+  undoes what the run assigned to the request's headers and string-named properties, so
+  `request.user ??= load()` loads again on the next run. SqLive can undo only
+  configurable properties. A run that defines any other fails, and an assignment to an
+  accessor your host defined without `configurable: true` reaches its setter. A
+  mutation's changes stay, so it can save a session.
+- In a query, leave unchanged what a request's properties hold, such as a session, since
+  every run shares it. Cache nothing by request elsewhere, as in a `WeakMap`: a run that
+  finds a cached value reads no rows, so no commit refreshes it.
 - A handler that catches a failed query and returns a result runs again after any
   commit, since SQLite does not say which rows would mend the query.
 - Trusted workers can call the same typed operations locally.
@@ -60,7 +65,7 @@ for mutations and sharing a contract with the client.
   synchronously. Keep these native read sets private as they can contain bound
   parameters. `await app.mutate(name, args, request)` returns `{ data, version }`
   after commit. Both run the usual parsers and handlers and propagate errors
-  to the caller. Supply the authenticated request and keep private errors local.
+  to the caller. A getter in `data` runs when you read it, after the undo above. Supply the authenticated request and keep private errors local.
 - The app owns its subscriptions. Call `app.close()` on shutdown and close the
   HTTP server and database separately.
 
