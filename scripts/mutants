@@ -936,12 +936,12 @@ MUTANTS = [
     ),
     (
         "a getter runs on the object an SDK handler's copy came from",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, earlier)",
-          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from, earlier)")],
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)",
+          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from, theirs)")],
     ),
     (
         "a copy of a copy splits what its getter returns",
-        [(ISOLATE, "sources.get(get) ?? { get, earlier }", "{ get, earlier }")],
+        [(ISOLATE, "|| theirs(item)) return item", ") return item")],
     ),
     (
         "a request's properties lead back to the original",
@@ -949,15 +949,15 @@ MUTANTS = [
     ),
     (
         "a getter hands an SDK handler the original value",
-        [(ISOLATE, "return whole(source.get.call(this), source.earlier)", "return source.get.call(this)")],
+        [(ISOLATE, "return whole(read(this, item => copies.get(item) === item))", "return read(this, item => copies.get(item) === item)")],
     ),
     (
         "a copy of a copy splits a value its getter shares with a property",
-        [(ISOLATE, "return copies.get(item) ?? item", "return item")],
+        [(ISOLATE, "readers.set(own, (self, theirs) => whole(read(self, theirs), theirs))", "readers.set(own, read)")],
     ),
     (
         "a copy of a copy splits a value nested in what its getter returns",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, earlier)",
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)",
           "property(made, key, Object.getOwnPropertyDescriptor(item, key)!)")],
     ),
     (
@@ -1111,7 +1111,7 @@ MUTANTS = [
     ),
     (
         "a map with a property binds NULL for its entries",
-        [(NODE_JS, "Symbol.iterator in object ||", "")],
+        [(NODE_JS, "types.isMap(object) || types.isSet(object) ||", "")],
     ),
     (
         "checking parameters runs their getters",

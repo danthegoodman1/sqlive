@@ -33,7 +33,8 @@ function isContainer(object) {
     ArrayBuffer.isView(object) ||
     types.isAnyArrayBuffer(object) ||
     (!isPlain(object) && (
-      Symbol.iterator in object ||
+      types.isMap(object) ||
+      types.isSet(object) ||
       types.isPromise(object) ||
       types.isDate(object) ||
       types.isRegExp(object) ||

@@ -8,10 +8,10 @@ function isPlain(prototype: object | null) {
   return !prototype || !Object.getPrototypeOf(prototype)
 }
 
-type Lookup = (item: object) => object
-const itself: Lookup = item => item
-/** The getter behind each copied one, and what earlier copies made of the values it returns. */
-const sources = new WeakMap<Function, { get: () => unknown, earlier: Lookup }>()
+type Test = (item: object) => boolean
+const none: Test = () => false
+/** What a copied getter returns when it runs on a later copy, whose own objects `theirs` picks out. */
+const readers = new WeakMap<Function, (self: unknown, theirs: Test) => unknown>()
 
 /**
  * Copies values into one graph, so two that refer to the same object still do.
@@ -24,9 +24,8 @@ function graph() {
   // An explicit stack, since JSON can nest deeper than the call stack allows.
   const pending: (() => void)[] = []
 
-  function visit(value: unknown, earlier: Lookup): unknown {
-    if (value === null || typeof value !== 'object') return value
-    const item = earlier(value)
+  function visit(item: unknown, theirs: Test): unknown {
+    if (item === null || typeof item !== 'object' || theirs(item)) return item
     const known = copies.get(item)
     if (known) return known
     let made: object
@@ -38,10 +37,10 @@ function graph() {
     else if (types.isDate(item)) made = new Date(item)
     else if (types.isMap(item)) {
       const map = made = new Map()
-      pending.push(() => { for (const [key, entry] of item) map.set(visit(key, earlier), visit(entry, earlier)) })
+      pending.push(() => { for (const [key, entry] of item) map.set(visit(key, theirs), visit(entry, theirs)) })
     } else if (types.isSet(item)) {
       const set = made = new Set()
-      pending.push(() => { for (const entry of item) set.add(visit(entry, earlier)) })
+      pending.push(() => { for (const entry of item) set.add(visit(entry, theirs)) })
     } else {
       return item
     }
@@ -49,7 +48,7 @@ function graph() {
     pending.push(() => {
       for (const key of Reflect.ownKeys(item)) {
         if (key === 'length' && Array.isArray(item)) continue
-        property(made, key, Object.getOwnPropertyDescriptor(item, key)!, earlier)
+        property(made, key, Object.getOwnPropertyDescriptor(item, key)!, theirs)
       }
     })
     return made
@@ -62,34 +61,28 @@ function graph() {
   }
 
   /**
-   * A getter for a copy, which returns copies. When it comes from an earlier copy, an
-   * original it returns stands for what that copy made of it.
+   * A getter for a copy, which returns copies. When `get` comes from an earlier copy,
+   * that one copies what it returns first, except the parts of the copy it runs on.
    */
-  function getter(get: () => unknown, earlier: Lookup) {
-    const source = sources.get(get) ?? { get, earlier }
-    const own = function (this: unknown) { return whole(source.get.call(this), source.earlier) }
-    sources.set(own, {
-      get: source.get,
-      earlier(value) {
-        const item = source.earlier(value)
-        return copies.get(item) ?? item
-      },
-    })
+  function getter(get: () => unknown) {
+    const read = readers.get(get) ?? (self => get.call(self))
+    const own = function (this: unknown) { return whole(read(this, item => copies.get(item) === item)) }
+    readers.set(own, (self, theirs) => whole(read(self, theirs), theirs))
     return own
   }
 
   /** Gives `made` a copy of a property. A getter runs on `made`, and returns copies. */
-  function property(made: object, key: PropertyKey, { value, get, set, enumerable }: PropertyDescriptor, earlier = itself) {
+  function property(made: object, key: PropertyKey, { value, get, set, enumerable }: PropertyDescriptor, theirs = none) {
     Object.defineProperty(made, key, get || set
-      ? { get: get && getter(get, earlier), set, enumerable, configurable: true }
-      : { value: visit(value, earlier), writable: true, enumerable, configurable: true })
+      ? { get: get && getter(get), set, enumerable, configurable: true }
+      : { value: visit(value, theirs), writable: true, enumerable, configurable: true })
   }
 
   function fill() {
     for (let next = pending.pop(); next; next = pending.pop()) next()
   }
-  function whole<T>(value: T, earlier = itself): T {
-    const made = visit(value, earlier) as T
+  function whole<T>(value: T, theirs = none): T {
+    const made = visit(value, theirs) as T
     fill()
     return made
   }

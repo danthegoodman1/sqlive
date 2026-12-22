@@ -474,6 +474,22 @@ test('seeded copies, and copies of those, keep every shared reference and share 
         else Object.defineProperty(item, 'g' + i, { ...getters[random(getters.length)](any()), enumerable: true, configurable: true })
       }
     }
+    const change = objects => {
+      for (const item of objects) if (!(item instanceof Instance) && !random(3)) item.changed = random(9)
+    }
+    // Neither of two copies sees a change to the other, whichever is read first.
+    const first = copy(pool[0])
+    const second = copy(first)
+    change(outline(second).objects)
+    const held = outline(second).shape
+    const { shape, objects } = outline(first)
+    assert.equal(shape, outline(pool[0]).shape, `seed ${seed}, read late`)
+    change(objects)
+    assert.equal(outline(second).shape, held, `seed ${seed}, copied before`)
+    const pair = [copy(pool[0]), copy(pool[0])]
+    const pairs = copy(pair)
+    change(outline(pairs[0]).objects)
+    assert.equal(outline(pairs[1]).shape, outline(pair[1]).shape, `seed ${seed}, pair`)
     let from = pool[0]
     for (let depth = 0; depth < 3; depth++) {
       const before = outline(from)
@@ -482,7 +498,7 @@ test('seeded copies, and copies of those, keep every shared reference and share 
       assert.equal(after.shape, before.shape, `seed ${seed}, copy ${depth}`)
       const shared = after.objects.filter(item => before.objects.includes(item) && !(item instanceof Instance))
       assert.deepEqual(shared, [], `seed ${seed}, copy ${depth}`)
-      for (const item of after.objects) if (!(item instanceof Instance) && !random(3)) item.changed = random(9)
+      change(after.objects)
       assert.equal(outline(from).shape, before.shape, `seed ${seed}, copy ${depth} changed`)
       from = made
     }
