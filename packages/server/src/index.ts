@@ -1,6 +1,7 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
 import type { Contract, Mutations, Parser, Queries, QueryContext } from './operations.js'
+import { copy, remember, unspoiled } from './isolate.js'
 import { Subscriptions, type Evaluation, type Run } from './subscriptions.js'
 
 export * from './operations.js'
@@ -66,7 +67,8 @@ function parse<T>(parser: Parser<T>, input: unknown): T {
   } catch {
     throw new PublicError('invalid_args', 'Invalid arguments')
   }
-  return synchronous(args)
+  // A parser can return an object it keeps, such as a default.
+  return copy(synchronous(args))
 }
 
 function lookup<T>(registry: Record<string, T>, name: string): T {
@@ -95,6 +97,9 @@ const maxShared = 1024
 
 /** The longest subscribe message, in characters. Each run parses it again. */
 const maxSubscribe = 64 * 1024
+
+/** A query whose read set every commit affects. It reads the table that holds the version. */
+const everyCommit = 'SELECT 1 FROM main._sqlive_meta'
 
 const maxBytes = 1024 * 1024
 
@@ -140,23 +145,34 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { error: { code: 'internal', message: 'Operation failed' } }
   }
 
-  function run(name: string, input: unknown, request: Request): Run {
+  /** `finish` turns the result into what the caller keeps, while a getter in it can still read and query. */
+  function run<T>(name: string, input: unknown, request: Request, finish: (data: unknown) => T): Run<T> {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
     const snapshot = db.snapshot()
     const readSets: ReadSet[] = []
     let personal = false
+    let failed = false
+    let running = true
+    let result: Run<T>
+    let undo: (() => void) | undefined
     const context: QueryContext = {
       db: {
         query<R>(sql: string, params?: Params): R[] {
-          const result = snapshot.query<R>(sql, params)
-          readSets.push(result.readSet)
-          return result.rows
+          try {
+            const result = snapshot.query<R>(sql, params)
+            readSets.push(result.readSet)
+            return result.rows
+          } catch (error) {
+            failed = true
+            throw error
+          }
         },
       },
       get request() {
         personal = true
+        if (running) undo ??= remember(request)
         return request
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
@@ -165,15 +181,21 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
     }
     try {
-      const data = synchronous(operation.handler(context, args))
-      return { data, version: snapshot.version, readSets, personal: () => personal }
+      const data = finish(synchronous(operation.handler(context, args)))
+      // The handler caught the error, and any commit might make the query succeed.
+      if (failed) readSets.push(snapshot.query(everyCommit).readSet)
+      result = { data, version: snapshot.version, readSets, personal }
     } finally {
+      running = false
       snapshot.close()
+      undo?.()
     }
+    if (undo) unspoiled(request)
+    return result
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
-    const { data, version, readSets } = run(name, input, request)
+    const { data, version, readSets } = run(name, copy(input), request, data => data)
     return { data, version, readSets }
   }
 
@@ -193,8 +215,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
       if (pathname === paths.query) {
-        const { data, version } = evaluate(name, args, request)
-        return new Response(encode({ data, version }), { headers })
+        const { data, version } = run(name, args, request, encode)
+        return new Response(`{"data":${data},"version":${version}}`, { headers })
       }
       const { value, version } = await commit(name, args, request)
       return new Response(`{"data":${value},"version":${version}}`, { headers })
@@ -254,7 +276,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
         key,
         // Each run gets its own copy of the arguments, so nothing a parser or
         // handler changes on them reaches a later run.
-        run: () => run(name, (JSON.parse(text) as Call).args, request),
+        run: () => run(name, (JSON.parse(text) as Call).args, request, encode),
         // Every viewer of a result shares its JSON.
         send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
         fail: error => { active.delete(id); fail(id, failure(error)) },
@@ -269,7 +291,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     fetch, openSocket,
     evaluate: evaluate as Application<Contract<Q, M>>['evaluate'],
     async mutate(name, args, request) {
-      const { value, version } = await commit(name, args, request)
+      const { value, version } = await commit(name, copy(args), request)
       return { data: JSON.parse(value), version }
     },
     close() {

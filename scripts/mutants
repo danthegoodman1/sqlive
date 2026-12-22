@@ -32,6 +32,7 @@ CAPTURE = "crates/live/src/capture.rs"
 LOG = "crates/live/src/log.rs"
 DB = "crates/live/src/db.rs"
 SCHEMA = "crates/live/src/schema.rs"
+ISOLATE = "packages/server/src/isolate.ts"
 DEPS = "crates/live/src/deps.rs"
 PARAMS = "crates/live/src/params.rs"
 READ = "crates/live/src/read.rs"
@@ -116,8 +117,8 @@ MUTANTS = [
     ),
     (
         "a schema change goes unflagged",
-        [(DB, "force_schema_changed || suspect || moved_outside || after != before;",
-          "force_schema_changed || suspect || moved_outside;")],
+        [(DB, "force_schema_changed || suspect || moved_outside || after != before ||",
+          "force_schema_changed || suspect || moved_outside ||")],
     ),
     (
         "net changes compare reals by value, so 0.0 equals -0.0",
@@ -191,8 +192,8 @@ MUTANTS = [
     ),
     (
         "reads through views go unrecorded",
-        [(DEPS, 'if matches!(context.database_name, Some("main") | None) {',
-          'if matches!(context.database_name, Some("main") | None) && context.accessor.is_none() {')],
+        [(DEPS, "record(reads, table_name, column_name);",
+          "if context.accessor.is_none() { record(reads, table_name, column_name); }")],
     ),
     (
         "intersects skips the event right after the version",
@@ -231,8 +232,7 @@ MUTANTS = [
     ),
     (
         "NOCASE folds nothing",
-        [(COMPARE, "Collation::NoCase => text.iter().map(u8::to_ascii_lowercase).collect(),",
-          "Collation::NoCase => text.to_vec(),")],
+        [(COMPARE, "compared.to_ascii_lowercase()", "compared.to_vec()")],
     ),
     (
         "RTRIM trims nothing",
@@ -564,8 +564,7 @@ MUTANTS = [
     ),
     (
         "a table past the cap goes unnamed",
-        [(CAPTURE, ".filter(|&index| self.counts[index] > self.limit) .map(|index| schema.table_by_index(index).name.to_string())",
-          ".filter(|_| false) .map(|index| schema.table_by_index(index).name.to_string())")],
+        [(CAPTURE, "self.counts[index] > self.limit || schema", "schema")],
     ),
     (
         "a table past the cap is named whole and keeps its earlier rows",
@@ -715,8 +714,8 @@ MUTANTS = [
     ),
     (
         "node: subscription query skips waking streams on catch-up",
-        [(NODE_JS, "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    this.#hub.read(result.version)\n    return result",
-          "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))\n    return result")],
+        [(NODE_JS, "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, used.buffer), used)\n    this.#hub.read(result.version)\n    return result",
+          "const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, used.buffer), used)\n    return result")],
     ),
     (
         "node: writeSync allows nested async writes",
@@ -724,13 +723,12 @@ MUTANTS = [
     ),
     (
         "node: subscription shares caller byte-array params",
-        [(NODE_JS, "params = params.map(cloneParam)", "params = [...params]")],
+        [(NODE_JS, "return params.map(cloneParam)", "return [...params]")],
     ),
     # Review Phase 3
     (
         "NOCASE compare skips folding",
-        [(COMPARE, "Collation::NoCase => a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase)),",
-          "Collation::NoCase => a.cmp(b),")],
+        [(COMPARE, "let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());", "let (x, y) = (*x, *y);")],
     ),
     (
         "interval tree misses equal upper bound",
@@ -821,10 +819,6 @@ MUTANTS = [
         [("crates/live/src/event.rs", "Some(order[i])", "Some(i)")],
     ),
     (
-        "a bare name picks the last parameter",
-        [(CONSTRAINTS, "*first = (*first).min(index);", "*first = (*first).max(index);")],
-    ),
-    (
         "a reader shares metadata from the wrong schema",
         [(READ, ".filter(|catalog| catalog.schema.version == cookie)", "")],
     ),
@@ -846,7 +840,7 @@ MUTANTS = [
     ),
     (
         "snapshot key ignores the SQL statement",
-        [("packages/example/cache/key.ts", "[1, name, sql, params]", "[1, name, params]")],
+        [("packages/example/cache/key.ts", "[1, name, sql, exact]", "[1, name, exact]")],
     ),
     (
         "a watch retains the wrong number of dependencies",
@@ -855,24 +849,24 @@ MUTANTS = [
     (
         "unchanged SDK results keep stale read sets",
         [("packages/server/src/subscriptions.ts",
-          "const { version, serialized, readSets } = this.output(watch, shared)",
-          "const { version, serialized, readSets } = this.output(watch, shared)\n"
+          "const { version, data: serialized, readSets } = this.output(watch, shared)",
+          "const { version, data: serialized, readSets } = this.output(watch, shared)\n"
           "      if (watch.last === serialized) return")],
     ),
     (
         "SDK viewers of one result each run its query",
         [("packages/server/src/subscriptions.ts",
-          "if (key !== undefined && !run.personal()) shared.set(key, output)", "")],
+          "if (key !== undefined && !run.personal) shared.set(key, run)", "")],
     ),
     (
         "an SDK result for one caller reaches another",
-        [("packages/server/src/subscriptions.ts", "if (key !== undefined && !run.personal())",
+        [("packages/server/src/subscriptions.ts", "if (key !== undefined && !run.personal)",
           "if (key !== undefined)")],
     ),
     (
         "an SDK result reads the request unnoticed while it is encoded",
-        [("packages/server/src/index.ts", "personal: () => personal",
-          "personal: (early => () => early)(personal)")],
+        [("packages/server/src/index.ts", "const data = finish(synchronous(operation.handler(context, args)))",
+          "const raw = synchronous(operation.handler(context, args)); const early = personal; const data = finish(raw); personal = early")],
     ),
     (
         "an SDK run finds what the last one left on its arguments",
@@ -899,6 +893,109 @@ MUTANTS = [
         "an SDK error that cannot be encoded stops every subscription",
         [("packages/server/src/index.ts", "send(() => encode(update))",
           "const text = encode(update); send(() => text)")],
+    ),
+    (
+        "an SDK query keeps what it stored on its request",
+        [("packages/server/src/index.ts", "undo?.()", "void undo")],
+    ),
+    (
+        "an SDK query keeps properties it adds to its request",
+        [(ISOLATE, "if (!Object.hasOwn(own, name) && !Reflect.deleteProperty(request, name)) spoiled.add(request)", "void name")],
+    ),
+    (
+        "an SDK query keeps hidden properties it changes",
+        [(ISOLATE, "const names = Object.getOwnPropertyNames(request)", "const names = Object.keys(request)")],
+    ),
+    (
+        "an SDK query removes what a framework caches on its request",
+        [(ISOLATE, "return () => { try { for (const name of Object.getOwnPropertyNames(request)) {",
+          "return () => { try { for (const key of Object.getOwnPropertySymbols(request)) Reflect.deleteProperty(request, key); for (const name of Object.getOwnPropertyNames(request)) {")],
+    ),
+    (
+        "an SDK query's request is put back before its result is encoded",
+        [("packages/server/src/index.ts", "const data = finish(synchronous(operation.handler(context, args)))",
+          "const raw = synchronous(operation.handler(context, args)); undo?.(); const data = finish(raw)")],
+    ),
+    (
+        "an SDK query hides what it assigns from its host's setter",
+        [(ISOLATE, "const names = Object.getOwnPropertyNames(request)",
+          "const names = Object.getOwnPropertyNames(request); "
+          "for (const [name, { set }] of Object.entries(Object.getOwnPropertyDescriptors(Object.getPrototypeOf(request) as object))) "
+          "if (set && !(name in Request.prototype)) Object.defineProperty(request, name, { value: undefined, writable: true, configurable: true })")],
+    ),
+    (
+        "an SDK query's failed undo hides its handler's error",
+        [("packages/server/src/index.ts", "undo?.()", "undo?.(); if (undo) unspoiled(request)")],
+    ),
+    (
+        "an SDK query keeps a property it cannot undo",
+        [(ISOLATE, "if (spoiled.has(request)) {", "if (spoiled.has(request) && !request) {")],
+    ),
+    (
+        "an SDK query trusts a request whose undo threw",
+        [(ISOLATE, "} catch { // A proxy can refuse a change by throwing. spoiled.add(request) }", "} catch {}")],
+    ),
+    (
+        "an SDK query keeps its changes to its request's headers",
+        [(ISOLATE, "for (const [name] of current) headers.delete(name)", "return")],
+    ),
+    (
+        "an SDK handler gets another object for its request",
+        [("packages/server/src/index.ts", "if (running) undo ??= remember(request) return request",
+          "if (running) undo ??= remember(request); return new Request(request)")],
+    ),
+    (
+        "an SDK mutation gets another object for its request",
+        [("packages/server/src/index.ts", "operation.handler({ tx, request }, input)", "operation.handler({ tx, request: request && new Request(request) }, input)")],
+    ),
+    (
+        "a getter runs on the object an SDK handler's copy came from",
+        [(ISOLATE, "{ get: get && getter(get), set,", "{ get: get && getter(get.bind(item)), set,")],
+    ),
+    (
+        "a copy of a copy splits a value nested in what its getter returns",
+        [(ISOLATE, "{ value: visit(value, theirs), writable", "{ value: visit(value, none), writable")],
+    ),
+    (
+        "an SDK run changes an object from another realm",
+        [(ISOLATE, "return !prototype || !Object.getPrototypeOf(prototype)", "return !prototype || prototype === Object.prototype")],
+    ),
+    (
+        "a copy of a copy splits what its getter returns",
+        [(ISOLATE, "|| theirs(item)) return item", ") return item")],
+    ),
+    (
+        "a getter hands an SDK handler the original value",
+        [(ISOLATE, "return run(this, none)", "return get.call(this as object)")],
+    ),
+    (
+        "a copy of a copy splits a value its getter shares with a property",
+        [(ISOLATE, "readers.set(own, run)", "readers.set(own, read)")],
+    ),
+    (
+        "a copy of a copy splits a value its getter kept from an earlier one",
+        [(ISOLATE, "item => copies.get(item) === item || theirs(item)", "theirs === none ? item => copies.get(item) === item : theirs")],
+    ),
+    (
+        "an SDK handler changes a default its parser keeps",
+        [("packages/server/src/index.ts", "return copy(synchronous(args))", "return synchronous(args)")],
+    ),
+    (
+        "an SDK handler that catches a failed query misses the commit that mends it",
+        [("packages/server/src/index.ts", "if (failed) readSets.push(snapshot.query(everyCommit).readSet)",
+          "void [failed, everyCommit]")],
+    ),
+    (
+        "a failed query's read set names no table",
+        [("packages/server/src/index.ts", "SELECT 1 FROM main._sqlive_meta", "SELECT 1")],
+    ),
+    (
+        "app.evaluate parses the caller's own arguments",
+        [("packages/server/src/index.ts", "run(name, copy(input), ", "run(name, input, ")],
+    ),
+    (
+        "app.mutate parses the caller's own arguments",
+        [("packages/server/src/index.ts", "commit(name, copy(args), ", "commit(name, args, ")],
     ),
     (
         "SDK subscriptions share results across arguments",
@@ -932,13 +1029,172 @@ MUTANTS = [
     ),
     (
         "local mutation ignores the supplied arguments",
-        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, args, request)",
+        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, copy(args), request)",
           "async mutate(name, args, request) { const { value, version } = await commit(name, {}, request)")],
     ),
     (
         "SDK clients require parsed query arguments",
         [("packages/server/src/operations.ts", "Query<infer I, infer O, any> ? Operation<I, O>",
           "Query<any, infer O, infer Parsed> ? Operation<Parsed, O>")],
+    ),
+    # Wrong, stale or cross-caller data
+    (
+        "an update misses a virtual column named like the rowid",
+        [("crates/live/src/schema.rs", "column.name.is_empty() || !column.stored && is_rowid(&column.name)", "column.name.is_empty()")],
+    ),
+    (
+        "a column with an empty name goes unrecorded",
+        [("crates/live/src/schema.rs", "column.name.is_empty() || !column.stored", "!column.stored")],
+    ),
+    (
+        "row changes outlive the table a savepoint undid",
+        [(DB, "|| after != before || seen.undone()", "|| after != before")],
+    ),
+    (
+        "a cached ROLLBACK TO goes unseen",
+        [(DB, "if seen.clear() {", "if seen.clear() && false {")],
+    ),
+    (
+        "a write puts the schema version back",
+        [(DB, '"writable_schema", "schema_version",', '"writable_schema", "schema_versions",')],
+    ),
+    (
+        "a temp table lends its columns to the table it shadows",
+        [(SCHEMA, "pragma_table_xinfo(?1, 'main')", "pragma_table_xinfo(?1)")],
+    ),
+    (
+        "a key that repeats a column keeps one collation",
+        [(SCHEMA, "misread |= found.insert(cid) && position > columns;",
+          "let first = found.insert(cid); misread |= first && position > columns;"),
+         (SCHEMA, "if field.get(2)? {", "if first && field.get(2)? {")],
+    ),
+    (
+        "an added REAL default shows as an integer",
+        [(CAPTURE, "ValueRef::Real(i as f64)", "ValueRef::Integer(i)")],
+    ),
+    (
+        "a key too wide for the hook lists its rows",
+        [(SCHEMA, "position > columns", "position > columns + 9")],
+    ),
+    (
+        "a query that names MAIN loses its table",
+        [(DEPS, "record(reads, table_name, column_name);",
+          "if matches!(context.database_name, Some(\"main\") | None) { record(reads, table_name, column_name); }")],
+    ),
+    (
+        "NOCASE compares past a NUL",
+        [(COMPARE, "text.iter().position(|&b| b == 0)", "text.iter().position(|_| false)")],
+    ),
+    (
+        "NOCASE orders texts by what follows a NUL",
+        [(COMPARE, "if x == 0 { break; }", "")],
+    ),
+    (
+        "a table named pragma_module_list hides SQLite's own functions",
+        [(DEPS, '"PRAGMA module_list"', '"SELECT name FROM pragma_module_list"')],
+    ),
+    (
+        "a table takes the name of a function that reads SQLite's state",
+        [(DEPS, "reads.keys().any(|name| may_read_state(name))", "false")],
+    ),
+    (
+        "rtreecheck reads nothing",
+        [(DEPS, 'function_name.eq_ignore_ascii_case("rtreecheck")', 'function_name.eq_ignore_ascii_case("none")')],
+    ),
+    (
+        "read sets from before a dependency fix still load",
+        [(READ_SET_CODEC, 'b"SQLR\\x02"', 'b"SQLR\\x01"')],
+    ),
+    (
+        "a bare key fills one of two parameters",
+        [(PARAMS, "if let Some((first, _)) = found {", "if let Some((first, _)) = found.filter(|_| false) {")],
+    ),
+    (
+        "a planned query's bare key fills one of two parameters",
+        [(CONSTRAINTS, ".and_modify(|slot| *slot = None)", "")],
+    ),
+    (
+        "SQL stops at a NUL",
+        [(NODE_JS, "if (sql.includes('\\0'))", "if (false)")],
+    ),
+    (
+        "parameters without names bind NULL",
+        [(NODE_JS, "Object.keys(object).length === 0)", "false)")],
+    ),
+    (
+        "a map with a property binds NULL for its entries",
+        [(NODE_JS, "types.isMap(object) || types.isSet(object) ||", "")],
+    ),
+    (
+        "URL parameters with a property bind NULL for their entries",
+        [(NODE_JS, "WEB_COLLECTIONS.has(Object.prototype.toString.call(object)) ||", "")],
+    ),
+    (
+        "checking parameters runs their getters",
+        [(NODE_JS, "types.isPromise(object)", "isThenable(object)")],
+    ),
+    (
+        "a view without a prototype binds NULL",
+        [(NODE_JS, "ArrayBuffer.isView(object) || types.isAnyArrayBuffer(object) ||", "")],
+    ),
+    (
+        "a subscription's blobs share memory with its parameters",
+        [(NODE_JS, "const copy = Buffer.allocUnsafeSlow(bytes.byteLength)", "const copy = Buffer.allocUnsafe(bytes.byteLength)")],
+    ),
+    (
+        "a query inside a getter replaces the outer rows",
+        [(NODE_JS, "if (buffer === undefined) return used", "if (buffer === undefined) return scratch")],
+    ),
+    (
+        "a caller edits the parameters a subscription binds",
+        [(NODE_JS, "return cloneParams(this.#params)", "return this.#params")],
+    ),
+    (
+        "a subscription's result shares its delivered rows",
+        [(NODE_JS, "this.#latest = copyResult(result) this.#pending = result", "this.#latest = result; this.#pending = result")],
+    ),
+    (
+        "a subscription's next result shares its delivered rows",
+        [(NODE_JS, "if (result.unchanged) return this.#latest = copyResult(result)", "if (result.unchanged) return; this.#latest = result")],
+    ),
+    (
+        "a subscription drops a parameter named __proto__",
+        [(NODE_JS, "return Object.fromEntries(Object.entries(params).map(([key, value]) => [key, cloneParam(value)]))",
+          "const copy = {}; for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value); return copy")],
+    ),
+    (
+        "a buffer from another realm stays shared",
+        [(NODE_JS, "types.isArrayBuffer(value)", "value instanceof ArrayBuffer")],
+    ),
+    (
+        "an event row drops a column named __proto__",
+        [(NODE_EVENTS, 'if name == "__proto__" {', 'if name == "__proto" {')],
+    ),
+    (
+        "changes repeats an earlier statement's count",
+        [(NODE_DB, "if tx.total_changes() == before {", "if tx.total_changes() < before {")],
+    ),
+    (
+        "index keys with lone surrogates collide",
+        [(NODE_JS, "!key.isWellFormed()", "false")],
+    ),
+    (
+        "a client gives up when its webSocket option throws",
+        [("packages/client/src/index.ts", "try { connect() } catch { retry() }", "connect()")],
+    ),
+    (
+        "a snapshot key takes -0 for 0",
+        [("packages/example/cache/key.ts", "Object.is(value, -0) ? ['-0'] : value", "value")],
+    ),
+    (
+        "a failed drain ends publication",
+        [("packages/example/cache/hypervisor.ts", "} finally { sending = undefined }", "sending = undefined } finally {}")],
+    ),
+    (
+        "a commit whose worker dies goes unpublished",
+        [("packages/example/cache/hypervisor.ts",
+          "publish(current, () => writer.run(async () => ({ version: await worker.run<number>('version') })))",
+          "void worker.run<number>('version').then(version => publish(current, async () => ({ version })), () => {})")],
     ),
 ]
 

@@ -12,7 +12,7 @@
 //! detection and row identity never depend on how text converts to a Rust
 //! string.
 
-use crate::compare::{EqKey, eq_key};
+use crate::compare::{Affinity, EqKey, eq_key};
 use crate::schema::{META_TABLE, Schema, Table};
 use rusqlite::hooks::{PreUpdateCase, PreUpdateNewValueAccessor, PreUpdateOldValueAccessor};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
@@ -187,7 +187,10 @@ impl Capture {
                 self.active
                     .iter()
                     .copied()
-                    .filter(|&index| self.counts[index] > self.limit)
+                    .filter(|&index| {
+                        self.counts[index] > self.limit
+                            || schema.table_by_index(index).misread_by_hook
+                    })
                     .map(|index| schema.table_by_index(index).name.to_string())
                     .collect()
             })
@@ -232,6 +235,13 @@ impl Capture {
             }
         };
         if self.counts[info.index] > self.limit {
+            return;
+        }
+        if info.misread_by_hook {
+            if self.counts[info.index] == 0 {
+                self.active.push(info.index);
+                self.counts[info.index] = 1;
+            }
             return;
         }
         let info = info.clone();
@@ -283,7 +293,15 @@ impl Capture {
         self.touch(table, key, || {
             let mut values = Vec::with_capacity(table.stored_cids.len());
             for &cid in &table.stored_cids {
-                values.push(Raw::from_ref(old.get_old_column_value(cid as i32).ok()?));
+                let value = match old.get_old_column_value(cid as i32).ok()? {
+                    // A row older than `ADD COLUMN r REAL DEFAULT 5` gives the
+                    // default as written, where a query reads 5.0.
+                    ValueRef::Integer(i) if table.columns[cid].affinity == Affinity::Real => {
+                        ValueRef::Real(i as f64)
+                    }
+                    value => value,
+                };
+                values.push(Raw::from_ref(value));
             }
             Some(Some(values))
         })

@@ -728,16 +728,24 @@ impl NativeDb {
             let values = crate::values::params(raw, params.raw())?;
             let mut statement = tx.prepare_cached(&sql)?;
             values.bind(&mut statement)?;
+            let before = tx.total_changes();
             let mut rows = statement.raw_query();
             while rows.next()?.is_some() {}
             drop(rows);
+            // `changes()` keeps the last `INSERT`, `UPDATE` or `DELETE`'s
+            // count through any other statement.
+            let changes = if tx.total_changes() == before {
+                0
+            } else {
+                tx.changes()
+            };
             let mut object = ptr::null_mut();
             check(sys::napi_create_object(raw, &mut object))?;
             check(sys::napi_set_named_property(
                 raw,
                 object,
                 c"changes".as_ptr(),
-                number(raw, tx.changes() as f64)?,
+                number(raw, changes as f64)?,
             ))?;
             check(sys::napi_set_named_property(
                 raw,

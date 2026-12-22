@@ -116,12 +116,28 @@ pub(crate) fn compare(a: &Value, b: &Value, collation: Collation) -> Ordering {
 fn compare_text(a: &[u8], b: &[u8], collation: Collation) -> Ordering {
     match collation {
         Collation::Binary => a.cmp(b),
-        Collation::NoCase => a
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .cmp(b.iter().map(u8::to_ascii_lowercase)),
+        Collation::NoCase => {
+            for (x, y) in a.iter().zip(b) {
+                let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+                if x != y {
+                    return x.cmp(&y);
+                }
+                // Past a NUL in both, only the lengths count.
+                if x == 0 {
+                    break;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
         Collation::Rtrim => trim_spaces(a).cmp(trim_spaces(b)),
     }
+}
+
+/// The text `NOCASE` compares byte by byte. Past a NUL, it compares only the
+/// whole texts' lengths.
+fn before_nul(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+    &text[..end]
 }
 
 fn trim_spaces(text: &[u8]) -> &[u8] {
@@ -129,11 +145,20 @@ fn trim_spaces(text: &[u8]) -> &[u8] {
     &text[..end]
 }
 
-/// Text bytes as a collation sees them: NOCASE folds ASCII letters only,
-/// and RTRIM drops trailing spaces.
+/// Text bytes as a collation sees them: NOCASE folds ASCII letters only and
+/// replaces what follows a NUL with the text's length, and RTRIM drops
+/// trailing spaces.
 fn fold(text: &[u8], collation: Collation) -> Box<[u8]> {
     match collation {
-        Collation::NoCase => text.iter().map(u8::to_ascii_lowercase).collect(),
+        Collation::NoCase => {
+            let compared = before_nul(text);
+            let mut key = compared.to_ascii_lowercase();
+            if compared.len() < text.len() {
+                key.push(0);
+                key.extend(text.len().to_le_bytes());
+            }
+            key.into()
+        }
         Collation::Rtrim => trim_spaces(text).into(),
         Collation::Binary => text.into(),
     }
@@ -198,7 +223,8 @@ mod tests {
         );
         values.extend(
             [
-                "", "a", "A", "b", "B", "a ", "a  ", "ab", "Ab", " a", "a\t", "é", "É", "1",
+                "", "a", "A", "b", "B", "a ", "a  ", "ab", "Ab", " a", "a\t", "é", "É", "1", "\0",
+                "\0\0", "a\0", "A\0", "a\0b", "A\0C", "a\0bc", "a\0 ", "a\u{1}", "ab\0",
             ]
             .map(|t| Value::Text(t.to_owned())),
         );

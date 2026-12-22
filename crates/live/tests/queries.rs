@@ -235,6 +235,121 @@ fn intersects_finds_the_events_that_can_change_a_result() {
     );
 }
 
+/// Events leave `VIRTUAL` columns out, and `oid` names one here instead of the
+/// rowid.
+#[test]
+fn a_virtual_column_named_like_the_rowid_sees_its_updates() {
+    for name in ["oid", "RowId", "_rowid_"] {
+        for (key, options) in [
+            ("INTEGER PRIMARY KEY", ""),
+            ("PRIMARY KEY", "WITHOUT ROWID"),
+        ] {
+            let db = open(
+                "virtual-rowid",
+                &format!(
+                    "CREATE TABLE t (id {key}, v, {name} AS (v * 2) VIRTUAL) {options};
+                     INSERT INTO t VALUES (1, 1), (2, 2);"
+                ),
+            );
+            for sql in [
+                format!("SELECT {name} FROM t WHERE id = 1"),
+                format!("SELECT count(*) FROM t WHERE {name} = 2"),
+            ] {
+                let held = db.query(&sql, (), ints).unwrap();
+                let event = commit(&db, "UPDATE t SET v = v + 10 WHERE id = 1");
+                let fresh = db.query(&sql, (), ints).unwrap();
+                assert_ne!(held.rows, fresh.rows, "{sql}");
+                assert!(held.read_set.intersects(&event), "{sql}");
+                commit(&db, "UPDATE t SET v = 1 WHERE id = 1");
+            }
+        }
+    }
+}
+
+/// SQLite reports a table read without columns by an empty column name.
+#[test]
+fn a_column_with_an_empty_name_sees_its_updates() {
+    let db = open(
+        "empty-name",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a, \"\" INT);
+         INSERT INTO t VALUES (1, 5, 1), (2, 6, 2);",
+    );
+    for sql in [
+        "SELECT \"\" FROM t ORDER BY id",
+        "SELECT max(\"\") FROM t",
+        "SELECT count(*) FROM t WHERE \"\" = 1",
+        "SELECT t.[] FROM t WHERE a = 5 AND t.[] = 1",
+    ] {
+        let held = db.query(sql, (), ints).unwrap();
+        let event = commit(&db, "UPDATE t SET \"\" = 9 WHERE id = 1");
+        let fresh = db.query(sql, (), ints).unwrap();
+        assert_ne!(held.rows, fresh.rows, "{sql}");
+        assert!(held.read_set.intersects(&event), "{sql}");
+        commit(&db, "UPDATE t SET \"\" = 1 WHERE id = 1");
+    }
+}
+
+/// SQLite hands the authorizer the schema's name as the query spells it, when
+/// the query reads a table and none of its columns.
+#[test]
+fn a_schema_name_in_any_case_keeps_its_table() {
+    for sql in [
+        "SELECT count(*) FROM main.t",
+        "SELECT count(*) FROM MAIN.t",
+        "SELECT sum(1) FROM u, \"Main\".t",
+        "SELECT EXISTS (SELECT 1 FROM [mAIN].t WHERE 1)",
+        "SELECT count(*) FROM (SELECT 1 FROM Main.t LIMIT 5)",
+    ] {
+        let db = open(
+            "schema-name",
+            "CREATE TABLE t (a); CREATE TABLE u (b); INSERT INTO u VALUES (1);",
+        );
+        let held = db.query(sql, (), values).unwrap();
+        let event = commit(&db, "INSERT INTO t VALUES (1)");
+        assert_ne!(db.query(sql, (), values).unwrap().rows, held.rows, "{sql}");
+        assert!(held.read_set.reads_rows_of("t"), "{sql}");
+        assert!(held.read_set.intersects(&event), "{sql}");
+    }
+}
+
+/// `NOCASE` compares text up to its first NUL, then by length.
+#[test]
+fn nocase_text_with_a_nul_matches_as_sqlite_compares_it() {
+    let db = open(
+        "nocase-nul",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE);
+         CREATE TABLE k (name TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID;",
+    );
+    let sql = "SELECT id FROM t WHERE name = ?1";
+    let held = db.query(sql, ["x\0b"], ints).unwrap();
+    assert!(held.rows.is_empty());
+    let event = commit(&db, "INSERT INTO t VALUES (1, 'X' || char(0) || 'c')");
+    assert_eq!(db.query(sql, ["x\0b"], ints).unwrap().rows, [1]);
+    assert!(held.read_set.intersects(&event));
+    let other = commit(&db, "INSERT INTO t VALUES (2, 'X' || char(0) || 'cd')");
+    assert!(!held.read_set.intersects(&other));
+
+    // Both texts name one row, so the key identifies it through the change.
+    commit(&db, "INSERT INTO k VALUES ('a' || char(0) || 'b', 1)");
+    let event = commit(&db, "UPDATE k SET name = 'A' || char(0) || 'c', v = 2");
+    assert_eq!(event.changes.len(), 1);
+    assert_eq!(event.changes[0].op, sqlive::Op::Update);
+}
+
+/// `rtreecheck` reads an R-Tree's tables without the authorizer.
+#[test]
+fn an_rtree_check_sees_every_commit() {
+    let db = open(
+        "rtreecheck",
+        "CREATE VIRTUAL TABLE r USING rtree (id, x0, x1); INSERT INTO r VALUES (1, 4, 5);",
+    );
+    let sql = "SELECT rtreecheck('r')";
+    let held = db.query(sql, (), values).unwrap();
+    let event = commit(&db, "INSERT INTO r_rowid (rowid, nodeno) VALUES (99, 1)");
+    assert_ne!(db.query(sql, (), values).unwrap().rows, held.rows);
+    assert!(held.read_set.intersects(&event));
+}
+
 #[test]
 fn an_update_between_texts_that_are_not_utf8_intersects() {
     let db = open(
@@ -534,20 +649,83 @@ fn reads_of_the_databases_own_state_see_every_commit() {
     ] {
         // The shadow tables of `vocab_idx` belong to it, though their names
         // start with the name of `vocab`, which has none.
-        let db = open(
-            "engine",
-            "CREATE TABLE t (a);
+        let schema = "CREATE TABLE t (a);
              CREATE VIRTUAL TABLE docs USING fts5 (body);
              CREATE VIRTUAL TABLE vocab USING fts5vocab (docs, row);
-             CREATE VIRTUAL TABLE vocab_idx USING fts5 (body);",
-        );
-        let before = db.query(sql, (), values).unwrap();
-        assert!(before.read_set.every_commit(), "{sql}: {}", before.read_set);
-        let event = commit(&db, write);
-        let after = db.query(sql, (), values).unwrap();
-        assert_ne!(before.rows, after.rows, "{write} changes {sql}");
-        assert!(before.read_set.intersects(&event), "{write} skips {sql}");
+             CREATE VIRTUAL TABLE vocab_idx USING fts5 (body);";
+        // A table by this name hides the function that lists SQLite's own.
+        let hides = "CREATE TABLE pragma_module_list (name);";
+        for schema in [schema.to_owned(), format!("{schema}{hides}")] {
+            let db = open("engine", &schema);
+            let before = db.query(sql, (), values).unwrap();
+            assert!(before.read_set.every_commit(), "{sql}: {}", before.read_set);
+            let event = commit(&db, write);
+            let after = db.query(sql, (), values).unwrap();
+            assert_ne!(before.rows, after.rows, "{write} changes {sql}");
+            assert!(before.read_set.intersects(&event), "{write} skips {sql}");
+        }
     }
+}
+
+/// SQLite adds the module behind a pragma function when a statement first
+/// names it.
+#[test]
+fn a_pragma_function_first_named_after_a_view_sees_every_commit() {
+    let db = open(
+        "late-module",
+        "CREATE TABLE t (a); CREATE VIEW v AS SELECT a FROM t;",
+    );
+    let snapshot = db.snapshot().unwrap();
+    for (sql, every_commit) in [
+        ("SELECT a FROM v", false),
+        ("WITH q AS (SELECT a FROM t) SELECT * FROM q", false),
+        ("SELECT page_count FROM pragma_page_count", true),
+        ("SELECT freelist_count FROM pragma_freelist_count", true),
+    ] {
+        let read_set = snapshot.query(sql, (), values).unwrap().read_set;
+        assert_eq!(read_set.every_commit(), every_commit, "{sql}: {read_set}");
+    }
+}
+
+/// A table or view can take a function's name, and `temp` still reaches the
+/// function.
+#[test]
+fn a_function_whose_name_a_table_or_view_takes_sees_every_commit() {
+    let fill = "INSERT INTO t WITH RECURSIVE n (i) AS
+        (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i FROM n";
+    for (function, column, write) in [
+        (
+            "pragma_user_version",
+            "user_version",
+            "PRAGMA user_version = 7",
+        ),
+        ("Pragma_Page_Count", "page_count", fill),
+        ("dbstat", "sum(pgsize)", fill),
+    ] {
+        for taken in ["TABLE {} (x)", "VIEW {} AS SELECT 1 AS x"] {
+            let taken = taken.replace("{}", function);
+            let db = open("taken", &format!("CREATE TABLE t (a); CREATE {taken};"));
+            let sql = format!("SELECT {column} FROM temp.{function}");
+            let before = db.query(&sql, (), values).unwrap();
+            let event = commit(&db, write);
+            let after = db.query(&sql, (), values).unwrap();
+            assert_ne!(before.rows, after.rows, "{write} changes {sql}");
+            assert!(
+                before.read_set.intersects(&event),
+                "{taken}: {write} skips {sql}"
+            );
+        }
+    }
+}
+
+/// SQLite's other functions see every commit, even when a table hides the
+/// function that lists them.
+#[test]
+fn a_function_with_no_known_dependencies_sees_every_commit() {
+    let db = open("tokenize", "CREATE TABLE pragma_module_list (name);");
+    let sql = "SELECT token FROM fts3tokenize WHERE input = 'a b'";
+    let read_set = db.query(sql, (), values).unwrap().read_set;
+    assert!(read_set.every_commit(), "{read_set}");
 }
 
 #[test]
@@ -867,20 +1045,29 @@ fn cached_names_bind_the_same_slots_as_sqlite() -> sqlive::Result<()> {
             .is_err()
     );
     let sql = "SELECT a FROM t WHERE a=@x AND b=:x AND c=$x AND d=?4";
-    let named = named_params! {"x": 9, ":x": 2, "$x": 3, "?4": 4, "@x": 1};
+    let named = named_params! {":x": 2, "$x": 3, "?4": 4, "@x": 1};
     let result = db.query(sql, named, ints)?;
     assert_eq!(result.rows, [1]);
     assert_eq!(result.read_set, db.query(sql, [1, 2, 3, 4], ints)?.read_set);
-    let partial = db.query(sql, named_params! {"x": 1, "$x": 3, "?4": 4}, ints)?;
+    let partial = db.query(sql, named_params! {"@x": 1, "$x": 3, "?4": 4}, ints)?;
     assert!(partial.rows.is_empty());
     assert!(!partial.read_set.reads_rows_of("t"));
     assert!(db.query(sql, named_params! {"?1": 1}, ints).is_err());
     assert!(db.query(sql, named_params! {"absent": 1}, ints).is_err());
-    assert_eq!(
-        db.query(sql, named_params! {"x": 1, ":x": 2, "$x": 3, "?4": 4}, ints)?
-            .rows,
-        [1]
-    );
+    // A bare `x` could mean any of the three, on a cached statement too.
+    for _ in 0..2 {
+        assert!(
+            db.query(sql, named_params! {"x": 1, "?4": 4}, ints)
+                .is_err()
+        );
+    }
+    let bare = "SELECT a FROM t WHERE a = @x AND b = :y";
+    for _ in 0..2 {
+        assert_eq!(
+            db.query(bare, named_params! {"x": 1, "y": 2}, ints)?.rows,
+            [1]
+        );
+    }
     Ok(())
 }
 

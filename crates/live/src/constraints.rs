@@ -656,10 +656,11 @@ impl Numbered {
 
 impl Parameters {
     /// Names already checked against SQLite, plus the bare aliases accepted
-    /// by ParamValues. The first slot wins when prefixes differ. Leave ?NNN
-    /// to SQLite since a numbered slot may alias a named one.
+    /// by ParamValues. A bare name that fits two slots stays out, and binding
+    /// it then fails. Leave ?NNN to SQLite since a numbered slot may alias a
+    /// named one.
     pub fn names(mut self) -> BTreeMap<String, usize> {
-        let mut bare = BTreeMap::new();
+        let mut bare: BTreeMap<String, Option<usize>> = BTreeMap::new();
         self.named.retain(|name, &mut index| {
             // The tokenizer also accepts #name. The public binder treats
             // that spelling as a bare key, never as an explicit prefix.
@@ -667,12 +668,16 @@ impl Parameters {
                 return false;
             };
             if !key.starts_with([':', '@', '$', '?']) {
-                let first = bare.entry(key.to_owned()).or_insert(index);
-                *first = (*first).min(index);
+                bare.entry(key.to_owned())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
             }
             true
         });
-        self.named.extend(bare);
+        self.named.extend(
+            bare.into_iter()
+                .filter_map(|(key, slot)| Some((key, slot?))),
+        );
         self.named
     }
 }

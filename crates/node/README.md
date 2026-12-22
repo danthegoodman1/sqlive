@@ -105,7 +105,11 @@ in the order they were called.
 `ERR_SQLIVE_WRITE_PENDING` while an asynchronous write is queued. `await db.vacuum()`
 runs `VACUUM` on the writer thread. A write may not touch `_sqlive_meta`, shadow it with
 a temp table or view, attach databases, or change `journal_mode`, `synchronous`,
-`locking_mode`, `query_only` or `writable_schema`.
+`locking_mode`, `query_only`, `writable_schema` or `schema_version`.
+
+**Route every write through one `LiveDb`.** Its subscriptions learn of a commit made
+through another `LiveDb`, in this process or another, only when it next writes or
+queries. They never learn of a write made by another SQLite library.
 
 ### Queries
 
@@ -127,8 +131,14 @@ it with `using`. A query may not write, or run `PRAGMA`, `ATTACH`, `DETACH` or
 transaction statements; pragma functions such as `pragma_table_info('todos')` work.
 
 Parameters are an array for `?` and `?N`, or an object for `:name`, `@name` and
-`$name`. A key may carry its prefix; a bare key takes the prefix the SQL uses. A
-named parameter the object leaves out binds `NULL`, as in SQLite.
+`$name`. A key may carry its prefix; a bare key takes the prefix the SQL uses, and
+throws if the SQL uses the name with two. A named parameter the object leaves out
+binds `NULL`, as in SQLite, so `WHERE :list IS NULL OR list_id = :list` with `{}`
+returns every row. An object that names no values, such as a `Map` or a promise,
+throws a `TypeError`, as does SQL that contains a NUL character.
+
+A query that fails has no read set. If a commit could mend it, run it again after
+every commit.
 
 | SQLite | JavaScript |
 | --- | --- |
@@ -157,7 +167,8 @@ ends when the database closes; `stream.tryNext()` returns the next event or
 An event has a `version`; `changes`, each `{ table, op, rowid, old, new }` with `op`
 one of `'insert'`, `'update'` and `'delete'`; `schemaChanged`, set by DDL and
 `VACUUM`, when `changes` is empty and you reload what you hold; and `wholeTables`,
-the tables the transaction changed more than `tableChanges` rows of. Events stay in
+the tables the transaction changed more than `tableChanges` rows of, or whose rows
+SQLite reports wrong to its change hook. Events stay in
 Rust until you read `changes`.
 
 ### Many live queries
@@ -172,6 +183,25 @@ const index = new ReadSetIndex()
 index.insert(subscriptionId, result.readSet)
 for await (const event of db.changesSince(result.version)) {
   for (const id of index.affected(event)) { /* re-run id's query, insert its new read set */ }
+}
+```
+
+Call `query` and `insert` together, with no `await` between them, so the loop cannot
+read an event in the gap. `queryAsync` leaves one, so check the commits since its
+version before inserting:
+
+```js
+async function watch(id, sql, params) {
+  for (;;) {
+    const { rows, version, readSet } = await db.queryAsync(sql, params)
+    const missed = db.changesSince(version)
+    let event
+    while ((event = missed.tryNext()) && !readSet.intersects(event)) {}
+    missed.close()
+    if (event) continue // a commit changed the rows, so query again
+    index.insert(id, readSet)
+    return rows
+  }
 }
 ```
 
@@ -248,7 +278,7 @@ Errors carry a `code`: SQLite's name for a SQLite failure, such as
 | `ERR_SQLIVE_INVALID_READ_SET` | Invalid bytes or an unknown read set format version |
 | `ERR_SQLIVE_INVALID_COMMIT_EVENT` | Invalid bytes or an unknown commit event format version |
 | `ERR_SQLIVE_UNSUPPORTED` | A query that writes, or a database SqLive cannot follow |
-| `ERR_SQLIVE_PARAMETERS` | Too few or too many positional values, or a name the statement lacks |
+| `ERR_SQLIVE_PARAMETERS` | Too few or too many positional values, a name the statement lacks, or a bare name that fits two of its parameters |
 | `ERR_SQLIVE_TRANSACTION_ENDED` | A `tx` used after its callback finished |
 | `ERR_SQLIVE_WRITE_PENDING` | A write inside a write, or `writeSync` while one is queued |
 | `ERR_SQLIVE_CLOSED` | The database or snapshot is closed |

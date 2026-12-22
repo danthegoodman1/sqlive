@@ -50,17 +50,13 @@ pub fn shapes(conn: &Connection) -> rusqlite::Result<Vec<Shape>> {
     let mut shapes = Vec::new();
     for (name, without_rowid) in tables {
         let mut info =
-            conn.prepare("SELECT name, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid")?;
-        let rows: Vec<(String, i64, i64)> = info
-            .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            conn.prepare("SELECT name, hidden FROM pragma_table_xinfo(?1) ORDER BY cid")?;
+        let rows: Vec<(String, i64)> = info
+            .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut columns = Vec::new();
         let mut collations = Vec::new();
-        let mut key = Vec::new();
-        for (column, pk, hidden) in rows {
-            if pk > 0 {
-                key.push((pk, column.clone()));
-            }
+        for (column, hidden) in rows {
             if hidden == 2 {
                 continue;
             }
@@ -72,27 +68,17 @@ pub fn shapes(conn: &Connection) -> rusqlite::Result<Vec<Shape>> {
             columns.push(column);
             collations.push(collation);
         }
-        key.sort();
         let key = if without_rowid {
             let index: String = conn.query_row(
                 "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'",
                 [&name],
                 |r| r.get(0),
             )?;
-            let mut info =
-                conn.prepare("SELECT name, coll FROM pragma_index_xinfo(?1) WHERE key = 1")?;
-            let collations: Vec<(String, String)> = info
-                .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            key.into_iter()
-                .map(|(_, column)| {
-                    let collation = collations
-                        .iter()
-                        .find(|(c, _)| c.eq_ignore_ascii_case(&column))
-                        .map_or_else(|| "BINARY".to_owned(), |(_, coll)| coll.clone());
-                    (column, collation)
-                })
-                .collect()
+            conn.prepare(
+                "SELECT name, coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno",
+            )?
+            .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
         } else {
             Vec::new()
         };
@@ -550,6 +536,20 @@ impl Replica {
             ));
         }
         let sql_error = |e: rusqlite::Error| e.to_string();
+        if let Some(old) = &change.old {
+            let list: Vec<String> = shape.columns.iter().map(|c| quote(c)).collect();
+            let held: Vec<Value> = self
+                .conn
+                .query_row(
+                    &format!("SELECT {} FROM {table} WHERE {filter}", list.join(", ")),
+                    params_from_iter(&key),
+                    |r| (0..list.len()).map(|i| r.get(i)).collect(),
+                )
+                .map_err(sql_error)?;
+            if !identical(&held, old.values()) {
+                return Err(format!("the row before it was {held:?}"));
+            }
+        }
         match change.op {
             Op::Insert => {
                 let new = change.new.as_ref().ok_or("an insert without a new row")?;

@@ -5,7 +5,10 @@ use crate::codec::{Decoder, Encoder};
 use crate::{Collation, Condition, Constraint, Error, Filter, Range, Result, Value};
 use std::sync::Arc;
 
-const HEADER: &[u8] = b"SQLR\x01";
+/// Ends in the format version. Raise it when the layout changes, and when a
+/// fix makes read sets record more: a set saved before the fix may miss a
+/// table, so its owner must run the query again.
+const HEADER: &[u8] = b"SQLR\x02";
 
 impl ReadSet {
     /// Encodes this read set, including its snapshot version and bound values.
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn rejects_malformed_payloads_even_with_a_valid_checksum() {
         // Version 1, every_commit false, one table "t", no columns or filter.
-        let data = b"SQLR\x01\x01\0\0\0\0\0\0\0\0\x01\x01t\0\0\0\0";
+        let data = b"SQLR\x02\x01\0\0\0\0\0\0\0\0\x01\x01t\0\0\0\0";
         let decode = |bytes: &[u8]| ReadSet::from_bytes(&Encoder(bytes.to_vec()).finish());
         assert!(decode(data).is_ok());
         for i in 0..data.len() {

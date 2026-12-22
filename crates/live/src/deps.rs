@@ -6,7 +6,7 @@
 //! bytecode opens, and every column of each counts.
 
 use crate::read_set::Recorded;
-use crate::schema::Schema;
+use crate::schema::{META_TABLE, Schema};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
 use sqlite3_parser::lexer::Scanner;
@@ -37,15 +37,17 @@ pub(crate) fn install(conn: &mut Connection) -> rusqlite::Result<Slot> {
                 table_name,
                 column_name,
             } => {
-                // SQLite names no database for a table read without its
-                // columns, as `count(*)` reads it; recording it may only add
-                // re-runs.
-                if matches!(context.database_name, Some("main") | None) {
-                    reads
-                        .entry(table_name.to_ascii_lowercase())
-                        .or_insert_with(|| Recorded::new(table_name))
-                        .record(column_name);
-                }
+                // SQLite may name no database, or name it as the query spells
+                // it: `Main`. A reader has no other database whose tables can
+                // change, and one more read may only add re-runs.
+                record(reads, table_name, column_name);
+                Authorization::Allow
+            }
+            // It checks an R-Tree's tables without the authorizer.
+            AuthAction::Function { function_name }
+                if function_name.eq_ignore_ascii_case("rtreecheck") =>
+            {
+                record(reads, META_TABLE, "");
                 Authorization::Allow
             }
             AuthAction::Transaction { .. }
@@ -57,6 +59,13 @@ pub(crate) fn install(conn: &mut Connection) -> rusqlite::Result<Slot> {
         }
     }))?;
     Ok(slot)
+}
+
+fn record(reads: &mut Reads, table: &str, column: &str) {
+    reads
+        .entry(table.to_ascii_lowercase())
+        .or_insert_with(|| Recorded::new(table))
+        .record(column);
 }
 
 /// Runs `prepare` while recording the reads SQLite authorizes.
@@ -73,6 +82,14 @@ const SCHEMA_TABLE: &str = "sqlite_master";
 /// Table-valued functions whose rows depend on their arguments alone.
 const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "jsonb_tree"];
 
+/// Whether a lowercase name is one a function that reads the database's own
+/// state may have. A table or view can take the name, and a query still
+/// reaches the function as `temp.pragma_user_version`. SQLite reports a read
+/// of either alike.
+fn may_read_state(name: &str) -> bool {
+    name.starts_with("pragma_") || name == "dbstat"
+}
+
 /// Completes the reads the authorizer recorded while SQLite prepared `sql`,
 /// and returns whether every commit counts, whatever rows it changes.
 /// `views` names the views that join by column name, and `explains` is set
@@ -84,11 +101,17 @@ const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "json
 ///   rows from as the query runs. Any change to these counts.
 /// - Every commit counts for a virtual table that keeps its rows in neither,
 ///   as `fts5vocab` reads another table's index; for an FTS table whose
-///   content is a view; and for a table-valued function that reads the
-///   database's own state, as the pragma functions and `dbstat` do.
+///   content is a view; and for a table-valued function that may read the
+///   database's own state, as the pragma functions and `dbstat` do. It also
+///   counts for a table or view named like one of those.
 /// - A statement that joins by column name adds each table its bytecode
 ///   opens, and every column of each table counts. Every commit counts when
 ///   it opens a table the bytecode leaves unnamed, such as a virtual table.
+/// - Every column counts for a table with a `VIRTUAL` column named like the
+///   rowid. Events leave virtual columns out, and a missing `oid` otherwise
+///   means the rowid, which no update changes.
+/// - Every column counts for a table with a column whose name is empty. The
+///   authorizer reports a table read without columns by the same name.
 pub(crate) fn resolve(
     conn: &Connection,
     sql: &str,
@@ -104,10 +127,19 @@ pub(crate) fn resolve(
         .filter(|read| schema.table(read.name()).is_none())
         .map(|read| read.name().to_owned())
         .collect();
-    let mut every_commit = !special.is_empty() && resolve_special(conn, special, reads)?;
+    let mut every_commit = reads.keys().any(|name| may_read_state(name));
+    every_commit |= !special.is_empty() && resolve_special(conn, special, reads)?;
     if !explains && joins_by_name(sql, views) {
         every_commit |= !add_opened(conn, sql, reads)?;
         for read in reads.values_mut() {
+            read.record_every_column();
+        }
+    }
+    for read in reads.values_mut() {
+        if schema
+            .table(read.name())
+            .is_some_and(|table| table.has_ambiguous_name())
+        {
             read.record_every_column();
         }
     }
@@ -122,8 +154,6 @@ fn resolve_special(
     let mut kind = conn.prepare_cached(
         "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1 COLLATE NOCASE",
     )?;
-    let mut module = conn
-        .prepare_cached("SELECT count(*) FROM pragma_module_list WHERE name = ?1 COLLATE NOCASE")?;
     let mut shadows = conn.prepare_cached(
         "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
     )?;
@@ -181,7 +211,13 @@ fn resolve_special(
             // A table-valued function, which is a module, or a name the
             // statement defines itself, as for a common table expression.
             None => {
-                let is_function = module.query_row([&name], |r| r.get::<_, i64>(0))? > 0;
+                // The statement, since a table can take the function's name.
+                let mut modules = conn.prepare_cached("PRAGMA module_list")?;
+                let mut modules = modules.query([])?;
+                let mut is_function = false;
+                while let Some(module) = modules.next()? {
+                    is_function |= module.get::<_, String>(0)?.eq_ignore_ascii_case(&name);
+                }
                 every_commit |= is_function && !PURE_FUNCTIONS.contains(&key.as_str());
             }
         }

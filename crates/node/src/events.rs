@@ -196,13 +196,26 @@ impl Keys {
             }
             let mut object = ptr::null_mut();
             check(sys::napi_create_object(env, &mut object))?;
-            for (key, value) in self.keys.iter().zip(row.values()) {
-                check(sys::napi_set_property(
-                    env,
-                    object,
-                    *key,
-                    owned_to_js(env, value, integers)?,
-                ))?;
+            for ((name, key), value) in row.columns().iter().zip(&self.keys).zip(row.values()) {
+                let value = owned_to_js(env, value, integers)?;
+                if name == "__proto__" {
+                    // Setting it would replace the row's prototype.
+                    let field = sys::napi_property_descriptor {
+                        utf8name: ptr::null(),
+                        name: *key,
+                        method: None,
+                        getter: None,
+                        setter: None,
+                        value,
+                        attributes: sys::PropertyAttributes::writable
+                            | sys::PropertyAttributes::enumerable
+                            | sys::PropertyAttributes::configurable,
+                        data: ptr::null_mut(),
+                    };
+                    check(sys::napi_define_properties(env, object, 1, &field))?;
+                } else {
+                    check(sys::napi_set_property(env, object, *key, value))?;
+                }
             }
             Ok(object)
         }

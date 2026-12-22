@@ -173,7 +173,10 @@ export declare class CommitEvent {
   readonly schemaChanged: boolean
   /** One entry per changed row, in the order the transaction first touched it. Converted on first access. */
   readonly changes: RowChange[]
-  /** Tables the transaction changed more than `tableChanges` rows of; `changes` lists none of their rows. */
+  /**
+   * Tables the transaction changed more than `tableChanges` rows of, or whose rows SQLite reports
+   * wrong to its change hook; `changes` lists none of their rows.
+   */
   readonly wholeTables: string[]
   toJSON(): { version: number; schemaChanged: boolean; changes: RowChange[]; wholeTables: string[] }
 }
@@ -200,8 +203,9 @@ export declare class ChangeStream implements AsyncIterableIterator<CommitEvent> 
 export declare class Subscription<R = Row> implements AsyncIterableIterator<SubscriptionResult<R>> {
   private constructor()
   readonly sql: string
+  /** A copy of the parameters each re-run binds. */
   readonly params: Params | undefined
-  /** The newest result, whose rows the subscription delivered or will deliver next. */
+  /** The newest result, in its own copy: editing a delivered result leaves it as it was. */
   readonly result: SubscriptionResult<R>
   readonly hash: string
   readonly closed: boolean
@@ -245,7 +249,7 @@ export declare class ReadSet {
 /** Read sets stored under keys you choose; `affected(event)` returns the keys whose queries the commit may change. */
 export declare class ReadSetIndex<K extends number | string = number | string> {
   readonly size: number
-  /** Stores `readSet` under `key`, replacing the key's previous one. */
+  /** Stores `readSet` under `key`, replacing the key's previous one. Throws for a string with a lone surrogate. */
   insert(key: K, readSet: ReadSet): this
   /** Drops the key's read set; false if the key held none. */
   delete(key: K): boolean

@@ -46,15 +46,34 @@ for mutations and sharing a contract with the client.
   check does, runs for each subscription. Take everything that varies by caller
   from `request` or the arguments. Subscribe messages over 1,024 characters
   each run alone.
-- Each run of a subscription parses its own copy of the arguments, so a parser
-  or handler may change them in place.
+- Each run gets its own copy of the arguments and of what the parser returns, so a
+  parser or handler may change them in place. A copy covers plain objects, arrays,
+  `Map`, `Set` and `Date`, and their getters run on the copy. Every run shares class
+  instances and what a getter keeps outside its object, as in a variable.
+- Handlers get the `request` your host passed. Once a query's result is encoded, SqLive
+  undoes what the run did to the request's headers and its own string-named properties,
+  so `request.user ??= load()` loads again on the next run. A mutation's changes stay,
+  so it can save a session.
+- Prepare a request, as by verifying its token, in your host before the first query. A
+  query that prepares it once must keep both the result and the mark that it is done in
+  string-named properties. With the mark in a `WeakSet`, the undo clears what the query
+  stored but keeps the mark, so the next run finds no user, or the header the client sent.
+- A query that defines a property on its request without `configurable: true` fails, as
+  do later queries that read that request, since nothing can remove the property. Define
+  it before the first query.
+- In a query, leave unchanged what a request's properties hold, such as a session, since
+  every run shares it. Load what depends on the database in each run. A value cached by
+  request in a `WeakMap`, a private field, a setter's store or a symbol outlasts the
+  run, and a run that finds it reads no rows, so no commit refreshes it.
+- A handler that catches a failed query and returns a result runs again after any
+  commit, since SQLite does not say which rows would mend the query.
 - Trusted workers can call the same typed operations locally.
   `app.evaluate(name, args, request)` returns `{ data, version, readSets }`
   synchronously. Keep these native read sets private as they can contain bound
   parameters. `await app.mutate(name, args, request)` returns `{ data, version }`
   after commit. Both run the usual parsers and handlers and propagate errors
-  to the caller. Supply the authenticated request and keep private errors local.
-  Both hand `args` to the parser as is, so pass a copy if yours changes its input.
+  to the caller. A getter in `data` runs when you read it, after the undo above.
+  Supply the authenticated request and keep private errors local.
 - The app owns its subscriptions. Call `app.close()` on shutdown and close the
   HTTP server and database separately.
 

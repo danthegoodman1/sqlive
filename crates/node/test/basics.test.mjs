@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { LiveDb, ReadSet } from '../index.mjs'
 import { tempDb } from './helpers.mjs'
 
@@ -81,11 +82,87 @@ test('a typed array with a shadowed byteLength binds only its true bytes', async
   assert.deepEqual(rows[0].x, Buffer.from([1, 2, 3, 4]))
 })
 
-test('non-plain objects are rejected as parameter containers', async (t) => {
+test('objects that name no values are rejected as parameter containers', async (t) => {
   const { db } = await withTable(t)
-  for (const bad of [new Uint8Array([1]), new ArrayBuffer(4), new Date(), new Map(), new Set(), /x/]) {
-    assert.throws(() => db.query('SELECT 1', bad), { name: 'TypeError' })
+  const sql = 'SELECT 1 WHERE :x IS NULL OR :x = 1'
+  for (const bad of [
+    new Uint8Array([1]), new ArrayBuffer(4), new Date(), new Map([['x', 1]]), new Set(), /x/,
+    Promise.resolve({ x: 1 }), new URLSearchParams('x=1'), new (class { #x = 1; get x() { return this.#x } })(),
+    runInNewContext('new Map([["x", 1]])'), new Number(1),
+    ...[new Map([['x', 1]]), new Date(), new ArrayBuffer(4), Promise.resolve(), new URLSearchParams('x=1'), new Headers({ x: '1' }), new FormData()].map((bad) => Object.assign(bad, { y: 1 })),
+  ]) {
+    assert.throws(() => db.query(sql, bad), { name: 'TypeError' })
+    assert.throws(() => db.subscribe(sql, bad), { name: 'TypeError' })
   }
+  class Params { x = 2; * [Symbol.iterator]() {} }
+  for (const good of [{ x: 2 }, Object.assign(Object.create(null), { x: 2 }), new Params(), runInNewContext('({ x: 2 })')]) {
+    assert.deepEqual(db.query(sql, good).rows, [])
+  }
+  for (const empty of [{}, Object.create(null), runInNewContext('({})')]) assert.equal(db.query(sql, empty).rows.length, 1)
+  let reads = 0
+  class Counted { constructor() { Object.defineProperty(this, 'then', { get: () => ++reads, enumerable: true }) } }
+  for (const read of [(sql, params) => db.query(sql, params).rows, (sql, params) => db.subscribe(sql, params).result.rows]) {
+    reads = 0
+    assert.deepEqual(read('SELECT :then AS "then"', new Counted()), [{ then: 1 }])
+    for (const bytes of [
+      new Uint8Array([0, 7]).subarray(1), new DataView(Uint8Array.of(0, 7).buffer, 1), Object.setPrototypeOf(Uint8Array.of(7), null),
+      Object.setPrototypeOf(new DataView(Uint8Array.of(7).buffer), null), Object.defineProperty(Uint8Array.of(7), 'byteLength', { value: 0 }),
+    ]) assert.deepEqual(read('SELECT hex(?) AS x', [bytes]), [{ x: '07' }])
+    for (const bytes of [new DataView(new ArrayBuffer(1)), new ArrayBuffer(1)]) {
+      assert.throws(() => read(sql, Object.setPrototypeOf(bytes, null)), { name: 'TypeError' })
+    }
+  }
+  for (const read of ['query', 'subscribe']) assert.throws(() => db[read]('SELECT ?', [new SharedArrayBuffer(1)]), { name: 'TypeError' })
+})
+
+test('SQL past a NUL character is refused, not dropped', async (t) => {
+  const { db } = await withTable(t)
+  db.writeSync((tx) => tx.exec("INSERT INTO v VALUES (1, 'a'), (2, 'b')"))
+  const select = 'SELECT * FROM v WHERE id < 3\0 AND x = 1'
+  const refused = { name: 'TypeError', message: /NUL/ }
+  const snapshot = db.snapshot()
+  for (const read of [
+    () => db.query(select), () => db.rerun(select, [], db.query('SELECT 1').hash), () => db.subscribe(select),
+    () => snapshot.query(select),
+  ]) assert.throws(read, refused)
+  snapshot.close()
+  await assert.rejects(async () => db.queryAsync(select), refused)
+  db.writeSync((tx) => {
+    for (const run of ['run', 'all', 'get', 'exec']) {
+      assert.throws(() => tx[run]('DELETE FROM v WHERE id < 3\0 AND id = 9'), refused)
+    }
+  })
+  assert.equal(db.query('SELECT * FROM v').rows.length, 2)
+})
+
+test('a query run while another reads its parameters leaves the first its own rows', async (t) => {
+  const { db } = await withTable(t)
+  // The inner result outgrows the buffer the outer call passed.
+  const inner = () => db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) SELECT i, 'other' AS s FROM n").rows.length
+  const sql = "SELECT :x AS x, 'mine' AS s"
+  const params = () => ({ get x() { inner(); return 7 } })
+  const own = [{ x: 7, s: 'mine' }]
+  assert.deepEqual(db.query(sql, params()).rows, own)
+  const snapshot = db.snapshot()
+  assert.deepEqual(snapshot.query(sql, params()).rows, own)
+  snapshot.close()
+  db.writeSync((tx) => {
+    assert.deepEqual(tx.all(sql, params()), own)
+    assert.deepEqual(tx.get(sql, params()), own[0])
+  })
+})
+
+test('changes counts the rows its own statement changed', async (t) => {
+  const { db } = await withTable(t)
+  db.writeSync((tx) => {
+    assert.equal(tx.run('INSERT INTO v VALUES (1, 1), (2, 2), (3, 3)').changes, 3)
+    assert.equal(tx.run('CREATE TABLE other (x)').changes, 0)
+    assert.equal(tx.run('SELECT * FROM v').changes, 0)
+    assert.equal(tx.run('UPDATE v SET x = 9 WHERE id = 1').changes, 1)
+    assert.equal(tx.run('SAVEPOINT s').changes, 0)
+    assert.equal(tx.run('DELETE FROM v WHERE id > 50').changes, 0)
+    assert.equal(tx.run('DELETE FROM v').changes, 3)
+  })
 })
 
 test('write and vacuum inside writeSync reject with ERR_SQLIVE_WRITE_PENDING', async (t) => {
@@ -426,7 +503,7 @@ test('a worker that ends inside a write rolls it back and lets the lock go', asy
   assert.deepEqual(db.query('SELECT x FROM t').rows, [{ x: 2 }])
 })
 
-test('empty named params {} bind omitted parameters as null and bare keys resolve prefixes', async (t) => {
+test('omitted named parameters bind null and bare keys take the prefix the SQL uses', async (t) => {
   const { db } = tempDb(t)
   await db.write((tx) => {
     tx.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)')
@@ -449,16 +526,17 @@ test('empty named params {} bind omitted parameters as null and bare keys resolv
   })
   assert.deepEqual(db.query('SELECT a FROM t WHERE a IS NULL').rows, [{ a: null }])
 
-  // Bare keys work across `:`, `@`, `$`, TCL-style `$a(b)`, and multiple prefixes.
+  // Bare keys work across `:`, `@`, `$` and TCL-style `$a(b)`.
   assert.deepEqual(
-    db.query('SELECT @x AS x, $y AS y, $tcl(k) AS z, @dup AS d1, :dup AS d2', {
-      x: 1,
-      y: 2,
-      'tcl(k)': 3,
-      dup: 4,
-    }).rows,
-    [{ x: 1, y: 2, z: 3, d1: 4, d2: null }],
+    db.query('SELECT @x AS x, $y AS y, $tcl(k) AS z', { x: 1, y: 2, 'tcl(k)': 3 }).rows,
+    [{ x: 1, y: 2, z: 3 }],
   )
+
+  // `@dup` and `:dup` are two parameters, so `dup` alone would leave one NULL.
+  const both = 'SELECT a FROM t WHERE a = @dup OR a = :dup'
+  assert.throws(() => db.query(both, { dup: 1 }), { code: 'ERR_SQLIVE_PARAMETERS', message: /:dup or @dup/ })
+  await db.write((tx) => assert.throws(() => tx.all(both, { dup: 1 }), { code: 'ERR_SQLIVE_PARAMETERS' }))
+  assert.deepEqual(db.query(both, { '@dup': 1, ':dup': 2 }).rows, [{ a: 1 }, { a: 2 }])
 
   // Snapshot remains safe if closed after db.close().
   const held = db.snapshot()

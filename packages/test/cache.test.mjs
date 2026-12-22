@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer as httpServer } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -89,6 +91,7 @@ test('object names bind the exact SQL, operation and ordered parameters after va
   assert.notEqual(key, changed)
   assert.notEqual(snapshotKey('q', "SELECT 'a b'", []), snapshotKey('q', "SELECT 'a  b'", []))
   assert.notEqual(snapshotKey('q', 'SELECT ?', [7]), snapshotKey('q', 'SELECT ?', ['7']))
+  assert.notEqual(snapshotKey('q', 'SELECT typeof(?)', [0]), snapshotKey('q', 'SELECT typeof(?)', [-0]))
   assert.throws(() => snapshotKey('q', 'SELECT ?', [NaN]), TypeError)
 
   const { app, store, snapshots } = await setup(t)
@@ -455,6 +458,48 @@ test('an older publication cannot clear the recovery marker for a lost final com
   assert.deepEqual(await read(next, 7), { version: 3, data: [{ id: 2, body: 'Committed' }] })
   await next.drain()
   next.close()
+})
+
+test('a drain that fails leaves the next one to publish what it could not', async t => {
+  const { app, host } = await setup(t)
+  const updates = await watch(app, 7)
+  await app.drain()
+  const publish = t.mock.method(host.feed, 'publish', async () => { throw new Error('Broker offline') })
+  await post(app, 7, 'First')
+  await post(app, 7, 'Second')
+  await assert.rejects(app.drain(), /Broker offline/)
+  publish.mock.restore()
+  await post(app, 7, 'Third')
+  await app.drain()
+  assert.equal(host.feed.version, 4)
+  assert.deepEqual(updates.at(-1).data.map(message => message.body), ['Third', 'Second', 'First'])
+  assert.deepEqual(host.feed.since(1).map(notice => notice.version), [2, 3, 4])
+})
+
+test('a commit reaches its subscribers after its worker and the next one die', async t => {
+  const { app } = await setup(t)
+  const updates = await watch(app, 7)
+  await app.drain()
+  await app.sleep()
+  // Each lost worker finishes its job, then dies with the reply.
+  let lost = 2
+  const { fork } = childProcess
+  const forks = t.mock.method(childProcess, 'fork', (...args) => {
+    const child = fork(...args)
+    const { emit } = child
+    child.emit = (event, ...values) => {
+      if (event !== 'message' || !lost) return emit.call(child, event, ...values)
+      lost--
+      return child.kill('SIGKILL')
+    }
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after(() => { forks.mock.restore(); syncBuiltinESMExports() })
+  await assert.rejects(post(app, 7, 'Committed'), /stopped before replying/)
+  await app.drain()
+  assert.equal(lost, 0)
+  assert.deepEqual(updates.at(-1), { id: 1, version: 2, data: [{ id: 1, body: 'Committed' }] })
 })
 
 test('failed uploads leave live results usable and a cold reader rejects the old object', async t => {

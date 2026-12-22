@@ -1,5 +1,5 @@
 import { ReadSetIndex, type ChangeStream, type LiveDb, type ReadSet } from '@danthegoodman/sqlive'
-import { encode, type Result } from '@danthegoodman/sqlive-protocol'
+import type { Result } from '@danthegoodman/sqlive-protocol'
 
 export interface Evaluation<T = unknown> extends Result<T> {
   /** Server-side only. A read set can include query parameters. */
@@ -7,25 +7,16 @@ export interface Evaluation<T = unknown> extends Result<T> {
 }
 
 /** What one run of a query handler returned. */
-export interface Run extends Evaluation {
-  /**
-   * Whether anything has read the caller's request, which makes the result
-   * that caller's alone. A getter in `data` can read it as late as encoding.
-   */
-  personal(): boolean
-}
-
-/** A run with its data as JSON. */
-interface Output {
-  version: number
-  serialized: string
-  readSets: ReadSet[]
+export interface Run<T> extends Evaluation<T> {
+  /** Whether anything read the caller's request, which makes the result that caller's alone. */
+  personal: boolean
 }
 
 interface Watch {
   /** Text that only the same operation and arguments share; undefined to run alone. */
   key: string | undefined
-  run(): Run
+  /** Runs the handler and encodes its result as JSON. */
+  run(): Run<string>
   send(version: number, serialized: string): void
   fail(error: unknown): void
   // All reads from one evaluation occupy a contiguous range in the index.
@@ -77,28 +68,26 @@ export class Subscriptions {
    * arguments share one run, unless it read the caller's request.
    */
   private refresh(watches: Iterable<Watch>) {
-    const shared = new Map<string, Output>()
+    const shared = new Map<string, Run<string>>()
     for (const watch of watches) this.update(watch, shared)
   }
 
-  private output(watch: Watch, shared: Map<string, Output>): Output {
+  private output(watch: Watch, shared: Map<string, Run<string>>): Run<string> {
     const { key } = watch
     const known = key === undefined ? undefined : shared.get(key)
     if (known) return known
     const run = watch.run()
-    const encoded = encode(run.data)
     // An unchanged result keeps the string its watch holds, so a refresh of
     // many large results never holds each one twice.
-    const serialized = encoded === watch.last ? watch.last : encoded
-    const output = { version: run.version, serialized, readSets: run.readSets }
-    if (key !== undefined && !run.personal()) shared.set(key, output)
-    return output
+    if (run.data === watch.last) run.data = watch.last
+    if (key !== undefined && !run.personal) shared.set(key, run)
+    return run
   }
 
-  private update(watch: Watch, shared: Map<string, Output>) {
+  private update(watch: Watch, shared: Map<string, Run<string>>) {
     if (!this.watches.has(watch)) return
     try {
-      const { version, serialized, readSets } = this.output(watch, shared)
+      const { version, data: serialized, readSets } = this.output(watch, shared)
       // Reuse the same IDs when possible. Even an unchanged result can
       // depend on a different set of rows, so always replace the read sets.
       if (watch.count !== readSets.length) {

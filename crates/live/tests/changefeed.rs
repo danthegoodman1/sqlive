@@ -212,6 +212,186 @@ fn rows_leave_out_virtual_generated_columns() {
     assert_eq!(row.get("v"), None);
 }
 
+/// `PRAGMA schema_version` returns to its old value when `ROLLBACK TO` undoes
+/// DDL, but the rows recorded in between belong to a table that is gone.
+#[test]
+fn ddl_undone_by_a_savepoint_reloads_everything() {
+    let db = open(
+        "undone-ddl",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (5, 'original');",
+    );
+    let held = db
+        .query("SELECT v FROM t WHERE id = 5", (), |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    assert_eq!(held.rows, ["original"]);
+    let mut stream = db.changes();
+    let undo = |inside: &[&str], after: &str| {
+        db.write(|tx| {
+            tx.prepare_cached("SAVEPOINT s")?.execute([])?;
+            for sql in inside {
+                tx.execute(sql, [])?;
+            }
+            tx.prepare_cached("ROLLBACK TO s")?.execute([])?;
+            tx.prepare_cached("RELEASE s")?.execute([])?;
+            tx.execute(after, [])
+        })
+        .unwrap();
+    };
+    // Undoing row changes alone keeps row-level events. It also leaves
+    // `ROLLBACK TO` in the statement cache, where the next write finds it.
+    undo(&["DELETE FROM t"], "UPDATE t SET v = v WHERE id = 5");
+    assert!(!next(&mut stream).schema_changed);
+    undo(
+        &[
+            "DROP TABLE t",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v)",
+            "INSERT INTO t VALUES (5, 'replacement')",
+        ],
+        "DELETE FROM t WHERE id = 5",
+    );
+    let event = next(&mut stream);
+    assert!(event.schema_changed);
+    assert!(held.read_set.intersects(&event));
+}
+
+#[test]
+fn a_temp_table_of_the_same_name_leaves_the_columns_alone() {
+    for options in ["", "WITHOUT ROWID"] {
+        let db = open(
+            "temp-shadow",
+            &format!(
+                "CREATE TABLE t (a PRIMARY KEY, b) {options}; INSERT INTO t VALUES ('a1', 'b1');"
+            ),
+        );
+        // The schema loads again at this commit, while the temp table exists.
+        db.write(|tx| {
+            tx.execute_batch(&format!(
+                "CREATE TEMP TABLE t (b PRIMARY KEY, a) {options}; CREATE TABLE other (x);"
+            ))
+        })
+        .unwrap();
+        let held = db
+            .query("SELECT b FROM t WHERE a = 'a1'", (), |_| Ok(()))
+            .unwrap();
+        let mut stream = db.changes();
+        db.write(|tx| tx.execute("UPDATE main.t SET b = 'b2' WHERE a = 'a1'", []))
+            .unwrap();
+        let event = next(&mut stream);
+        assert!(held.read_set.intersects(&event));
+        let new = event.changes[0].new.as_ref().unwrap();
+        assert_eq!(new.get("a"), Some(&Value::Text("a1".into())));
+        assert_eq!(new.get("b"), Some(&Value::Text("b2".into())));
+    }
+}
+
+#[test]
+fn a_key_that_lists_a_column_under_two_collations_keeps_its_rows_apart() {
+    let db = open(
+        "repeated-key",
+        "CREATE TABLE t (k TEXT, v, PRIMARY KEY (k COLLATE NOCASE, k COLLATE BINARY)) WITHOUT ROWID;
+         INSERT INTO t VALUES ('a', 1), ('A', 2);",
+    );
+    let mut stream = db.changes();
+    db.write(|tx| tx.execute_batch("DELETE FROM t WHERE k = 'a'; UPDATE t SET v = 3;"))
+        .unwrap();
+    let event = next(&mut stream);
+    let rows: Vec<_> = event
+        .changes
+        .iter()
+        .map(|c| (c.op, c.old.as_ref().unwrap().get("k").cloned().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Op::Delete, Value::Text("a".into())),
+            (Op::Update, Value::Text("A".into()))
+        ]
+    );
+    let update = event.changes[1].new.as_ref().unwrap();
+    assert_eq!(update.get("v"), Some(&Value::Integer(3)));
+}
+
+/// Each time a key repeats a column, stored rows repeat it too, and the
+/// preupdate hook reads one field more than the table has columns. Past that it
+/// gives defaults: here for `v` in the first table and for the key's `b` in the
+/// second.
+#[test]
+fn a_table_whose_rows_the_hook_misreads_counts_whole() {
+    for (columns, rows, change) in [
+        (
+            "k TEXT, v REAL DEFAULT 1,
+             PRIMARY KEY (k COLLATE NOCASE, k COLLATE BINARY, k COLLATE RTRIM)",
+            "('a', 5.5)",
+            "UPDATE t SET v = 1",
+        ),
+        (
+            "a TEXT, b, PRIMARY KEY (a COLLATE NOCASE, a COLLATE BINARY, a COLLATE RTRIM, b)",
+            "('x', 1), ('x', 2)",
+            "DELETE FROM t WHERE b = 2; UPDATE t SET b = 3",
+        ),
+    ] {
+        for table_changes in [1, usize::MAX] {
+            let schema = format!(
+                "CREATE TABLE t ({columns}) WITHOUT ROWID;
+                 CREATE TABLE plain (x);
+                 INSERT INTO t VALUES {rows};"
+            );
+            let options = Options::default().with_table_changes(table_changes);
+            let db = LiveDb::open_with(temp_db("misread"), options).unwrap();
+            db.write(|tx| tx.execute_batch(&schema)).unwrap();
+            let all = |sql: &str| {
+                db.query(sql, (), |r| {
+                    Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?))
+                })
+                .unwrap()
+            };
+            let held = all("SELECT * FROM t");
+            let mut stream = db.changes();
+            db.write(|tx| {
+                tx.execute_batch(change)?;
+                tx.execute_batch("INSERT INTO plain VALUES (1)")
+            })
+            .unwrap();
+            assert_ne!(all("SELECT * FROM t").rows, held.rows);
+            let event = next(&mut stream);
+            assert!(held.read_set.intersects(&event));
+            assert_eq!(event.whole_tables, ["t"]);
+            let listed: Vec<&str> = event.changes.iter().map(|c| c.table.as_ref()).collect();
+            assert_eq!(listed, ["plain"]);
+        }
+    }
+}
+
+/// SQLite stores nothing in the rows an `ADD COLUMN` finds, and hands their
+/// default to the preupdate hook as the schema writes it.
+#[test]
+fn an_added_real_column_shows_the_default_a_query_reads() {
+    // The hook gives the first as an integer.
+    for (default, read) in [("5", 5.0), ("9007199254740993", 9007199254740992.0)] {
+        let db = open(
+            "real-default",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);",
+        );
+        let add = format!("ALTER TABLE t ADD COLUMN r REAL DEFAULT {default}");
+        db.write(|tx| tx.execute_batch(&add)).unwrap();
+        let held = db
+            .query("SELECT r FROM t WHERE r = ?1", [read], |r| {
+                r.get::<_, Value>(0)
+            })
+            .unwrap();
+        assert_eq!(held.rows, [Value::Real(read), Value::Real(read)]);
+        let mut stream = db.changes();
+        db.write(|tx| tx.execute("DELETE FROM t WHERE id = 1", []))
+            .unwrap();
+        let event = next(&mut stream);
+        let old = event.changes[0].old.as_ref().unwrap();
+        assert_eq!(old.get("r"), Some(&Value::Real(read)));
+        assert!(held.read_set.intersects(&event));
+    }
+}
+
 #[test]
 fn a_failed_closure_rolls_back_and_publishes_nothing() {
     let db = open("rollback", "CREATE TABLE t (id INTEGER PRIMARY KEY);");
@@ -632,6 +812,8 @@ fn a_closure_cannot_shadow_meta_with_temp_or_enable_writable_schema() {
         "CREATE TEMP TABLE _sqlive_meta (id INTEGER PRIMARY KEY, version INTEGER, schema INTEGER)",
         "CREATE TEMP VIEW _sqlive_meta AS SELECT 0 AS id, 999 AS version, 0 AS schema",
         "PRAGMA writable_schema = ON",
+        // It would hide a schema change made earlier in the transaction.
+        "PRAGMA schema_version = 1",
     ] {
         assert!(
             db.write(|tx| tx.execute_batch(statement)).is_err(),
