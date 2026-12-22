@@ -908,8 +908,8 @@ MUTANTS = [
     ),
     (
         "an SDK query removes what a framework caches on its request",
-        [(ISOLATE, "return () => { for (const name of Object.getOwnPropertyNames(request)) {",
-          "return () => { for (const key of Object.getOwnPropertySymbols(request)) Reflect.deleteProperty(request, key); for (const name of Object.getOwnPropertyNames(request)) {")],
+        [(ISOLATE, "return () => { try { for (const name of Object.getOwnPropertyNames(request)) {",
+          "return () => { try { for (const key of Object.getOwnPropertySymbols(request)) Reflect.deleteProperty(request, key); for (const name of Object.getOwnPropertyNames(request)) {")],
     ),
     (
         "an SDK query's request is put back before its result is encoded",
@@ -930,6 +930,10 @@ MUTANTS = [
     (
         "an SDK query keeps a property it cannot undo",
         [(ISOLATE, "if (spoiled.has(request)) {", "if (spoiled.has(request) && !request) {")],
+    ),
+    (
+        "an SDK query trusts a request whose undo threw",
+        [(ISOLATE, "} catch { // A proxy can refuse a change by throwing. spoiled.add(request) }", "} catch {}")],
     ),
     (
         "an SDK query keeps its changes to its request's headers",

@@ -314,6 +314,7 @@ test('a query whose request cannot be put back fails, and so do those after it',
     queries: {
       keep: query({ args: any, handler({ request }) { Object.defineProperty(request, 'role', { value: 'reader' }); return request.role } }),
       role: query({ args: any, handler: ({ request }) => request.role }),
+      assign: query({ args: any, handler: ({ request }) => { request.role = 'reader' } }),
       deny: query({
         args: any,
         handler({ request }) {
@@ -336,6 +337,9 @@ test('a query whose request cannot be put back fails, and so do those after it',
   denied.subscribe(1, 'deny', {})
   denied.subscribe(2, 'role', {})
   assert.deepEqual([1, 2].map(id => denied.last(id).error.code), ['denied', 'internal'])
+  const guarded = new Proxy(requestFor('ann'), { deleteProperty() { throw new Error('refused') } })
+  for (const attempt of [/configurable: true/, /configurable: true/]) assert.throws(() => app.evaluate('assign', {}, guarded), attempt)
+  assert.throws(() => app.evaluate('role', {}, guarded), /configurable: true/)
   const wrapped = Object.assign(Object.create(requestFor('ann')), { role: 'wrapped' })
   assert.equal(app.evaluate('role', {}, wrapped).data, 'wrapped')
   // The host's own properties are its to define.

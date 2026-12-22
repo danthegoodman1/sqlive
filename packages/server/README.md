@@ -48,12 +48,16 @@ for mutations and sharing a contract with the client.
   each run alone.
 - Each run gets its own copy of the arguments and of what the parser returns, so a
   parser or handler may change them in place. A copy covers plain objects, arrays,
-  `Map`, `Set` and `Date`. Getters run on the copy, which copies each object they
-  return once. Every run shares class instances.
+  `Map`, `Set` and `Date`, and their getters run on the copy. Every run shares class
+  instances and what a getter keeps outside its object, as in a variable.
 - Handlers get the `request` your host passed. Once a query's result is encoded, SqLive
   undoes what the run did to the request's headers and its own string-named properties,
   so `request.user ??= load()` loads again on the next run. A mutation's changes stay,
   so it can save a session.
+- Prepare a request, as by verifying its token, in your host before the first query. A
+  query that prepares it once must keep both the result and the mark that it is done in
+  string-named properties. With the mark in a `WeakSet`, the undo clears what the query
+  stored but keeps the mark, so the next run finds no user, or the header the client sent.
 - A query that defines a property on its request without `configurable: true` fails, as
   do later queries that read that request, since nothing can remove the property. Define
   it before the first query.

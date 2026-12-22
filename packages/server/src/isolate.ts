@@ -111,21 +111,26 @@ export function remember(request: Request): () => void {
   const own = Object.getOwnPropertyDescriptors(request) as Record<string, PropertyDescriptor>
   const names = Object.getOwnPropertyNames(request)
   return () => {
-    for (const name of Object.getOwnPropertyNames(request)) {
-      if (!Object.hasOwn(own, name) && !Reflect.deleteProperty(request, name)) spoiled.add(request)
-    }
-    for (const name of names) {
-      const was = own[name]!
-      if (Reflect.defineProperty(request, name, was)) continue
-      const now = Object.getOwnPropertyDescriptor(request, name)
-      if (!now || !Object.is(now.value, was.value) || now.get !== was.get || now.set !== was.set) spoiled.add(request)
-    }
-    if (headers && entries) {
-      const current = [...headers]
-      if (current.length !== entries.length || current.some(([name, value], i) => name !== entries[i]![0] || value !== entries[i]![1])) {
-        for (const [name] of current) headers.delete(name)
-        for (const [name, value] of entries) headers.append(name, value)
+    try {
+      for (const name of Object.getOwnPropertyNames(request)) {
+        if (!Object.hasOwn(own, name) && !Reflect.deleteProperty(request, name)) spoiled.add(request)
       }
+      for (const name of names) {
+        const was = own[name]!
+        if (Reflect.defineProperty(request, name, was)) continue
+        const now = Object.getOwnPropertyDescriptor(request, name)
+        if (!now || !Object.is(now.value, was.value) || now.get !== was.get || now.set !== was.set) spoiled.add(request)
+      }
+      if (headers && entries) {
+        const current = [...headers]
+        if (current.length !== entries.length || current.some(([name, value], i) => name !== entries[i]![0] || value !== entries[i]![1])) {
+          for (const [name] of current) headers.delete(name)
+          for (const [name, value] of entries) headers.append(name, value)
+        }
+      }
+    } catch {
+      // A proxy can refuse a change by throwing.
+      spoiled.add(request)
     }
   }
 }
