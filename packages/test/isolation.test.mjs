@@ -189,6 +189,33 @@ test('a run’s request keeps hidden properties, symbols and references its host
   assert.deepEqual(user.roles, ['reader'])
 })
 
+test('a session its host loads or replaces through accessors stays apart from what a run changes', t => {
+  const { db } = setup(t)
+  const app = defineApp({
+    db, mutations: {},
+    queries: {
+      load: query({ args: any, handler: () => ({ user: 'ann', roles: [] }) }),
+      visit: query({
+        args: any,
+        handler({ request }) {
+          const { user, roles } = request.session
+          roles.push('admin')
+          request.session = { user: 'bo', roles }
+          return [user, request.session.user, roles.length]
+        },
+      }),
+    },
+  })
+  const request = requestFor('ann')
+  let session
+  Object.defineProperty(request, 'session', {
+    get: () => session ??= app.evaluate('load', {}, requestFor('ann')).data,
+    set(value) { session = value },
+  })
+  for (let run = 0; run < 3; run++) assert.deepEqual(app.evaluate('visit', {}, request).data, ['ann', 'bo', 1])
+  assert.deepEqual(session, { user: 'ann', roles: [] })
+})
+
 test('a run’s request keeps what a class extending Request adds', t => {
   class Authenticated extends Request {
     #user = { roles: ['reader'] }
@@ -375,6 +402,9 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   twice.alias.push(1)
   twice.closed.push(3)
   assert.deepEqual([twice.items, twice.closed === twice.list, list], [[1], true, [1]])
+  let cached
+  const lazily = { get user() { return cached ??= copy({ roles: [] }) } }
+  for (let run = 0; run < 3; run++) assert.equal(copy(copy(lazily)).user.roles.push('admin'), 1)
   const foreign = runInNewContext('({ roles: [], map: new Map([[1, []]]), set: new Set([[]]), date: new Date(5) })')
   const local = copy(foreign)
   local.roles.push('admin')

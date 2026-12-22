@@ -30,14 +30,15 @@ function isPlain(object) {
  */
 function isContainer(object) {
   return (
-    Symbol.iterator in object ||
-    isThenable(object) ||
-    ArrayBuffer.isView(object) ||
-    types.isAnyArrayBuffer(object) ||
-    types.isDate(object) ||
-    types.isRegExp(object) ||
-    types.isBoxedPrimitive(object) ||
-    (!isPlain(object) && Object.keys(object).length === 0)
+    !isPlain(object) &&
+    (Symbol.iterator in object ||
+      isThenable(object) ||
+      ArrayBuffer.isView(object) ||
+      types.isAnyArrayBuffer(object) ||
+      types.isDate(object) ||
+      types.isRegExp(object) ||
+      types.isBoxedPrimitive(object) ||
+      Object.keys(object).length === 0)
   )
 }
 
@@ -65,7 +66,7 @@ function cloneParam(value) {
   if (ArrayBuffer.isView(value)) {
     return copyBlob(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
   }
-  if (types.isAnyArrayBuffer(value)) {
+  if (types.isArrayBuffer(value)) {
     return copyBlob(new Uint8Array(value))
   }
   return value

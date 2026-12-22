@@ -101,7 +101,9 @@ impl Shapes {
         if self.schema_names.chance(0.1) {
             let main = *self.schema_names.pick(&["main", "MAIN", "\"Main\""]);
             // Tables are `t0`, `t1` and so on; views and aliases are not.
-            query.sql = query.sql.replace("FROM t", &format!("FROM {main}.t"));
+            if !query.sql.contains("FROM temp.") {
+                query.sql = query.sql.replace("FROM t", &format!("FROM {main}.t"));
+            }
         }
         // A full-text query that holds a NUL is a syntax error.
         if self.nul.chance(0.1) && !query.sql.contains(" MATCH ") {
@@ -578,7 +580,7 @@ fn engine_state(prng: &mut Prng) -> QuerySpec {
         "SELECT page_count FROM pragma_page_count",
         "SELECT freelist_count FROM pragma_freelist_count",
         "SELECT user_version FROM pragma_user_version",
-        "SELECT user_version FROM pragma_user_version",
+        "SELECT user_version FROM temp.pragma_user_version",
     ]);
     QuerySpec {
         sql: sql.to_owned(),

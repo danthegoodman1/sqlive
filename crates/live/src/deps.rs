@@ -82,6 +82,14 @@ const SCHEMA_TABLE: &str = "sqlite_master";
 /// Table-valued functions whose rows depend on their arguments alone.
 const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "jsonb_tree"];
 
+/// Whether a lowercase name is one a function that reads the database's own
+/// state may have. A table or view can take the name, and a query still
+/// reaches the function as `temp.pragma_user_version`. SQLite reports a read
+/// of either alike.
+fn may_read_state(name: &str) -> bool {
+    name.starts_with("pragma_") || name == "dbstat"
+}
+
 /// Completes the reads the authorizer recorded while SQLite prepared `sql`,
 /// and returns whether every commit counts, whatever rows it changes.
 /// `views` names the views that join by column name, and `explains` is set
@@ -93,8 +101,9 @@ const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "json
 ///   rows from as the query runs. Any change to these counts.
 /// - Every commit counts for a virtual table that keeps its rows in neither,
 ///   as `fts5vocab` reads another table's index; for an FTS table whose
-///   content is a view; and for a table-valued function that reads the
-///   database's own state, as the pragma functions and `dbstat` do.
+///   content is a view; and for a table-valued function that may read the
+///   database's own state, as the pragma functions and `dbstat` do. It also
+///   counts for a table or view named like one of those.
 /// - A statement that joins by column name adds each table its bytecode
 ///   opens, and every column of each table counts. Every commit counts when
 ///   it opens a table the bytecode leaves unnamed, such as a virtual table.
@@ -118,7 +127,8 @@ pub(crate) fn resolve(
         .filter(|read| schema.table(read.name()).is_none())
         .map(|read| read.name().to_owned())
         .collect();
-    let mut every_commit = !special.is_empty() && resolve_special(conn, special, reads)?;
+    let mut every_commit = reads.keys().any(|name| may_read_state(name));
+    every_commit |= !special.is_empty() && resolve_special(conn, special, reads)?;
     if !explains && joins_by_name(sql, views) {
         every_commit |= !add_opened(conn, sql, reads)?;
         for read in reads.values_mut() {
@@ -202,8 +212,7 @@ fn resolve_special(
             // statement defines itself, as for a common table expression.
             None => {
                 // The statement, since a table can take the function's name.
-                // SQLite fixes its rows as it prepares it, so prepare anew.
-                let mut modules = conn.prepare("PRAGMA module_list")?;
+                let mut modules = conn.prepare_cached("PRAGMA module_list")?;
                 let mut modules = modules.query([])?;
                 let mut is_function = false;
                 while let Some(module) = modules.next()? {

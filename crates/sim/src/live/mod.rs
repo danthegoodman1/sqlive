@@ -115,11 +115,13 @@ impl LiveOptions {
                     &schema.tables,
                 );
                 schema.boxes = Prng::stream(seed, "live schema r-tree").chance(0.2);
-                // Its name hides the function that lists SQLite's own modules.
+                // These take the names of functions that read SQLite's own state.
                 if Prng::stream(seed, "live schema pragma name").chance(0.1) {
-                    schema
-                        .extra
-                        .push("CREATE TABLE pragma_module_list (name);".to_owned());
+                    schema.extra.push(
+                        "CREATE TABLE pragma_module_list (name);
+                         CREATE TABLE pragma_user_version (user_version);"
+                            .to_owned(),
+                    );
                 }
                 schema::repeat_key_columns(
                     &mut Prng::stream(seed, "live schema repeated keys"),

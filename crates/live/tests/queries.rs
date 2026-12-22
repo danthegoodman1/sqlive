@@ -687,6 +687,47 @@ fn a_pragma_function_first_named_after_a_view_sees_every_commit() {
     }
 }
 
+/// A table or view can take a function's name, and `temp` still reaches the
+/// function.
+#[test]
+fn a_function_whose_name_a_table_or_view_takes_sees_every_commit() {
+    let fill = "INSERT INTO t WITH RECURSIVE n (i) AS
+        (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i FROM n";
+    for (function, column, write) in [
+        (
+            "pragma_user_version",
+            "user_version",
+            "PRAGMA user_version = 7",
+        ),
+        ("Pragma_Page_Count", "page_count", fill),
+        ("dbstat", "sum(pgsize)", fill),
+    ] {
+        for taken in ["TABLE {} (x)", "VIEW {} AS SELECT 1 AS x"] {
+            let taken = taken.replace("{}", function);
+            let db = open("taken", &format!("CREATE TABLE t (a); CREATE {taken};"));
+            let sql = format!("SELECT {column} FROM temp.{function}");
+            let before = db.query(&sql, (), values).unwrap();
+            let event = commit(&db, write);
+            let after = db.query(&sql, (), values).unwrap();
+            assert_ne!(before.rows, after.rows, "{write} changes {sql}");
+            assert!(
+                before.read_set.intersects(&event),
+                "{taken}: {write} skips {sql}"
+            );
+        }
+    }
+}
+
+/// SQLite's other functions see every commit, even when a table hides the
+/// function that lists them.
+#[test]
+fn a_function_with_no_known_dependencies_sees_every_commit() {
+    let db = open("tokenize", "CREATE TABLE pragma_module_list (name);");
+    let sql = "SELECT token FROM fts3tokenize WHERE input = 'a b'";
+    let read_set = db.query(sql, (), values).unwrap().read_set;
+    assert!(read_set.every_commit(), "{read_set}");
+}
+
 #[test]
 fn a_json_list_and_the_schema_table_keep_row_level_read_sets() {
     let db = open(

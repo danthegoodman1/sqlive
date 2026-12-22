@@ -99,6 +99,9 @@ test('objects that name no values are rejected as parameter containers', async (
     assert.deepEqual(db.query(sql, good).rows, [])
   }
   for (const empty of [{}, Object.create(null), runInNewContext('({})')]) assert.equal(db.query(sql, empty).rows.length, 1)
+  let reads = 0
+  assert.deepEqual(db.query('SELECT :then AS "then"', { get then() { return ++reads } }).rows, [{ then: 1 }])
+  for (const read of ['query', 'subscribe']) assert.throws(() => db[read]('SELECT ?', [new SharedArrayBuffer(1)]), { name: 'TypeError' })
 })
 
 test('SQL past a NUL character is refused, not dropped', async (t) => {

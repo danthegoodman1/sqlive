@@ -916,8 +916,7 @@ MUTANTS = [
     ),
     (
         "an SDK run's request splits a value two properties share",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(request, key)!)",
-          "graph().property(made, key, Object.getOwnPropertyDescriptor(request, key)!)")],
+        [(ISOLATE, "property(made, key, own.get || own.set", "graph().property(made, key, own.get || own.set")],
     ),
     (
         "an SDK run's request loses what its class adds",
@@ -942,7 +941,7 @@ MUTANTS = [
     ),
     (
         "a copy of a copy splits what its getter returns",
-        [(ISOLATE, "if (madeBy.get(item)! > id) return item", "")],
+        [(ISOLATE, "readers.get(get) ?? (self => get.call(self))", "(self: unknown) => get.call(self)")],
     ),
     (
         "a request's properties lead back to the original",
@@ -950,7 +949,15 @@ MUTANTS = [
     ),
     (
         "a getter hands an SDK handler the original value",
-        [(ISOLATE, "return whole(get.call(this))", "return get.call(this)")],
+        [(ISOLATE, "return whole(read(this))", "return read(this)")],
+    ),
+    (
+        "a copy of a copy splits a value its getter shares with a property",
+        [(ISOLATE, "return copies.get(value as object) ?? value", "return value")],
+    ),
+    (
+        "an SDK run replaces its host's session through a setter",
+        [(ISOLATE, "own.get || own.set ? assignable(key, own.get, own.enumerable) : own", "own")],
     ),
     (
         "an SDK handler changes a default its parser keeps",
@@ -1070,10 +1077,8 @@ MUTANTS = [
         [(DEPS, '"PRAGMA module_list"', '"SELECT name FROM pragma_module_list"')],
     ),
     (
-        "a module list outlives the modules SQLite adds",
-        [(DEPS, "let mut every_commit = false; for name in names {",
-          'drop(conn.prepare_cached("PRAGMA module_list")?); let mut every_commit = false; for name in names {'),
-         (DEPS, 'conn.prepare("PRAGMA module_list")', 'conn.prepare_cached("PRAGMA module_list")')],
+        "a table takes the name of a function that reads SQLite's state",
+        [(DEPS, "reads.keys().any(|name| may_read_state(name))", "false")],
     ),
     (
         "rtreecheck reads nothing",
@@ -1097,7 +1102,7 @@ MUTANTS = [
     ),
     (
         "parameters without names bind NULL",
-        [(NODE_JS, "(!isPlain(object) && Object.keys(object).length === 0)", "false")],
+        [(NODE_JS, "Object.keys(object).length === 0)", "false)")],
     ),
     (
         "a map with a property binds NULL for its entries",
@@ -1129,7 +1134,7 @@ MUTANTS = [
     ),
     (
         "a buffer from another realm stays shared",
-        [(NODE_JS, "types.isAnyArrayBuffer(value)", "value instanceof ArrayBuffer")],
+        [(NODE_JS, "types.isArrayBuffer(value)", "value instanceof ArrayBuffer")],
     ),
     (
         "an event row drops a column named __proto__",
