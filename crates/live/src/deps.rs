@@ -6,7 +6,7 @@
 //! bytecode opens, and every column of each counts.
 
 use crate::read_set::Recorded;
-use crate::schema::Schema;
+use crate::schema::{META_TABLE, Schema};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
 use sqlite3_parser::lexer::Scanner;
@@ -37,15 +37,17 @@ pub(crate) fn install(conn: &mut Connection) -> rusqlite::Result<Slot> {
                 table_name,
                 column_name,
             } => {
-                // SQLite names no database for a table read without its
-                // columns, as `count(*)` reads it; recording it may only add
-                // re-runs.
-                if matches!(context.database_name, Some("main") | None) {
-                    reads
-                        .entry(table_name.to_ascii_lowercase())
-                        .or_insert_with(|| Recorded::new(table_name))
-                        .record(column_name);
-                }
+                // SQLite may name no database, or name it as the query spells
+                // it: `Main`. A reader has no other database whose tables can
+                // change, and one more read may only add re-runs.
+                record(reads, table_name, column_name);
+                Authorization::Allow
+            }
+            // It checks an R-Tree's tables without the authorizer.
+            AuthAction::Function { function_name }
+                if function_name.eq_ignore_ascii_case("rtreecheck") =>
+            {
+                record(reads, META_TABLE, "");
                 Authorization::Allow
             }
             AuthAction::Transaction { .. }
@@ -57,6 +59,13 @@ pub(crate) fn install(conn: &mut Connection) -> rusqlite::Result<Slot> {
         }
     }))?;
     Ok(slot)
+}
+
+fn record(reads: &mut Reads, table: &str, column: &str) {
+    reads
+        .entry(table.to_ascii_lowercase())
+        .or_insert_with(|| Recorded::new(table))
+        .record(column);
 }
 
 /// Runs `prepare` while recording the reads SQLite authorizes.
@@ -89,6 +98,9 @@ const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "json
 /// - A statement that joins by column name adds each table its bytecode
 ///   opens, and every column of each table counts. Every commit counts when
 ///   it opens a table the bytecode leaves unnamed, such as a virtual table.
+/// - Every column counts for a table with a `VIRTUAL` column named like the
+///   rowid. Events leave virtual columns out, and a missing `oid` otherwise
+///   means the rowid, which no update changes.
 pub(crate) fn resolve(
     conn: &Connection,
     sql: &str,
@@ -108,6 +120,14 @@ pub(crate) fn resolve(
     if !explains && joins_by_name(sql, views) {
         every_commit |= !add_opened(conn, sql, reads)?;
         for read in reads.values_mut() {
+            read.record_every_column();
+        }
+    }
+    for read in reads.values_mut() {
+        if schema
+            .table(read.name())
+            .is_some_and(|table| table.hides_rowid_name())
+        {
             read.record_every_column();
         }
     }

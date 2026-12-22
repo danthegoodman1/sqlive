@@ -235,6 +235,98 @@ fn intersects_finds_the_events_that_can_change_a_result() {
     );
 }
 
+/// Events leave `VIRTUAL` columns out, and `oid` names one here instead of the
+/// rowid.
+#[test]
+fn a_virtual_column_named_like_the_rowid_sees_its_updates() {
+    for name in ["oid", "RowId", "_rowid_"] {
+        for (key, options) in [
+            ("INTEGER PRIMARY KEY", ""),
+            ("PRIMARY KEY", "WITHOUT ROWID"),
+        ] {
+            let db = open(
+                "virtual-rowid",
+                &format!(
+                    "CREATE TABLE t (id {key}, v, {name} AS (v * 2) VIRTUAL) {options};
+                     INSERT INTO t VALUES (1, 1), (2, 2);"
+                ),
+            );
+            for sql in [
+                format!("SELECT {name} FROM t WHERE id = 1"),
+                format!("SELECT count(*) FROM t WHERE {name} = 2"),
+            ] {
+                let held = db.query(&sql, (), ints).unwrap();
+                let event = commit(&db, "UPDATE t SET v = v + 10 WHERE id = 1");
+                let fresh = db.query(&sql, (), ints).unwrap();
+                assert_ne!(held.rows, fresh.rows, "{sql}");
+                assert!(held.read_set.intersects(&event), "{sql}");
+                commit(&db, "UPDATE t SET v = 1 WHERE id = 1");
+            }
+        }
+    }
+}
+
+/// SQLite hands the authorizer the schema's name as the query spells it, when
+/// the query reads a table and none of its columns.
+#[test]
+fn a_schema_name_in_any_case_keeps_its_table() {
+    for sql in [
+        "SELECT count(*) FROM main.t",
+        "SELECT count(*) FROM MAIN.t",
+        "SELECT sum(1) FROM u, \"Main\".t",
+        "SELECT EXISTS (SELECT 1 FROM [mAIN].t WHERE 1)",
+        "SELECT count(*) FROM (SELECT 1 FROM Main.t LIMIT 5)",
+    ] {
+        let db = open(
+            "schema-name",
+            "CREATE TABLE t (a); CREATE TABLE u (b); INSERT INTO u VALUES (1);",
+        );
+        let held = db.query(sql, (), values).unwrap();
+        let event = commit(&db, "INSERT INTO t VALUES (1)");
+        assert_ne!(db.query(sql, (), values).unwrap().rows, held.rows, "{sql}");
+        assert!(held.read_set.reads_rows_of("t"), "{sql}");
+        assert!(held.read_set.intersects(&event), "{sql}");
+    }
+}
+
+/// `NOCASE` compares text up to its first NUL, then by length.
+#[test]
+fn nocase_text_with_a_nul_matches_as_sqlite_compares_it() {
+    let db = open(
+        "nocase-nul",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE);
+         CREATE TABLE k (name TEXT COLLATE NOCASE PRIMARY KEY, v) WITHOUT ROWID;",
+    );
+    let sql = "SELECT id FROM t WHERE name = ?1";
+    let held = db.query(sql, ["x\0b"], ints).unwrap();
+    assert!(held.rows.is_empty());
+    let event = commit(&db, "INSERT INTO t VALUES (1, 'X' || char(0) || 'c')");
+    assert_eq!(db.query(sql, ["x\0b"], ints).unwrap().rows, [1]);
+    assert!(held.read_set.intersects(&event));
+    let other = commit(&db, "INSERT INTO t VALUES (2, 'X' || char(0) || 'cd')");
+    assert!(!held.read_set.intersects(&other));
+
+    // Both texts name one row, so the key identifies it through the change.
+    commit(&db, "INSERT INTO k VALUES ('a' || char(0) || 'b', 1)");
+    let event = commit(&db, "UPDATE k SET name = 'A' || char(0) || 'c', v = 2");
+    assert_eq!(event.changes.len(), 1);
+    assert_eq!(event.changes[0].op, sqlive::Op::Update);
+}
+
+/// `rtreecheck` reads an R-Tree's tables without the authorizer.
+#[test]
+fn an_rtree_check_sees_every_commit() {
+    let db = open(
+        "rtreecheck",
+        "CREATE VIRTUAL TABLE r USING rtree (id, x0, x1); INSERT INTO r VALUES (1, 4, 5);",
+    );
+    let sql = "SELECT rtreecheck('r')";
+    let held = db.query(sql, (), values).unwrap();
+    let event = commit(&db, "INSERT INTO r_rowid (rowid, nodeno) VALUES (99, 1)");
+    assert_ne!(db.query(sql, (), values).unwrap().rows, held.rows);
+    assert!(held.read_set.intersects(&event));
+}
+
 #[test]
 fn an_update_between_texts_that_are_not_utf8_intersects() {
     let db = open(
@@ -867,20 +959,29 @@ fn cached_names_bind_the_same_slots_as_sqlite() -> sqlive::Result<()> {
             .is_err()
     );
     let sql = "SELECT a FROM t WHERE a=@x AND b=:x AND c=$x AND d=?4";
-    let named = named_params! {"x": 9, ":x": 2, "$x": 3, "?4": 4, "@x": 1};
+    let named = named_params! {":x": 2, "$x": 3, "?4": 4, "@x": 1};
     let result = db.query(sql, named, ints)?;
     assert_eq!(result.rows, [1]);
     assert_eq!(result.read_set, db.query(sql, [1, 2, 3, 4], ints)?.read_set);
-    let partial = db.query(sql, named_params! {"x": 1, "$x": 3, "?4": 4}, ints)?;
+    let partial = db.query(sql, named_params! {"@x": 1, "$x": 3, "?4": 4}, ints)?;
     assert!(partial.rows.is_empty());
     assert!(!partial.read_set.reads_rows_of("t"));
     assert!(db.query(sql, named_params! {"?1": 1}, ints).is_err());
     assert!(db.query(sql, named_params! {"absent": 1}, ints).is_err());
-    assert_eq!(
-        db.query(sql, named_params! {"x": 1, ":x": 2, "$x": 3, "?4": 4}, ints)?
-            .rows,
-        [1]
-    );
+    // A bare `x` could mean any of the three, on a cached statement too.
+    for _ in 0..2 {
+        assert!(
+            db.query(sql, named_params! {"x": 1, "?4": 4}, ints)
+                .is_err()
+        );
+    }
+    let bare = "SELECT a FROM t WHERE a = @x AND b = :y";
+    for _ in 0..2 {
+        assert_eq!(
+            db.query(bare, named_params! {"x": 1, "y": 2}, ints)?.rows,
+            [1]
+        );
+    }
     Ok(())
 }
 

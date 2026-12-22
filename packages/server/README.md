@@ -46,15 +46,18 @@ for mutations and sharing a contract with the client.
   check does, runs for each subscription. Take everything that varies by caller
   from `request` or the arguments. Subscribe messages over 1,024 characters
   each run alone.
-- Each run of a subscription parses its own copy of the arguments, so a parser
-  or handler may change them in place.
+- Each run gets its own copy of the arguments, of what the parser returns and of
+  `request`, so a parser or handler may change them in place. A copy covers plain
+  objects, arrays, `Map`, `Set` and `Date`. Every run shares class instances, such as
+  a database handle or a session object on `request`, so leave those unchanged.
+- A handler that catches a failed query and returns a result runs again after any
+  commit, since SQLite does not say which rows would mend the query.
 - Trusted workers can call the same typed operations locally.
   `app.evaluate(name, args, request)` returns `{ data, version, readSets }`
   synchronously. Keep these native read sets private as they can contain bound
   parameters. `await app.mutate(name, args, request)` returns `{ data, version }`
   after commit. Both run the usual parsers and handlers and propagate errors
   to the caller. Supply the authenticated request and keep private errors local.
-  Both hand `args` to the parser as is, so pass a copy if yours changes its input.
 - The app owns its subscriptions. Call `app.close()` on shutdown and close the
   HTTP server and database separately.
 

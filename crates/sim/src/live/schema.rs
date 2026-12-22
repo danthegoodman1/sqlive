@@ -368,6 +368,40 @@ pub fn generate(prng: &mut Prng) -> SchemaSpec {
     }
 }
 
+/// In half the schemas, names each `VIRTUAL` column like the rowid. Queries
+/// and dumps call the rowid `rowid`, so the column takes another of its names.
+pub fn name_like_rowid(prng: &mut Prng, schema: &mut SchemaSpec) {
+    if prng.chance(0.5) {
+        return;
+    }
+    let name = *prng.pick(&["oid", "_rowid_"]);
+    // A table has at most one virtual column, named `g{n}`.
+    let columns = schema.tables.iter_mut().flat_map(|t| &mut t.columns);
+    for column in columns.filter(|c| c.generated == Generated::Virtual) {
+        let old = std::mem::replace(&mut column.name, name.to_owned());
+        for view in &mut schema.views {
+            *view = view.replace(&old, name);
+        }
+    }
+}
+
+/// Lists the first key column of one `WITHOUT ROWID` table in four a second
+/// time, under another collation.
+pub fn repeat_key_columns(prng: &mut Prng, schema: &mut SchemaSpec) {
+    for table in &mut schema.tables {
+        if table.kind == TableKind::WithoutRowid && prng.chance(0.25) {
+            let first = table.key[0];
+            let collation = table.key_collations[0]
+                .or(table.columns[first].collation)
+                .unwrap_or("BINARY");
+            let others = ["NOCASE", "BINARY", "RTRIM"].map(|c| (c != collation).then_some(c));
+            let others: Vec<&'static str> = others.into_iter().flatten().collect();
+            table.key.push(first);
+            table.key_collations.push(Some(*prng.pick(&others)));
+        }
+    }
+}
+
 /// Views that join two tables by column name, with `USING` or `NATURAL`.
 /// Every table has the columns `c0` and `c1`.
 pub fn join_views(prng: &mut Prng, tables: &[TableSpec]) -> Vec<String> {

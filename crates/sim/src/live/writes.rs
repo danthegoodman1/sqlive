@@ -72,6 +72,17 @@ pub fn value(prng: &mut Prng, column: &ColumnSpec, strict: bool) -> Value {
     }
 }
 
+/// Replaces some text values with ones that hold a NUL, past which `NOCASE`
+/// compares only lengths.
+pub fn add_nul(prng: &mut Prng, chance: f64, params: &mut [Value]) {
+    for param in params {
+        if matches!(param, Value::Text(_)) && prng.chance(chance) {
+            let text = *prng.pick(&["a\0", "A\0b", "a\0c", "a\0bc", "\0"]);
+            *param = Value::Text(text.to_owned());
+        }
+    }
+}
+
 /// Words for the full-text tables, some of them values tables hold too.
 const WORDS: [&str; 5] = ["a", "b", "ab", "x", "c"];
 
@@ -192,6 +203,48 @@ pub fn statement(prng: &mut Prng, schema: &SchemaSpec) -> Statement {
     }
 }
 
+/// In one write in thirty, statements that replace a table and then undo it
+/// all, to run before the write's statement at the index returned.
+pub fn undone_replacement(
+    prng: &mut Prng,
+    schema: &SchemaSpec,
+    statements: usize,
+) -> Option<(usize, Vec<Statement>)> {
+    if !prng.chance(0.03) {
+        return None;
+    }
+    let at = prng.index(statements);
+    let table = schema.tables[prng.index(schema.tables.len())].clone();
+    let mut undone = vec![
+        Statement::plain("SAVEPOINT undone"),
+        Statement::plain(format!("DROP TABLE {}", table.name)),
+        Statement::plain(table.ddl()),
+    ];
+    let only = SchemaSpec {
+        tables: vec![table],
+        extra: Vec::new(),
+        views: Vec::new(),
+        join_views: Vec::new(),
+        full_text: None,
+    };
+    undone.extend((0..prng.range(1..=6)).map(|_| statement(prng, &only)));
+    undone.push(Statement::plain("ROLLBACK TO undone"));
+    undone.push(Statement::plain("RELEASE undone"));
+    Some((at, undone))
+}
+
+/// After three schema changes in ten, a temp table that shares a table's name
+/// and columns but lists the columns in reverse.
+pub fn shadow(prng: &mut Prng, schema: &SchemaSpec) -> Option<(String, Statement)> {
+    if !prng.chance(0.3) {
+        return None;
+    }
+    let table = prng.pick(&schema.tables);
+    let columns: Vec<&str> = table.columns.iter().rev().map(|c| &*c.name).collect();
+    let ddl = format!("CREATE TEMP TABLE {} ({})", table.name, columns.join(", "));
+    Some((table.name.clone(), Statement::plain(ddl)))
+}
+
 pub fn transaction(prng: &mut Prng, schema: &SchemaSpec) -> Transaction {
     let mut statements = Vec::new();
     let mut savepoints = 0;
@@ -228,9 +281,11 @@ pub fn transaction(prng: &mut Prng, schema: &SchemaSpec) -> Transaction {
 
 /// A schema change: a new column, a new index, or `ANALYZE`. A new column
 /// joins `schema` at once and comes back as `(table, column)`, so the
-/// caller can drop it again if the change did not take effect.
+/// caller can drop it again if the change did not take effect. `defaults`
+/// makes half the new columns `REAL` with an integer for their default.
 pub fn schema_change(
     prng: &mut Prng,
+    defaults: &mut Prng,
     schema: &mut SchemaSpec,
     serial: u64,
 ) -> (Statement, Option<(usize, String)>) {
@@ -239,7 +294,13 @@ pub fn schema_change(
         0 => {
             let table = &mut schema.tables[t];
             let name = format!("a{serial}");
-            let declared = if table.strict { "ANY" } else { "TEXT" };
+            let (declared, default) = if defaults.chance(0.5) {
+                ("REAL", " DEFAULT 1")
+            } else if table.strict {
+                ("ANY", "")
+            } else {
+                ("TEXT", "")
+            };
             table.columns.push(ColumnSpec {
                 name: name.clone(),
                 declared,
@@ -250,7 +311,7 @@ pub fn schema_change(
             });
             (
                 Statement::plain(format!(
-                    "ALTER TABLE {} ADD COLUMN {name} {declared}",
+                    "ALTER TABLE {} ADD COLUMN {name} {declared}{default}",
                     table.name
                 )),
                 Some((t, name)),

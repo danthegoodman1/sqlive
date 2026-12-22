@@ -45,7 +45,7 @@ use replica::{Dump, Replica, difference};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use schema::SchemaSpec;
 use sqlive::{Changes, CommitEvent, LiveDb, Options, ReadSetIndex, Version};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,6 +98,10 @@ impl LiveOptions {
             faults: FaultConfig::from_prng(&mut prng),
             schema: {
                 let mut schema = schema::generate(&mut Prng::stream(seed, "live schema"));
+                schema::name_like_rowid(
+                    &mut Prng::stream(seed, "live schema rowid names"),
+                    &mut schema,
+                );
                 schema.join_views = schema::join_views(
                     &mut Prng::stream(seed, "live schema join views"),
                     &schema.tables,
@@ -105,6 +109,10 @@ impl LiveOptions {
                 schema.full_text = schema::full_text(
                     &mut Prng::stream(seed, "live schema full text"),
                     &schema.tables,
+                );
+                schema::repeat_key_columns(
+                    &mut Prng::stream(seed, "live schema repeated keys"),
+                    &mut schema,
                 );
                 schema
             },
@@ -224,6 +232,17 @@ struct Live {
     more_shapes: queries::Shapes,
     /// Writes to the full-text tables.
     full_text: Prng,
+    /// Tables a write replaces and restores.
+    undone: Prng,
+    /// Text with a NUL.
+    nul: Prng,
+    /// Defaults of the columns schema changes add.
+    defaults: Prng,
+    /// Temp tables that share a table's name.
+    shadows: Prng,
+    /// Tables whose names a temp table on the writer connection may take.
+    /// The next write drops those first.
+    shadowed: BTreeSet<String>,
     trace: Trace,
     serial: u64,
     summary: LiveSummary,
@@ -273,6 +292,11 @@ pub fn run(seed: u64, verbose: bool) -> Result<LiveSummary, String> {
         query_shapes: Prng::stream(seed, "live query shapes"),
         more_shapes: queries::Shapes::from_seed(seed),
         full_text: Prng::stream(seed, "live full text writes"),
+        undone: Prng::stream(seed, "live undone schema changes"),
+        nul: Prng::stream(seed, "live nul text"),
+        defaults: Prng::stream(seed, "live added defaults"),
+        shadows: Prng::stream(seed, "live temp tables"),
+        shadowed: BTreeSet::new(),
         trace: Trace::new(verbose),
         serial: 0,
         summary: LiveSummary::default(),
@@ -797,6 +821,9 @@ impl Live {
 
     fn write(&mut self) -> Result<(), String> {
         let mut txn = writes::transaction(&mut self.prng, &self.schema);
+        for statement in &mut txn.statements {
+            writes::add_nul(&mut self.nul, 0.1, &mut statement.params);
+        }
         // A statement that writes a full-text table runs with fault
         // injection suspended. After a read error inside an insert, FTS5
         // keeps the row and size totals it failed to load, and stores them
@@ -809,6 +836,13 @@ impl Live {
                 .insert(at, writes::full_text_statement(&mut self.full_text));
             full_text_at = Some(at);
         }
+        let undone =
+            writes::undone_replacement(&mut self.undone, &self.schema, txn.statements.len());
+        if let Some((at, statements)) = &undone {
+            self.trace
+                .record(format_args!("undone before statement {at}: {statements:?}"));
+        }
+        let shadowed = std::mem::take(&mut self.shadowed);
         let before = self.db().version();
         let peeks: Vec<bool> = txn
             .statements
@@ -829,7 +863,19 @@ impl Live {
         let mut finished = false;
         let (oracle, vfs) = (self.oracle(), &self.vfs);
         let result = self.db().write(|tx| {
+            unshadow(tx, vfs, &shadowed)?;
             for (i, (statement, peek)) in txn.statements.iter().zip(&peeks).enumerate() {
+                if let Some((_, statements)) = undone.as_ref().filter(|(at, _)| *at == i)
+                    && !tx.is_autocommit()
+                {
+                    // An error partway must still reach `ROLLBACK TO`, so
+                    // the faults wait.
+                    vfs.quietly(|| {
+                        for writes::Statement { sql, params } in statements {
+                            let _ = tx.execute(sql, params_from_iter(params));
+                        }
+                    });
+                }
                 let execute = || tx.execute(&statement.sql, params_from_iter(&statement.params));
                 let outcome = if full_text_at == Some(i) {
                     vfs.quietly(execute)
@@ -859,6 +905,9 @@ impl Live {
             finished = true;
             Ok(())
         });
+        if result.is_err() {
+            self.shadowed = shadowed;
+        }
         self.summary.peeks += peeks.iter().filter(|p| **p).count() as u64;
         if rolled_back && result.is_ok() {
             return Err("SQLite rolled the transaction back, but write reported success".into());
@@ -929,21 +978,36 @@ impl Live {
 
     fn change_schema(&mut self) -> Result<(), String> {
         self.serial += 1;
-        let (statement, added) =
-            writes::schema_change(&mut self.prng, &mut self.schema, self.serial);
+        let (statement, added) = writes::schema_change(
+            &mut self.prng,
+            &mut self.defaults,
+            &mut self.schema,
+            self.serial,
+        );
         self.trace
             .record(format_args!("schema change: {}", statement.sql));
+        let shadow = writes::shadow(&mut self.shadows, &self.schema);
+        let shadowed = std::mem::take(&mut self.shadowed);
         let before = self.db().version();
         let mut finished = false;
+        let vfs = &self.vfs;
         let result = self
             .db()
             .write(|tx| {
+                unshadow(tx, vfs, &shadowed)?;
                 tx.execute_batch(&statement.sql)?;
+                if let Some((_, create)) = &shadow {
+                    vfs.quietly(|| tx.execute_batch(&create.sql))?;
+                }
                 finished = true;
                 Ok(())
             })
             .map(|((), version)| version)
             .map_err(|e| e.to_string());
+        if result.is_err() {
+            self.shadowed = shadowed;
+        }
+        self.shadowed.extend(shadow.map(|(name, _)| name));
         if let Some((table, column)) = added {
             // A failed `ALTER TABLE` may or may not have taken effect.
             let name = self.schema.tables[table].name.clone();
@@ -1066,6 +1130,19 @@ impl Live {
         self.summary.checks += 1;
         Ok(())
     }
+}
+
+/// Drops the temp tables that share the names in `tables`.
+fn unshadow(
+    tx: &rusqlite::Transaction<'_>,
+    vfs: &SimVfs,
+    tables: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    vfs.quietly(|| {
+        tables
+            .iter()
+            .try_for_each(|t| tx.execute_batch(&format!("DROP TABLE IF EXISTS temp.{t}")))
+    })
 }
 
 /// Checks, mid-write, that another connection still sees the rows as they

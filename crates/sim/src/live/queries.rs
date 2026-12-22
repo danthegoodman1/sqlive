@@ -6,7 +6,7 @@
 //! replaces it.
 
 use super::schema::{FullText, SchemaSpec, TableKind, TableSpec};
-use super::writes::{value, word};
+use super::writes::{add_nul, value, word};
 use crate::prng::Prng;
 use rusqlite::types::Value;
 
@@ -70,6 +70,8 @@ pub struct Shapes {
     engine_state: Prng,
     full_text: Prng,
     in_and_alias: Prng,
+    schema_names: Prng,
+    nul: Prng,
 }
 
 impl Shapes {
@@ -82,7 +84,25 @@ impl Shapes {
             engine_state: Prng::stream(seed, "live query engine state"),
             full_text: Prng::stream(seed, "live query full text"),
             in_and_alias: Prng::stream(seed, "live query in and alias"),
+            schema_names: Prng::stream(seed, "live query schema names"),
+            nul: Prng::stream(seed, "live query nul"),
         }
+    }
+
+    /// The query `replace` gives, sometimes with its tables' schema named or
+    /// a NUL in its text parameters.
+    fn finish(&mut self, query: QuerySpec, schema: &SchemaSpec) -> QuerySpec {
+        let mut query = self.replace(query, schema);
+        if self.schema_names.chance(0.1) {
+            let main = *self.schema_names.pick(&["main", "MAIN", "\"Main\""]);
+            // Tables are `t0`, `t1` and so on; views and aliases are not.
+            query.sql = query.sql.replace("FROM t", &format!("FROM {main}.t"));
+        }
+        // A full-text query that holds a NUL is a syntax error.
+        if self.nul.chance(0.1) && !query.sql.contains(" MATCH ") {
+            add_nul(&mut self.nul, 0.7, &mut query.params);
+        }
+        query
     }
 
     /// `query`, or a query of one of these shapes in its place. Every
@@ -340,7 +360,7 @@ pub fn query(
     } else {
         first
     };
-    shapes.replace(query, schema)
+    shapes.finish(query, schema)
 }
 
 /// A listing ordered by one column and cut by a `LIMIT`, as a feed shows

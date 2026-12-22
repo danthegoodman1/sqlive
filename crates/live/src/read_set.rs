@@ -242,7 +242,7 @@ fn changes_without_events(table: &str) -> bool {
         || (table.starts_with("sqlite_") && table != "sqlite_schema" && table != "sqlite_master")
 }
 
-fn is_rowid(column: &str) -> bool {
+pub(crate) fn is_rowid(column: &str) -> bool {
     ["rowid", "_rowid_", "oid"]
         .iter()
         .any(|alias| alias.eq_ignore_ascii_case(column))

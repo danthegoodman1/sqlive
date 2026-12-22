@@ -11,8 +11,8 @@ pub enum ParamValues {
     /// Positional values for `?1`, `?2`, ... Must match the statement's
     /// parameter count.
     Positional(Vec<Value>),
-    /// Named values for `:name`, `@name`, `$name`, or bare `name` (resolved
-    /// against the statement's `:name`, `@name`, or `$name` parameters).
+    /// Named values for `:name`, `@name`, `$name`, or bare `name`, which
+    /// takes the prefix the statement uses and fails if it uses several.
     /// Omitted parameters default to `NULL`, including when empty.
     Named(Vec<(String, Value)>),
 }
@@ -117,8 +117,8 @@ impl ParamValues {
 
 /// Resolves a named parameter key against `statement`. A key starting with a
 /// SQLite parameter prefix (`:`, `@`, `$`, `?`) is looked up directly; a bare
-/// key picks the first prefix (`:`, `@`, `$`) used for it in `statement`
-/// (smallest 1-based parameter index).
+/// key takes the prefix (`:`, `@`, `$`) `statement` uses for it. SQLite counts
+/// `:id` and `@id` as two parameters, so a bare `id` fails when both appear.
 pub(crate) fn resolve_parameter_index(
     statement: &Statement<'_>,
     name: &str,
@@ -128,14 +128,21 @@ pub(crate) fn resolve_parameter_index(
             .parameter_index(name)?
             .ok_or_else(|| rusqlite::Error::InvalidParameterName(name.to_owned()));
     }
-    let mut best: Option<usize> = None;
+    let mut found: Option<(char, usize)> = None;
     for prefix in [':', '@', '$'] {
         let candidate = format!("{prefix}{name}");
         if let Some(index) = statement.parameter_index(&candidate)? {
-            best = Some(best.map_or(index, |cur| cur.min(index)));
+            if let Some((first, _)) = found {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "{name}, which could mean {first}{name} or {candidate}"
+                )));
+            }
+            found = Some((prefix, index));
         }
     }
-    best.ok_or_else(|| rusqlite::Error::InvalidParameterName(format!(":{name}")))
+    found
+        .map(|(_, index)| index)
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName(format!(":{name}")))
 }
 
 /// Parameters for [`crate::LiveDb::query`]: arrays, slices, vectors and tuples
@@ -308,9 +315,10 @@ mod tests {
         assert_eq!(resolve_parameter_index(&stmt, "@list").unwrap(), 1);
         assert!(resolve_parameter_index(&stmt, "missing").is_err());
 
-        // Multiple prefixes for the same bare key pick the first in SQL order.
+        // A bare key that names two parameters would leave one NULL.
         let both = conn.prepare("SELECT @id, :id").unwrap();
-        assert_eq!(resolve_parameter_index(&both, "id").unwrap(), 1);
+        assert!(resolve_parameter_index(&both, "id").is_err());
+        assert_eq!(resolve_parameter_index(&both, ":id").unwrap(), 2);
 
         // Literals, comments, and identifier substrings do not interfere.
         conn.execute_batch("CREATE TABLE t (\"x:id\" INT, \"y:id\" INT, \"z:id\" INT, a$id INT);")

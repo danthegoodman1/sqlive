@@ -10,26 +10,43 @@ import type { Mutation, Page } from './worker.js'
 
 // Keep retrying in order while serving. Bound retries at shutdown so the
 // host can report a failed drain and recover from its checkpoint on restart.
+// A host that serves on resumes with the send that failed.
 function publisher() {
-  let tail = Promise.resolve()
+  const queue: (() => Promise<void>)[] = []
+  let sending: Promise<void> | undefined
   let draining = 0
-  return {
-    enqueue(send: () => Promise<void>) {
-      tail = tail.then(async () => {
+
+  async function run() {
+    try {
+      while (queue.length) {
         await setImmediate()
         for (let attempt = 0; ; attempt++) {
-          try { return await send() }
+          try { await queue[0]!(); break }
           catch (error) {
             if (draining && attempt >= 2) throw error
             await setTimeout(Math.min(1000, 25 * 2 ** attempt))
           }
         }
-      })
-      void tail.catch(() => {}) // drain owns the error, never the mutation response
+        queue.shift()
+      }
+    } finally { sending = undefined }
+  }
+
+  function start() {
+    if (!queue.length) return
+    sending ??= run()
+    void sending.catch(() => {}) // drain owns the error, never the mutation response
+    return sending
+  }
+
+  return {
+    enqueue(send: () => Promise<void>) {
+      queue.push(send)
+      start()
     },
     async drain() {
       draining++
-      try { await tail }
+      try { await start() }
       finally { draining-- }
     },
   }
@@ -71,8 +88,9 @@ export async function hypervisor(database: string, put: Snapshots['put'], idleMs
   }
   worker.onSleep(finish)
 
-  function publish(ticket: number, notice?: Notice) {
+  function publish(ticket: number, read: () => Promise<Notice | undefined>) {
     events.enqueue(async () => {
+      const notice = await read()
       if (notice) await feed.publish(notice)
       published = ticket
       finish()
@@ -86,12 +104,14 @@ export async function hypervisor(database: string, put: Snapshots['put'], idleMs
         pending = true
       }
       const current = ++submitted
-      const { reply, event } = await worker.run<Mutation>(call).catch(async error => {
-        // The worker could have exited after committing. Reconcile without retrying the SQL.
-        publish(current, { version: await worker.run<number>('version') })
+      const { reply, event } = await worker.run<Mutation>(call).catch(error => {
+        // The worker could have exited after committing. Reconcile without retrying
+        // the SQL. Publication retries this lookup too, should the next worker fail.
+        publish(current, () => writer.run(async () => ({ version: await worker.run<number>('version') })))
         throw error
       })
-      publish(current, 'error' in reply ? undefined : { version: reply.version, event })
+      const notice = 'error' in reply ? undefined : { version: reply.version, event }
+      publish(current, async () => notice)
       return reply
     })
   }

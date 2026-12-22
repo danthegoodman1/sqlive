@@ -716,3 +716,17 @@ Status ledger:
 | Complete | Test | Each commit syncs the WAL once | `crates/live/tests/syncs.rs` counts SQLite's calls: ten commits make ten syncs. The simulator's VFS replaces those calls, so its crash tests cover when SQLite syncs. |
 | Complete | Test | The addon imports `fdatasync` | `on Linux, commits sync with fdatasync` in `crates/node/test/basics.test.mjs` reads the loaded addon's imports, and catches `SQLite syncs commits with fsync`. |
 | Complete | Benchmark | Same code with the flag off and on | 1,000 single-row commits on the drive ran at 232 a second with `fsync` and 350 with `fdatasync`. `chat-load 1000 1000 400 15` reached 217 and 382 posts a second, with median delivery at 73.0 ms and 39.9 ms. |
+
+## Wrong, stale and shared data
+
+Four audits compared results held by subscribers with fresh queries: read-set extraction, the writer and change log, the Node binding, and the SDK with its gateways.
+
+| Status | Type | Item | Evidence |
+| --- | --- | --- | --- |
+| Complete | Work | Reads that left a table or column out of a read set | `SELECT count(*) FROM MAIN.t` lost its table, `NOCASE` compared text past a NUL, `VIRTUAL` columns named `oid`, `rowid` or `_rowid_` never counted as changed, and `rtreecheck` read nothing. Saved read sets moved to format version 2, so sets with those gaps fail to load. |
+| Complete | Work | Commits whose event missed a change | `crates/live/tests/changefeed.rs` covers DDL undone by `ROLLBACK TO`, a temp table that shares a table's name, `PRAGMA schema_version`, a key that lists a column under two collations, and an integer default on a `REAL` column. |
+| Complete | Test | Simulator coverage | The simulator now names virtual columns like the rowid, repeats key columns, adds `REAL` columns with integer defaults, undoes DDL, shadows tables with temp ones, spells `main` in other cases and puts NULs in text. 4,000 seeds alone catch each of those bugs planted again. |
+| Complete | Work | Node values that a caller could swap or edit | Tests in `crates/node/test` cover a query inside a parameter's getter, `subscription.params`, delivered rows, buffers from another realm, `__proto__` names, SQL cut at a NUL, parameters that name no values, ambiguous bare names, `changes` after a statement that changes nothing, and index keys with lone surrogates. |
+| Complete | Work | SDK runs that shared state | Each run gets its own arguments, parsed values and `request`, and a handler that catches a failed query runs again after any commit. A seeded test compares subscribers whose handlers edit what they are given with fresh runs: no difference in 1.01 million checks over 1,500 seeds. |
+| Complete | Work | Clients and gateways that stopped hearing of commits | The client retries when its `webSocket` option throws. The cache example resumes publication after a failed drain, and publishes a commit whose worker died before replying. |
+| Complete | Benchmark | Cost of the copies | A 10-row query stays at 5.5 µs. A subscription's re-run of 50 rows went from 13.3 to 14.9 µs, and 1,000 viewers whose handler reads the request from 18.36 to 20.38 ms. |

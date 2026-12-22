@@ -100,8 +100,8 @@ let (todo_id, version) = db.write(|tx| {
   lock.
 - Run `VACUUM` through `db.vacuum()`, since SQLite runs it outside a transaction.
 - A closure may not touch `_sqlive_meta`, shadow it with a temp table or view, attach
-  databases, or change `journal_mode`, `synchronous`, `locking_mode`, `query_only` or
-  `writable_schema`.
+  databases, or change `journal_mode`, `synchronous`, `locking_mode`, `query_only`,
+  `writable_schema` or `schema_version`.
 - `db.version()` is the latest version the log has reached.
 
 ## Query
@@ -129,8 +129,9 @@ Queries run on read-only connections, concurrently with writes (WAL mode).
 `params` takes what rusqlite's do—arrays, tuples, slices, vectors, borrowed
 `&ParamValues`, `params![...]`, or `named_params! { ":list": 5 }` (positional parameters
 must match the statement's parameter count; omitted named parameters, including empty
-`named_params! {}`, bind as `NULL`). A query may not run `PRAGMA`, `ATTACH`, `DETACH`
-or transaction statements; pragma functions such as `pragma_table_info('todos')` work.
+`named_params! {}`, bind as `NULL`; a name without its prefix fails if the statement
+uses it with two). A query may not run `PRAGMA`, `ATTACH`, `DETACH` or transaction
+statements; pragma functions such as `pragma_table_info('todos')` work.
 
 `db.snapshot()` runs several queries against one version. If an I/O error ends the
 snapshot's read transaction, its queries return `Error::SnapshotEnded`; start a new
@@ -309,7 +310,9 @@ The bytes preserve the snapshot version, tables, columns, typed bounds,
 collations and `LIMIT` windows. Keep them in trusted storage. They can contain
 parameter values and data from the last row of a window. The checksum detects
 accidental damage. Invalid bytes or an unknown format version return
-`Error::InvalidReadSet`. Discard that entry and run the query again.
+`Error::InvalidReadSet`. Discard that entry and run the query again. A release that
+makes read sets record more raises the format version, so sets saved before it fail
+this way.
 
 Save the result or its hash separately. To resume, account for **every commit**
 since the query ran. If you already checked later commits, save the last version
@@ -432,7 +435,11 @@ await db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (?, ?)'
   event: the order of rows without a complete `ORDER BY`; the rows a `LIMIT` keeps
   without one; a bare column in an aggregate query, which SQLite takes from a row of
   its choosing, as it takes a group's value where a collation makes different values
-  equal; and functions that read the clock or draw random numbers.
+  equal; the order in which `group_concat` joins its rows; functions that read the clock
+  or draw random numbers; and an error from a row the filter leaves out, since SQLite
+  may evaluate the failing term first.
+- **Failed queries:** a query that fails returns no read set. If a commit could mend it,
+  run it again after every commit.
 - **Hashes:** a `ResultHash` covers the result's column names, then each row in order,
   and each value in it with its storage class (reals by their bits). Any difference in
   a column name, a value, a storage class, the row order or the row count changes it.
@@ -452,9 +459,10 @@ await db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (?, ?)'
 - **Uncertain outcomes:** when SqLive cannot tell whether a transaction took effect,
   every open stream lags and the next event sets `schema_changed`.
 - **Schema:** DDL and `db.vacuum()` set `schema_changed` and leave `changes` empty;
-  reload what you hold. `intersects` returns true for every read set. If `vacuum`
-  fails, it may still have renumbered rowids, so every open stream lags and the next
-  write, or the next open, sets `schema_changed`.
+  reload what you hold. `intersects` returns true for every read set. A write that runs
+  both table DDL and `ROLLBACK TO` counts as DDL. If `vacuum` fails, it may still have
+  renumbered rowids, so every open stream lags and the next write, or the next open,
+  sets `schema_changed`.
 - **Rows:** a `RowChange` carries the row's stored columns, before and after, plus its
   rowid (`None` for a `WITHOUT ROWID` table, whose key identifies it). `VIRTUAL`
   generated columns are left out. Text that is not valid UTF-8 appears lossily

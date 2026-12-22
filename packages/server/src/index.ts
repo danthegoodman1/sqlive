@@ -1,6 +1,7 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
 import type { Contract, Mutations, Parser, Queries, QueryContext } from './operations.js'
+import { copy, copyRequest } from './isolate.js'
 import { Subscriptions, type Evaluation, type Run } from './subscriptions.js'
 
 export * from './operations.js'
@@ -66,7 +67,8 @@ function parse<T>(parser: Parser<T>, input: unknown): T {
   } catch {
     throw new PublicError('invalid_args', 'Invalid arguments')
   }
-  return synchronous(args)
+  // A parser can return an object it keeps, such as a default.
+  return copy(synchronous(args))
 }
 
 function lookup<T>(registry: Record<string, T>, name: string): T {
@@ -95,6 +97,9 @@ const maxShared = 1024
 
 /** The longest subscribe message, in characters. Each run parses it again. */
 const maxSubscribe = 64 * 1024
+
+/** A query whose read set every commit affects. */
+const everyCommit = 'SELECT 1 FROM pragma_database_list'
 
 const maxBytes = 1024 * 1024
 
@@ -147,17 +152,24 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     const snapshot = db.snapshot()
     const readSets: ReadSet[] = []
     let personal = false
+    let failed = false
+    let own: Request | undefined
     const context: QueryContext = {
       db: {
         query<R>(sql: string, params?: Params): R[] {
-          const result = snapshot.query<R>(sql, params)
-          readSets.push(result.readSet)
-          return result.rows
+          try {
+            const result = snapshot.query<R>(sql, params)
+            readSets.push(result.readSet)
+            return result.rows
+          } catch (error) {
+            failed = true
+            throw error
+          }
         },
       },
       get request() {
         personal = true
-        return request
+        return own ??= copyRequest(request)
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
       set request(value) {
@@ -166,6 +178,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     }
     try {
       const data = synchronous(operation.handler(context, args))
+      // The handler caught the error, and any commit might make the query succeed.
+      if (failed) readSets.push(snapshot.query(everyCommit).readSet)
       return { data, version: snapshot.version, readSets, personal: () => personal }
     } finally {
       snapshot.close()
@@ -173,7 +187,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
-    const { data, version, readSets } = run(name, input, request)
+    const { data, version, readSets } = run(name, copy(input), request)
     return { data, version, readSets }
   }
 
@@ -193,7 +207,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
       if (pathname === paths.query) {
-        const { data, version } = evaluate(name, args, request)
+        const { data, version } = run(name, args, request)
         return new Response(encode({ data, version }), { headers })
       }
       const { value, version } = await commit(name, args, request)
@@ -269,7 +283,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     fetch, openSocket,
     evaluate: evaluate as Application<Contract<Q, M>>['evaluate'],
     async mutate(name, args, request) {
-      const { value, version } = await commit(name, args, request)
+      const { value, version } = await commit(name, copy(args), request)
       return { data: JSON.parse(value), version }
     },
     close() {

@@ -70,6 +70,15 @@ export function createClient<A extends Api>(options: ClientOptions): Client<A> {
     current?.close()
   }
 
+  function retry() {
+    timer = setTimeout(() => {
+      timer = undefined
+      // A `webSocket` option can throw, for example while its token refreshes.
+      try { connect() } catch { retry() }
+    }, delay)
+    delay = Math.min(10000, delay * 2)
+  }
+
   function connect() {
     if (closed || socket || timer || !listeners.size) return
     const ws = options.webSocket ? options.webSocket(url.href) : new WebSocket(url.href)
@@ -100,10 +109,7 @@ export function createClient<A extends Api>(options: ClientOptions): Client<A> {
     ws.onclose = () => {
       if (socket !== ws) return
       socket = undefined
-      if (listeners.size) {
-        timer = setTimeout(() => { timer = undefined; connect() }, delay)
-        delay = Math.min(10000, delay * 2)
-      }
+      if (listeners.size) retry()
     }
   }
 

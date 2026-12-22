@@ -3,6 +3,7 @@
 
 use crate::compare::{Affinity, Collation};
 use crate::event::RowColumns;
+use crate::read_set::is_rowid;
 use rusqlite::Connection;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -64,6 +65,13 @@ pub(crate) struct Table {
 }
 
 impl Table {
+    /// Whether a `VIRTUAL` column takes one of the rowid's names.
+    pub fn hides_rowid_name(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| !column.stored && is_rowid(&column.name))
+    }
+
     /// SQL that reads up to [`ROWID_BATCH`] rows by rowid in rowid order.
     pub fn select_batch_sql(&self) -> &str {
         self.select_batch.get_or_init(|| {
@@ -142,7 +150,8 @@ impl Schema {
         let mut tables = BTreeMap::new();
         let mut by_index = Vec::with_capacity(names.len());
         let mut info = conn.prepare(
-            "SELECT cid, name, type, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid",
+            // Without a schema, SQLite describes a temp table of the same name.
+            "SELECT cid, name, type, pk, hidden FROM pragma_table_xinfo(?1, 'main') ORDER BY cid",
         )?;
         for (index, (name, without_rowid, strict)) in names.into_iter().enumerate() {
             let table = Arc::new(load_table(
@@ -202,12 +211,11 @@ fn load_table(
             stored: hidden != 2,
         });
     }
-    pk.sort_unstable();
-    let pk: Vec<usize> = pk.into_iter().map(|(_, cid)| cid).collect();
-    let pk_collations = if without_rowid {
-        key_collations(conn, name, &pk)?
+    let (pk, pk_collations) = if without_rowid {
+        primary_key(conn, name)?
     } else {
-        Vec::new()
+        pk.sort_unstable();
+        (pk.into_iter().map(|(_, cid)| cid).collect(), Vec::new())
     };
     let stored_cids: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].stored).collect();
     let stored: Box<[String]> = stored_cids
@@ -267,36 +275,25 @@ fn load_table(
     })
 }
 
-/// The collations of a `WITHOUT ROWID` table's primary-key index, in key
-/// order.
-fn key_collations(
+/// The columns of a `WITHOUT ROWID` table's primary-key index, with the
+/// collation of each, in key order. A key can list one column twice, under
+/// two collations.
+fn primary_key(
     conn: &Connection,
     table: &str,
-    pk: &[usize],
-) -> rusqlite::Result<Vec<KeyCollation>> {
+) -> rusqlite::Result<(Vec<usize>, Vec<KeyCollation>)> {
     let index: String = conn.query_row(
-        "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'",
+        "SELECT name FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
         [table],
         |r| r.get(0),
     )?;
-    let mut info =
-        conn.prepare("SELECT cid, coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")?;
-    let keyed: Vec<(i64, String)> = info
-        .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(pk
-        .iter()
-        .map(|&cid| {
-            keyed.iter().find(|(c, _)| *c as usize == cid).map_or_else(
-                || KeyCollation {
-                    builtin: Collation::Binary,
-                    name: "BINARY".to_owned(),
-                },
-                |(_, name)| KeyCollation {
-                    builtin: Collation::from_name(name).unwrap_or(Collation::Binary),
-                    name: name.clone(),
-                },
-            )
-        })
-        .collect())
+    conn.prepare(
+        "SELECT cid, coll FROM pragma_index_xinfo(?1, 'main') WHERE key = 1 ORDER BY seqno",
+    )?
+    .query_map([&index], |r| {
+        let name: String = r.get(1)?;
+        let builtin = Collation::from_name(&name).unwrap_or(Collation::Binary);
+        Ok((r.get::<_, i64>(0)? as usize, KeyCollation { builtin, name }))
+    })?
+    .collect()
 }

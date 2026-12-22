@@ -14,6 +14,14 @@ function isThenable(value) {
 
 function checkSql(sql) {
   if (typeof sql !== 'string') throw new TypeError(`sql must be a string, not ${typeof sql}`)
+  // SQLite would run only the SQL before it.
+  if (sql.includes('\0')) throw new TypeError('sql must not contain a NUL character')
+}
+
+/** Whether an object is a literal, from this realm or another, or has no prototype. */
+function isPlain(object) {
+  const prototype = Object.getPrototypeOf(object)
+  return prototype === null || Object.getPrototypeOf(prototype) === null
 }
 
 function checkParams(params) {
@@ -21,11 +29,8 @@ function checkParams(params) {
   if (
     typeof params !== 'object' ||
     ArrayBuffer.isView(params) ||
-    params instanceof ArrayBuffer ||
-    params instanceof Date ||
-    params instanceof Map ||
-    params instanceof Set ||
-    params instanceof RegExp
+    // A promise, map or URLSearchParams names no values, so each would bind `NULL`.
+    (!isPlain(params) && Object.keys(params).length === 0)
   ) {
     throw new TypeError('parameters must be an array of positional values or an object of named ones')
   }
@@ -41,10 +46,20 @@ function cloneParam(value) {
   if (ArrayBuffer.isView(value)) {
     return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
   }
-  if (value instanceof ArrayBuffer) {
+  if (types.isAnyArrayBuffer(value)) {
     return Buffer.from(new Uint8Array(value))
   }
   return value
+}
+
+/** A copy that no later change to `params` reaches. */
+function cloneParams(params) {
+  if (params === undefined || params === null) return params
+  if (Array.isArray(params)) return params.map(cloneParam)
+  // Without a prototype, `__proto__` is an ordinary name.
+  const copy = Object.create(null)
+  for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value)
+  return copy
 }
 
 // Rows. Native calls pack every row's values into a buffer of tags and
@@ -72,13 +87,15 @@ class Views {
 
 // The buffer synchronous calls pack into, read before the next call. It
 // grows up to `MAX_SCRATCH` when a result needs more room, so one large
-// scan does not pin megabytes for the lifetime of the process.
+// scan does not pin megabytes for the lifetime of the process. A getter among
+// a call's parameters can run a query that replaces it, so each call keeps
+// the views it passed.
 const MAX_SCRATCH = 1 << 20
 let scratch = new Views(new ArrayBuffer(64 * 1024))
 
-/** The views of a call's result: its own buffer, or the scratch buffer. */
-function viewsOf(buffer) {
-  if (buffer === undefined) return scratch
+/** The views of a call's result: its own buffer, or `used`, the scratch views the call passed. */
+function viewsOf(buffer, used) {
+  if (buffer === undefined) return used
   const views = new Views(buffer)
   if (buffer.byteLength > scratch.buffer.byteLength && buffer.byteLength <= MAX_SCRATCH) scratch = views
   return views
@@ -173,8 +190,8 @@ function toRows(views, parts) {
   return rows
 }
 
-function toResult(parts) {
-  const views = viewsOf(parts[0])
+function toResult(parts, used) {
+  const views = viewsOf(parts[0], used)
   // Read the header before anything else can pack into the scratch buffer.
   const version = views.f64[4]
   const unchanged = views.f64[5] === 1
@@ -262,6 +279,14 @@ class ReadSet {
  * Read sets stored under keys you choose, such as subscription ids.
  * `affected(event)` returns the keys whose queries the commit may change.
  */
+/** Rust holds a string key as UTF-8, where every lone surrogate becomes the same character. */
+function checkKey(key) {
+  if (typeof key === 'string' && !key.isWellFormed()) {
+    throw new TypeError('a key must be well-formed Unicode: this string has a lone surrogate')
+  }
+  return key
+}
+
 class ReadSetIndex {
   #native = new NativeIndex()
 
@@ -271,21 +296,21 @@ class ReadSetIndex {
 
   /** Stores `readSet` under `key`, a number or a string, replacing the key's previous one. */
   insert(key, readSet) {
-    this.#native.insert(key, handleOf(readSet))
+    this.#native.insert(checkKey(key), handleOf(readSet))
     return this
   }
 
   /** Drops the key's read set; false if the key held none. */
   delete(key) {
-    return this.#native.delete(key)
+    return this.#native.delete(checkKey(key))
   }
 
   has(key) {
-    return this.#native.has(key)
+    return this.#native.has(checkKey(key))
   }
 
   get(key) {
-    const handle = this.#native.get(key)
+    const handle = this.#native.get(checkKey(key))
     return handle === undefined ? undefined : new ReadSet(kToken, handle)
   }
 
@@ -598,16 +623,18 @@ class Transaction {
   all(sql, params) {
     checkSql(sql)
     checkParams(params)
-    const parts = this.#db.txQuery(this.#job, sql, params, undefined, scratch.buffer)
-    return toRows(viewsOf(parts[0]), parts)
+    const used = scratch
+    const parts = this.#db.txQuery(this.#job, sql, params, undefined, used.buffer)
+    return toRows(viewsOf(parts[0], used), parts)
   }
 
   /** The first row a statement returns, or `undefined`. */
   get(sql, params) {
     checkSql(sql)
     checkParams(params)
-    const parts = this.#db.txQuery(this.#job, sql, params, 1, scratch.buffer)
-    return toRows(viewsOf(parts[0]), parts)[0]
+    const used = scratch
+    const parts = this.#db.txQuery(this.#job, sql, params, 1, used.buffer)
+    return toRows(viewsOf(parts[0], used), parts)[0]
   }
 
   /** Runs a script of statements separated by semicolons, without parameters. */
@@ -634,13 +661,15 @@ class Snapshot {
   query(sql, params) {
     checkSql(sql)
     checkParams(params)
-    return toResult(this.#native.query(sql, params, undefined, scratch.buffer))
+    const used = scratch
+    return toResult(this.#native.query(sql, params, undefined, used.buffer), used)
   }
 
   rerun(sql, params, hash) {
     checkSql(sql)
     checkParams(params)
-    return toResult(this.#native.query(sql, params, hash, scratch.buffer))
+    const used = scratch
+    return toResult(this.#native.query(sql, params, hash, used.buffer), used)
   }
 
   /** Ends the read transaction. */
@@ -656,9 +685,24 @@ class Snapshot {
 // Subscriptions. One follower per database reads its change stream, asks a
 // shared index which subscriptions each commit affects, and re-runs those.
 
+/** A result with its own rows, so sorting a delivered result in place leaves `Subscription.result` as it was. */
+function copyResult(result) {
+  const rows = result.rows.map((row) => {
+    const copy = { ...row }
+    for (const key in copy) {
+      const value = copy[key]
+      if (typeof value === 'object' && value !== null) copy[key] = Buffer.from(value)
+    }
+    return copy
+  })
+  return { ...result, rows }
+}
+
 class Subscription {
   #live
   #id
+  #sql
+  #params
   #hash
   #latest
   #pending
@@ -669,14 +713,23 @@ class Subscription {
   constructor(live, id, sql, params, result) {
     this.#live = live
     this.#id = id
-    this.sql = sql
-    this.params = params
+    this.#sql = sql
+    this.#params = params
     this.#hash = result.hash
-    this.#latest = result
+    this.#latest = copyResult(result)
     this.#pending = result
   }
 
-  /** The newest result, whose rows the subscription last delivered or will deliver next. */
+  get sql() {
+    return this.#sql
+  }
+
+  /** A copy of the parameters each re-run binds. */
+  get params() {
+    return cloneParams(this.#params)
+  }
+
+  /** The newest result, in its own copy: editing a delivered result leaves it as it was. */
   get result() {
     return this.#latest
   }
@@ -727,7 +780,7 @@ class Subscription {
   _update(result) {
     this.#hash = result.hash
     if (result.unchanged) return
-    this.#latest = result
+    this.#latest = copyResult(result)
     const waiter = this.#waiters.shift()
     if (waiter !== undefined) waiter.resolve({ value: result, done: false })
     else this.#pending = result
@@ -768,7 +821,8 @@ class Live {
 
   /** Runs a subscription's query, storing its read set in the index. */
   #query(id, sql, params, hash) {
-    const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, scratch.buffer))
+    const used = scratch
+    const result = toResult(this.#native.queryInto(this.#index, id, sql, params, hash, used.buffer), used)
     this.#hub.read(result.version)
     return result
   }
@@ -777,17 +831,11 @@ class Live {
     checkParams(params)
     // Re-runs bind these values, so a caller's later change to its array,
     // object or byte buffers must not reach them.
-    if (Array.isArray(params)) {
-      params = params.map(cloneParam)
-    } else if (params !== null && params !== undefined && typeof params === 'object') {
-      const copy = {}
-      for (const [key, value] of Object.entries(params)) copy[key] = cloneParam(value)
-      params = copy
-    }
+    params = cloneParams(params)
     const id = ++this.#lastId
     const result = this.#query(id, sql, params, undefined)
     const subscription = new Subscription(this, id, sql, params, result)
-    this.#subscriptions.set(id, subscription)
+    this.#subscriptions.set(id, { subscription, sql, params })
     if (this.#stream === null) this.#follow(this.#db.changesSince(result.version))
     return subscription
   }
@@ -830,11 +878,12 @@ class Live {
   }
 
   #rerun(id) {
-    const subscription = this.#subscriptions.get(id)
-    if (subscription === undefined) return
+    const entry = this.#subscriptions.get(id)
+    if (entry === undefined) return
+    const { subscription, sql, params } = entry
     let result
     try {
-      result = this.#query(id, subscription.sql, subscription.params, subscription.hash)
+      result = this.#query(id, sql, params, subscription.hash)
     } catch (error) {
       this.remove(id)
       subscription._fail(error)
@@ -855,7 +904,7 @@ class Live {
 
   #failAll(error) {
     this.#stream = null
-    for (const [id, subscription] of [...this.#subscriptions]) {
+    for (const [id, { subscription }] of [...this.#subscriptions]) {
       this.remove(id)
       subscription._fail(error)
     }
@@ -872,7 +921,7 @@ class Live {
 
   #endAll() {
     this.#stream = null
-    for (const [id, subscription] of [...this.#subscriptions]) {
+    for (const [id, { subscription }] of [...this.#subscriptions]) {
       this.remove(id)
       subscription._end()
     }
@@ -976,7 +1025,8 @@ class LiveDb {
   query(sql, params) {
     checkSql(sql)
     checkParams(params)
-    const result = toResult(this.#native.query(sql, params, undefined, scratch.buffer))
+    const used = scratch
+    const result = toResult(this.#native.query(sql, params, undefined, used.buffer), used)
     this.#hub.read(result.version)
     return result
   }
@@ -984,7 +1034,8 @@ class LiveDb {
   rerun(sql, params, hash) {
     checkSql(sql)
     checkParams(params)
-    const result = toResult(this.#native.query(sql, params, hash, scratch.buffer))
+    const used = scratch
+    const result = toResult(this.#native.query(sql, params, hash, used.buffer), used)
     this.#hub.read(result.version)
     return result
   }

@@ -524,6 +524,28 @@ test('real HTTP and one WebSocket multiplex queries, resubscribe on disconnect a
   assert.match(error.message, /403/)
 })
 
+test('a subscription outlives a webSocket option that throws on reconnect', async t => {
+  const { app } = setup(t)
+  const server = createServer(app).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const sockets = []
+  let attempts = 0
+  const client = createClient({ url: 'http://127.0.0.1:' + server.address().port, webSocket(url) {
+    if (++attempts === 2) throw new Error('No token yet')
+    sockets.push(new WebSocket(url))
+    return sockets.at(-1)
+  } })
+  t.after(() => { client.close(); server.close() })
+  const first = Promise.withResolvers()
+  const restored = Promise.withResolvers()
+  client.subscribe('message', { room: 1 }, data => (data === 'edited' ? restored : first).resolve(), first.reject)
+  await first.promise
+  sockets[0].close()
+  await client.mutate('edit', { room: 1, body: 'edited' })
+  await restored.promise
+  assert.equal(attempts, 3)
+})
+
 test('trusted local mutations share validation and rollback with HTTP', async t => {
   const { app, db } = setup(t)
   const request = new Request('http://localhost')

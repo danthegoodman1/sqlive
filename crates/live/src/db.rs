@@ -8,7 +8,7 @@ use crate::log::{Changes, Log};
 use crate::read::Readers;
 use crate::read_set::ReadSet;
 use crate::schema::{META_TABLE, ROWID_BATCH, Schema, Table};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{
     CachedStatement, Connection, OpenFlags, Transaction, TransactionBehavior, params_from_iter,
 };
@@ -112,6 +112,7 @@ struct Writer {
     /// Set whenever SQLite rolls a transaction back; cleared as each write
     /// begins.
     rolled_back: Arc<AtomicBool>,
+    seen: Arc<Seen>,
     schema: Arc<Schema>,
     /// A failed commit or vacuum left this process unsure of the database's
     /// state; the next write reads the version back, resets the log, and
@@ -119,14 +120,37 @@ struct Writer {
     unsure: bool,
 }
 
+/// Statements the authorizer saw a write prepare. `ROLLBACK TO` restores the
+/// schema cookie, so a write that ran both kinds may have recorded rows of a
+/// table that no longer exists.
+#[derive(Default)]
+struct Seen {
+    table_change: AtomicBool,
+    rollback_to: AtomicBool,
+}
+
+impl Seen {
+    /// Whether the write may have undone a change to a table.
+    fn undone(&self) -> bool {
+        self.table_change.load(Ordering::Relaxed) && self.rollback_to.load(Ordering::Relaxed)
+    }
+
+    /// Forgets the last write's statements; returns whether there were any.
+    fn clear(&self) -> bool {
+        self.table_change.swap(false, Ordering::Relaxed)
+            | self.rollback_to.swap(false, Ordering::Relaxed)
+    }
+}
+
 /// Statements a `write` closure may not run: they would end the transaction
 /// early, change durability, bypass schema tracking, or reach another database.
-const GUARDED_PRAGMAS: [&str; 5] = [
+const GUARDED_PRAGMAS: [&str; 6] = [
     "journal_mode",
     "synchronous",
     "locking_mode",
     "query_only",
     "writable_schema",
+    "schema_version",
 ];
 
 impl LiveDb {
@@ -173,7 +197,8 @@ impl LiveDb {
         let capture = Arc::new(Mutex::new(Capture::default()));
         capture::install(&mut conn, capture.clone())?;
         let internal = Arc::new(AtomicBool::new(true));
-        install_guard(&mut conn, internal.clone())?;
+        let seen = Arc::new(Seen::default());
+        install_guard(&mut conn, internal.clone(), seen.clone())?;
         // After an error, SQLite can roll a transaction back, sometimes
         // without failing the statement, and run later statements each in a
         // transaction of its own. Refusing every commit but SqLive's own
@@ -200,6 +225,7 @@ impl LiveDb {
                 internal,
                 committing,
                 rolled_back,
+                seen,
                 schema,
                 unsure: false,
             }),
@@ -355,9 +381,14 @@ impl LiveDb {
             internal,
             committing,
             rolled_back,
+            seen,
             schema,
             unsure,
         } = writer;
+        if seen.clear() {
+            // A cached statement runs again without the authorizer.
+            conn.flush_prepared_statement_cache();
+        }
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         rolled_back.store(false, Ordering::Relaxed);
         let meta = read_meta(&tx)?;
@@ -386,7 +417,8 @@ impl LiveDb {
             return Err(Error::RolledBack);
         }
         let after = schema_version(&tx)?;
-        let schema_changed = force_schema_changed || suspect || moved_outside || after != before;
+        let schema_changed =
+            force_schema_changed || suspect || moved_outside || after != before || seen.undone();
         // Recording continues through the version bump, so nothing a write
         // sets off goes unrecorded.
         let version = bump_version(&tx, after)?;
@@ -549,10 +581,26 @@ pub(crate) fn open_connection(
     Ok(conn)
 }
 
-fn install_guard(conn: &mut Connection, internal: Arc<AtomicBool>) -> rusqlite::Result<()> {
+fn install_guard(
+    conn: &mut Connection,
+    internal: Arc<AtomicBool>,
+    seen: Arc<Seen>,
+) -> rusqlite::Result<()> {
     conn.authorizer(Some(move |context: AuthContext<'_>| {
         if internal.load(Ordering::Relaxed) {
             return Authorization::Allow;
+        }
+        match context.action {
+            AuthAction::CreateTable { .. }
+            | AuthAction::CreateVtable { .. }
+            | AuthAction::DropTable { .. }
+            | AuthAction::DropVtable { .. }
+            | AuthAction::AlterTable { .. } => seen.table_change.store(true, Ordering::Relaxed),
+            AuthAction::Savepoint {
+                operation: TransactionOperation::Rollback,
+                ..
+            } => seen.rollback_to.store(true, Ordering::Relaxed),
+            _ => {}
         }
         let meta = |table: &str| table.eq_ignore_ascii_case(META_TABLE);
         match context.action {

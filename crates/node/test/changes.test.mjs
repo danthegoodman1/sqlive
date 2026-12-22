@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inspect } from 'node:util'
+import { runInNewContext } from 'node:vm'
 import { CommitEvent, ReadSet, ReadSetIndex } from '../index.mjs'
 import { settle, tempDb } from './helpers.mjs'
 
@@ -173,6 +174,53 @@ test('a subscription keeps the parameters it was given', async (t) => {
   subscription.close()
 })
 
+test('nothing a caller does to a subscription changes what it reads', async (t) => {
+  const { db } = await todos(t)
+  db.writeSync((tx) => tx.exec("INSERT INTO todos (list_id, title) VALUES (5, 'mine'), (6, 'theirs')"))
+  const buffer = runInNewContext('new Uint8Array([7]).buffer')
+  const sql = 'SELECT title, :blob AS blob FROM todos WHERE list_id = :list ORDER BY id'
+  const subscription = db.subscribe(sql, { list: 5, blob: buffer })
+  const { value } = await subscription.next()
+  new Uint8Array(buffer)[0] = 0
+  subscription.params.list = 6
+  subscription.params.blob[0] = 0
+  assert.throws(() => { subscription.params = { list: 6 } }, TypeError)
+  assert.throws(() => { subscription.sql = 'SELECT title FROM todos' }, TypeError)
+  value.rows[0].title = 'edited'
+  value.rows[0].blob[0] = 0
+  value.rows.reverse().pop()
+  assert.deepEqual(subscription.result.rows, [{ title: 'mine', blob: Buffer.from([7]) }])
+  db.writeSync((tx) => tx.run("INSERT INTO todos (list_id, title) VALUES (5, 'second')"))
+  const expected = [{ title: 'mine', blob: Buffer.from([7]) }, { title: 'second', blob: Buffer.from([7]) }]
+  const second = (await subscription.next()).value
+  assert.deepEqual(second.rows, expected)
+  second.rows[1].title = 'edited'
+  second.rows[1].blob[0] = 0
+  second.rows.shift()
+  assert.deepEqual(subscription.result.rows, expected)
+  assert.equal(subscription.sql, sql)
+  subscription.close()
+})
+
+test('a parameter or a column can be named __proto__', async (t) => {
+  const { db } = tempDb(t)
+  db.writeSync((tx) => tx.exec('CREATE TABLE p (id INTEGER PRIMARY KEY, "__proto__")'))
+  const events = db.changes()
+  const sql = 'SELECT id FROM p WHERE "__proto__" IS :__proto__'
+  const params = JSON.parse('{"__proto__": 5}')
+  const subscription = db.subscribe(sql, params)
+  assert.deepEqual((await subscription.next()).value.rows, [])
+  db.writeSync((tx) => tx.exec('INSERT INTO p VALUES (1, 5), (2, NULL)'))
+  assert.deepEqual((await subscription.next()).value.rows, [{ id: 1 }])
+  assert.deepEqual(db.query(sql, params).rows, [{ id: 1 }])
+  subscription.close()
+  const [first, second] = events.tryNext().changes
+  assert.deepEqual(Object.entries(first.new), [['id', 1], ['__proto__', 5]])
+  assert.deepEqual(Object.entries(second.new), [['id', 2], ['__proto__', null]])
+  assert.equal(Object.getPrototypeOf(second.new), Object.prototype)
+  events.close()
+})
+
 test('a subscription that falls behind the log re-runs and catches up', async (t) => {
   const { db } = await todos(t, { logCapacity: 2 })
   const subscription = db.subscribe('SELECT title FROM todos ORDER BY id')
@@ -303,24 +351,30 @@ test('read sets say which events can change their results', async (t) => {
   assert.equal(db.query("SELECT name FROM pragma_table_info('todos')").readSet.everyCommit, true)
 })
 
-test('saved read sets use the Rust v1 format and restore native index entries', (t) => {
+test('saved read sets use the Rust v2 format and restore native index entries', (t) => {
   const { db } = tempDb(t)
   db.writeSync((tx) => tx.exec("CREATE TABLE t(x COLLATE NOCASE, y); INSERT INTO t VALUES ('a', 7)"))
   const { readSet } = db.query('SELECT y FROM t WHERE x = ? ORDER BY y DESC LIMIT 1', ['A'])
+  const v2 = Buffer.from(
+    '53514c520201000000000000000001017400000201780179010201780100030141017900070107000000000000000100402cbc928a9a2c2c',
+    'hex',
+  )
+  assert.deepEqual(readSet.serialize(), v2)
+  // Version 1 could leave out a table that a query named `MAIN.t`.
   const v1 = Buffer.from(
     '53514c520101000000000000000001017400000201780179010201780100030141017900070107000000000000000100f3a0248138f59f76',
     'hex',
   )
-  assert.deepEqual(readSet.serialize(), v1)
-  const padded = new Uint8Array(v1.length + 2)
-  padded.set(v1, 1)
+  assert.throws(() => ReadSet.deserialize(v1), { code: 'ERR_SQLIVE_INVALID_READ_SET' })
+  const padded = new Uint8Array(v2.length + 2)
+  padded.set(v2, 1)
   const restored = ReadSet.deserialize(padded.subarray(1, -1))
   padded.fill(0)
   assert.ok(restored instanceof ReadSet)
   assert.deepEqual(restored.toJSON(), readSet.toJSON())
   assert.equal(restored.readsRowsOf('T'), true)
   const index = new ReadSetIndex().insert('t', restored)
-  assert.deepEqual(index.get('t').serialize(), v1)
+  assert.deepEqual(index.get('t').serialize(), v2)
   const stream = db.changesSince(restored.version)
   for (const [y, hit] of [[6, false], [8, true]]) {
     db.writeSync((tx) => tx.run("INSERT INTO t VALUES ('a', ?)", [y]))
@@ -346,6 +400,18 @@ test('read sets can be restored without an open database and reject invalid inpu
   for (const invalid of [new Uint8Array(), bytes.subarray(1), unknown, Buffer.concat([bytes, bytes])]) {
     assert.throws(() => ReadSet.deserialize(invalid), { code: 'ERR_SQLIVE_INVALID_READ_SET' })
   }
+})
+
+test('a read-set index refuses keys that Rust cannot tell apart', async (t) => {
+  const { db } = await todos(t)
+  const { readSet } = db.query('SELECT * FROM todos')
+  const index = new ReadSetIndex().insert('room 🌍', readSet)
+  const lone = 'room ' + String.fromCharCode(0xd800)
+  for (const call of ['insert', 'has', 'get', 'delete']) {
+    assert.throws(() => index[call](lone, readSet), { name: 'TypeError', message: /surrogate/ })
+  }
+  assert.equal(index.size, 1)
+  assert.equal(index.has('room 🌍'), true)
 })
 
 test('a read-set index finds the keys an event affects, by number or string', async (t) => {
