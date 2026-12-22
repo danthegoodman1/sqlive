@@ -313,30 +313,83 @@ fn a_key_that_lists_a_column_under_two_collations_keeps_its_rows_apart() {
     assert_eq!(update.get("v"), Some(&Value::Integer(3)));
 }
 
+/// Each time a key repeats a column, stored rows repeat it too, and the
+/// preupdate hook reads one field more than the table has columns. Past that it
+/// gives defaults: here for `v` in the first table and for the key's `b` in the
+/// second.
+#[test]
+fn a_table_whose_rows_the_hook_misreads_counts_whole() {
+    for (columns, rows, change) in [
+        (
+            "k TEXT, v REAL DEFAULT 1,
+             PRIMARY KEY (k COLLATE NOCASE, k COLLATE BINARY, k COLLATE RTRIM)",
+            "('a', 5.5)",
+            "UPDATE t SET v = 1",
+        ),
+        (
+            "a TEXT, b, PRIMARY KEY (a COLLATE NOCASE, a COLLATE BINARY, a COLLATE RTRIM, b)",
+            "('x', 1), ('x', 2)",
+            "DELETE FROM t WHERE b = 2; UPDATE t SET b = 3",
+        ),
+    ] {
+        for table_changes in [1, usize::MAX] {
+            let schema = format!(
+                "CREATE TABLE t ({columns}) WITHOUT ROWID;
+                 CREATE TABLE plain (x);
+                 INSERT INTO t VALUES {rows};"
+            );
+            let options = Options::default().with_table_changes(table_changes);
+            let db = LiveDb::open_with(temp_db("misread"), options).unwrap();
+            db.write(|tx| tx.execute_batch(&schema)).unwrap();
+            let all = |sql: &str| {
+                db.query(sql, (), |r| {
+                    Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?))
+                })
+                .unwrap()
+            };
+            let held = all("SELECT * FROM t");
+            let mut stream = db.changes();
+            db.write(|tx| {
+                tx.execute_batch(change)?;
+                tx.execute_batch("INSERT INTO plain VALUES (1)")
+            })
+            .unwrap();
+            assert_ne!(all("SELECT * FROM t").rows, held.rows);
+            let event = next(&mut stream);
+            assert!(held.read_set.intersects(&event));
+            assert_eq!(event.whole_tables, ["t"]);
+            let listed: Vec<&str> = event.changes.iter().map(|c| c.table.as_ref()).collect();
+            assert_eq!(listed, ["plain"]);
+        }
+    }
+}
+
 /// SQLite stores nothing in the rows an `ADD COLUMN` finds, and hands their
 /// default to the preupdate hook as the schema writes it.
 #[test]
 fn an_added_real_column_shows_the_default_a_query_reads() {
-    let db = open(
-        "real-default",
-        "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);",
-    );
-    db.write(|tx| tx.execute_batch("ALTER TABLE t ADD COLUMN r REAL DEFAULT 9007199254740993"))
-        .unwrap();
-    let default = Value::Real(9007199254740992.0);
-    let held = db
-        .query("SELECT r FROM t WHERE r = 9007199254740992.0", (), |r| {
-            r.get::<_, Value>(0)
-        })
-        .unwrap();
-    assert_eq!(held.rows, [default.clone(), default.clone()]);
-    let mut stream = db.changes();
-    db.write(|tx| tx.execute("DELETE FROM t WHERE id = 1", []))
-        .unwrap();
-    let event = next(&mut stream);
-    let old = event.changes[0].old.as_ref().unwrap();
-    assert_eq!(old.get("r"), Some(&default));
-    assert!(held.read_set.intersects(&event));
+    // The hook gives the first as an integer.
+    for (default, read) in [("5", 5.0), ("9007199254740993", 9007199254740992.0)] {
+        let db = open(
+            "real-default",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);",
+        );
+        let add = format!("ALTER TABLE t ADD COLUMN r REAL DEFAULT {default}");
+        db.write(|tx| tx.execute_batch(&add)).unwrap();
+        let held = db
+            .query("SELECT r FROM t WHERE r = ?1", [read], |r| {
+                r.get::<_, Value>(0)
+            })
+            .unwrap();
+        assert_eq!(held.rows, [Value::Real(read), Value::Real(read)]);
+        let mut stream = db.changes();
+        db.write(|tx| tx.execute("DELETE FROM t WHERE id = 1", []))
+            .unwrap();
+        let event = next(&mut stream);
+        let old = event.changes[0].old.as_ref().unwrap();
+        assert_eq!(old.get("r"), Some(&Value::Real(read)));
+        assert!(held.read_set.intersects(&event));
+    }
 }
 
 #[test]

@@ -187,7 +187,10 @@ impl Capture {
                 self.active
                     .iter()
                     .copied()
-                    .filter(|&index| self.counts[index] > self.limit)
+                    .filter(|&index| {
+                        self.counts[index] > self.limit
+                            || schema.table_by_index(index).misread_by_hook
+                    })
                     .map(|index| schema.table_by_index(index).name.to_string())
                     .collect()
             })
@@ -232,6 +235,13 @@ impl Capture {
             }
         };
         if self.counts[info.index] > self.limit {
+            return;
+        }
+        if info.misread_by_hook {
+            if self.counts[info.index] == 0 {
+                self.active.push(info.index);
+                self.counts[info.index] = 1;
+            }
             return;
         }
         let info = info.clone();

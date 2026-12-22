@@ -32,6 +32,7 @@ CAPTURE = "crates/live/src/capture.rs"
 LOG = "crates/live/src/log.rs"
 DB = "crates/live/src/db.rs"
 SCHEMA = "crates/live/src/schema.rs"
+ISOLATE = "packages/server/src/isolate.ts"
 DEPS = "crates/live/src/deps.rs"
 PARAMS = "crates/live/src/params.rs"
 READ = "crates/live/src/read.rs"
@@ -563,8 +564,7 @@ MUTANTS = [
     ),
     (
         "a table past the cap goes unnamed",
-        [(CAPTURE, ".filter(|&index| self.counts[index] > self.limit) .map(|index| schema.table_by_index(index).name.to_string())",
-          ".filter(|_| false) .map(|index| schema.table_by_index(index).name.to_string())")],
+        [(CAPTURE, "self.counts[index] > self.limit || schema", "schema")],
     ),
     (
         "a table past the cap is named whole and keeps its earlier rows",
@@ -896,9 +896,34 @@ MUTANTS = [
     ),
     (
         "an SDK handler keeps its changes to the request",
-        [("packages/server/src/index.ts", "own ??= copyRequest(request)", "request"),
-         ("packages/server/src/index.ts", "    let own: Request | undefined\n", ""),
-         ("packages/server/src/index.ts", "import { copy, copyRequest }", "import { copy }")],
+        [("packages/server/src/index.ts", "(JSON.parse(text) as Call).args, () => copyRequest(request))",
+          "(JSON.parse(text) as Call).args, () => request)")],
+    ),
+    (
+        "a local SDK mutation keeps its changes to the request",
+        [("packages/server/src/index.ts", "commit(name, copy(args), copyRequest(request))",
+          "commit(name, copy(args), request)")],
+    ),
+    (
+        "an SDK run loses hidden and symbol properties of its request",
+        [(ISOLATE, "Reflect.ownKeys(request)", "Object.keys(request)")],
+    ),
+    (
+        "an SDK run's request splits a value two properties share",
+        [(ISOLATE, "property(made, key, request, Object.getOwnPropertyDescriptor(request, key)!)",
+          "graph().property(made, key, request, Object.getOwnPropertyDescriptor(request, key)!)")],
+    ),
+    (
+        "an SDK run's request loses what its class adds",
+        [(ISOLATE, "from && from !== Request.prototype;", "from && !(from instanceof Request) && from !== Request.prototype;")],
+    ),
+    (
+        "an SDK mutation cannot read its request's body",
+        [(ISOLATE, "request.method !== 'HEAD' && request.body", "request.method !== 'HEAD' && request.body === null")],
+    ),
+    (
+        "a getter hands an SDK handler the original value",
+        [(ISOLATE, "const value = whole(Reflect.get(source, key))", "const value = Reflect.get(source, key)")],
     ),
     (
         "an SDK handler changes a default its parser keeps",
@@ -910,12 +935,16 @@ MUTANTS = [
           "void [failed, everyCommit]")],
     ),
     (
+        "a table named like a pragma function hides the commits that mend a query",
+        [("packages/server/src/index.ts", "main._sqlive_meta", "pragma_database_list")],
+    ),
+    (
         "app.evaluate parses the caller's own arguments",
-        [("packages/server/src/index.ts", "run(name, copy(input), request)", "run(name, input, request)")],
+        [("packages/server/src/index.ts", "run(name, copy(input), ", "run(name, input, ")],
     ),
     (
         "app.mutate parses the caller's own arguments",
-        [("packages/server/src/index.ts", "commit(name, copy(args), request)", "commit(name, args, request)")],
+        [("packages/server/src/index.ts", "commit(name, copy(args), ", "commit(name, args, ")],
     ),
     (
         "SDK subscriptions share results across arguments",
@@ -949,8 +978,8 @@ MUTANTS = [
     ),
     (
         "local mutation ignores the supplied arguments",
-        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, copy(args), request)",
-          "async mutate(name, args, request) { const { value, version } = await commit(name, {}, request)")],
+        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, copy(args), copyRequest(request))",
+          "async mutate(name, args, request) { const { value, version } = await commit(name, {}, copyRequest(request))")],
     ),
     (
         "SDK clients require parsed query arguments",
@@ -960,7 +989,11 @@ MUTANTS = [
     # Wrong, stale or cross-caller data
     (
         "an update misses a virtual column named like the rowid",
-        [(DEPS, "if schema .table(read.name()) .is_some_and(|table| table.hides_rowid_name()) {", "if false {")],
+        [("crates/live/src/schema.rs", "column.name.is_empty() || !column.stored && is_rowid(&column.name)", "column.name.is_empty()")],
+    ),
+    (
+        "a column with an empty name goes unrecorded",
+        [("crates/live/src/schema.rs", "column.name.is_empty() || !column.stored", "!column.stored")],
     ),
     (
         "row changes outlive the table a savepoint undid",
@@ -980,11 +1013,17 @@ MUTANTS = [
     ),
     (
         "a key that repeats a column keeps one collation",
-        [(SCHEMA, "WHERE key = 1 ORDER BY seqno", "WHERE key = 1 GROUP BY cid ORDER BY seqno")],
+        [(SCHEMA, "misread |= found.insert(cid) && position > columns;",
+          "let first = found.insert(cid); misread |= first && position > columns;"),
+         (SCHEMA, "if field.get(2)? {", "if first && field.get(2)? {")],
     ),
     (
         "an added REAL default shows as an integer",
-        [(CAPTURE, "if table.columns[cid].affinity == Affinity::Real =>", "if table.columns[cid].affinity == Affinity::Blob =>")],
+        [(CAPTURE, "ValueRef::Real(i as f64)", "ValueRef::Integer(i)")],
+    ),
+    (
+        "a key too wide for the hook lists its rows",
+        [(SCHEMA, "position > columns", "position > columns + 9")],
     ),
     (
         "a query that names MAIN loses its table",
@@ -994,6 +1033,10 @@ MUTANTS = [
     (
         "NOCASE compares past a NUL",
         [(COMPARE, "text.iter().position(|&b| b == 0)", "text.iter().position(|_| false)")],
+    ),
+    (
+        "a table named pragma_module_list hides SQLite's own functions",
+        [(DEPS, '"PRAGMA module_list"', '"SELECT name FROM pragma_module_list"')],
     ),
     (
         "rtreecheck reads nothing",

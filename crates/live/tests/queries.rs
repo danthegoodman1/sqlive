@@ -266,6 +266,29 @@ fn a_virtual_column_named_like_the_rowid_sees_its_updates() {
     }
 }
 
+/// SQLite reports a table read without columns by an empty column name.
+#[test]
+fn a_column_with_an_empty_name_sees_its_updates() {
+    let db = open(
+        "empty-name",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a, \"\" INT);
+         INSERT INTO t VALUES (1, 5, 1), (2, 6, 2);",
+    );
+    for sql in [
+        "SELECT \"\" FROM t ORDER BY id",
+        "SELECT max(\"\") FROM t",
+        "SELECT count(*) FROM t WHERE \"\" = 1",
+        "SELECT t.[] FROM t WHERE a = 5 AND t.[] = 1",
+    ] {
+        let held = db.query(sql, (), ints).unwrap();
+        let event = commit(&db, "UPDATE t SET \"\" = 9 WHERE id = 1");
+        let fresh = db.query(sql, (), ints).unwrap();
+        assert_ne!(held.rows, fresh.rows, "{sql}");
+        assert!(held.read_set.intersects(&event), "{sql}");
+        commit(&db, "UPDATE t SET \"\" = 1 WHERE id = 1");
+    }
+}
+
 /// SQLite hands the authorizer the schema's name as the query spells it, when
 /// the query reads a table and none of its columns.
 #[test]
@@ -626,19 +649,21 @@ fn reads_of_the_databases_own_state_see_every_commit() {
     ] {
         // The shadow tables of `vocab_idx` belong to it, though their names
         // start with the name of `vocab`, which has none.
-        let db = open(
-            "engine",
-            "CREATE TABLE t (a);
+        let schema = "CREATE TABLE t (a);
              CREATE VIRTUAL TABLE docs USING fts5 (body);
              CREATE VIRTUAL TABLE vocab USING fts5vocab (docs, row);
-             CREATE VIRTUAL TABLE vocab_idx USING fts5 (body);",
-        );
-        let before = db.query(sql, (), values).unwrap();
-        assert!(before.read_set.every_commit(), "{sql}: {}", before.read_set);
-        let event = commit(&db, write);
-        let after = db.query(sql, (), values).unwrap();
-        assert_ne!(before.rows, after.rows, "{write} changes {sql}");
-        assert!(before.read_set.intersects(&event), "{write} skips {sql}");
+             CREATE VIRTUAL TABLE vocab_idx USING fts5 (body);";
+        // A table by this name hides the function that lists SQLite's own.
+        let hides = "CREATE TABLE pragma_module_list (name);";
+        for schema in [schema.to_owned(), format!("{schema}{hides}")] {
+            let db = open("engine", &schema);
+            let before = db.query(sql, (), values).unwrap();
+            assert!(before.read_set.every_commit(), "{sql}: {}", before.read_set);
+            let event = commit(&db, write);
+            let after = db.query(sql, (), values).unwrap();
+            assert_ne!(before.rows, after.rows, "{write} changes {sql}");
+            assert!(before.read_set.intersects(&event), "{write} skips {sql}");
+        }
     }
 }
 

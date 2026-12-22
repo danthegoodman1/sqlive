@@ -22,8 +22,9 @@ pub struct CommitEvent {
     /// the order the transaction first touched each row.
     pub changes: Vec<RowChange>,
     /// Tables the transaction touched more rows of than
-    /// [`crate::Options::table_changes`] allows, in name order. `changes`
-    /// lists none of their rows: reload what you hold of each.
+    /// [`crate::Options::table_changes`] allows, or whose rows SQLite reports
+    /// wrong to its change hook, in name order. `changes` lists none of their
+    /// rows: reload what you hold of each.
     pub whole_tables: Vec<String>,
 }
 

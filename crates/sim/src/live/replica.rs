@@ -536,6 +536,20 @@ impl Replica {
             ));
         }
         let sql_error = |e: rusqlite::Error| e.to_string();
+        if let Some(old) = &change.old {
+            let list: Vec<String> = shape.columns.iter().map(|c| quote(c)).collect();
+            let held: Vec<Value> = self
+                .conn
+                .query_row(
+                    &format!("SELECT {} FROM {table} WHERE {filter}", list.join(", ")),
+                    params_from_iter(&key),
+                    |r| (0..list.len()).map(|i| r.get(i)).collect(),
+                )
+                .map_err(sql_error)?;
+            if !identical(&held, old.values()) {
+                return Err(format!("the row before it was {held:?}"));
+            }
+        }
         match change.op {
             Op::Insert => {
                 let new = change.new.as_ref().ok_or("an insert without a new row")?;

@@ -98,8 +98,8 @@ const maxShared = 1024
 /** The longest subscribe message, in characters. Each run parses it again. */
 const maxSubscribe = 64 * 1024
 
-/** A query whose read set every commit affects. */
-const everyCommit = 'SELECT 1 FROM pragma_database_list'
+/** A query whose read set every commit affects. It reads the table that holds the version. */
+const everyCommit = 'SELECT 1 FROM main._sqlive_meta'
 
 const maxBytes = 1024 * 1024
 
@@ -145,7 +145,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { error: { code: 'internal', message: 'Operation failed' } }
   }
 
-  function run(name: string, input: unknown, request: Request): Run {
+  /** Runs a query on the request that `requested` returns, which it calls if the handler reads it. */
+  function run(name: string, input: unknown, requested: () => Request): Run {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
@@ -169,7 +170,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
       get request() {
         personal = true
-        return own ??= copyRequest(request)
+        return own ??= requested()
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
       set request(value) {
@@ -187,7 +188,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
-    const { data, version, readSets } = run(name, copy(input), request)
+    const { data, version, readSets } = run(name, copy(input), () => copyRequest(request))
     return { data, version, readSets }
   }
 
@@ -207,7 +208,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
       if (pathname === paths.query) {
-        const { data, version } = run(name, args, request)
+        const { data, version } = run(name, args, () => request)
         return new Response(encode({ data, version }), { headers })
       }
       const { value, version } = await commit(name, args, request)
@@ -266,9 +267,9 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       active.set(id, () => {})
       const stop = subscriptions.subscribe({
         key,
-        // Each run gets its own copy of the arguments, so nothing a parser or
-        // handler changes on them reaches a later run.
-        run: () => run(name, (JSON.parse(text) as Call).args, request),
+        // Each run gets its own copy of the arguments and request, so nothing a
+        // parser or handler changes on them reaches a later run.
+        run: () => run(name, (JSON.parse(text) as Call).args, () => copyRequest(request)),
         // Every viewer of a result shares its JSON.
         send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
         fail: error => { active.delete(id); fail(id, failure(error)) },
@@ -283,7 +284,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     fetch, openSocket,
     evaluate: evaluate as Application<Contract<Q, M>>['evaluate'],
     async mutate(name, args, request) {
-      const { value, version } = await commit(name, copy(args), request)
+      const { value, version } = await commit(name, copy(args), copyRequest(request))
       return { data: JSON.parse(value), version }
     },
     close() {

@@ -6,7 +6,7 @@ use crate::event::RowColumns;
 use crate::read_set::is_rowid;
 use rusqlite::Connection;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 /// The table that holds the database's version.
@@ -52,6 +52,9 @@ pub(crate) struct Table {
     /// which `PRIMARY KEY (c COLLATE ...)` can set apart from the column's.
     pub pk_collations: Vec<KeyCollation>,
     pub without_rowid: bool,
+    /// The preupdate hook gives a column's default in place of its value, so
+    /// every change to the table counts as a change to all of it.
+    pub misread_by_hook: bool,
     /// A name for the rowid that no column shadows.
     pub rowid_name: Option<&'static str>,
     /// Reads a row's stored columns by rowid or primary key.
@@ -65,11 +68,13 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// Whether a `VIRTUAL` column takes one of the rowid's names.
-    pub fn hides_rowid_name(&self) -> bool {
+    /// Whether the name SQLite's authorizer gives a column can stand for
+    /// something else: a `VIRTUAL` column named like the rowid, or a column
+    /// whose name is empty, as it also reports a table read without columns.
+    pub fn has_ambiguous_name(&self) -> bool {
         self.columns
             .iter()
-            .any(|column| !column.stored && is_rowid(&column.name))
+            .any(|column| column.name.is_empty() || !column.stored && is_rowid(&column.name))
     }
 
     /// SQL that reads up to [`ROWID_BATCH`] rows by rowid in rowid order.
@@ -211,11 +216,12 @@ fn load_table(
             stored: hidden != 2,
         });
     }
-    let (pk, pk_collations) = if without_rowid {
-        primary_key(conn, name)?
+    let (pk, pk_collations, misread_by_hook) = if without_rowid {
+        primary_key(conn, name, columns.len())?
     } else {
         pk.sort_unstable();
-        (pk.into_iter().map(|(_, cid)| cid).collect(), Vec::new())
+        let pk = pk.into_iter().map(|(_, cid)| cid).collect();
+        (pk, Vec::new(), false)
     };
     let stored_cids: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].stored).collect();
     let stored: Box<[String]> = stored_cids
@@ -268,6 +274,7 @@ fn load_table(
         pk,
         pk_collations,
         without_rowid,
+        misread_by_hook,
         rowid_name,
         select_by_key,
         select_range,
@@ -275,25 +282,38 @@ fn load_table(
     })
 }
 
-/// The columns of a `WITHOUT ROWID` table's primary-key index, with the
-/// collation of each, in key order. A key can list one column twice, under
-/// two collations.
+/// The columns of a `WITHOUT ROWID` table's primary key, with the collation
+/// of each, in key order, and whether the preupdate hook misreads a column.
+/// A key can list one column again under another collation, and the table's
+/// index stores it again. For a table of `columns` columns, the hook reads
+/// only the first `columns + 1` stored fields.
 fn primary_key(
     conn: &Connection,
     table: &str,
-) -> rusqlite::Result<(Vec<usize>, Vec<KeyCollation>)> {
+    columns: usize,
+) -> rusqlite::Result<(Vec<usize>, Vec<KeyCollation>, bool)> {
     let index: String = conn.query_row(
         "SELECT name FROM pragma_index_list(?1, 'main') WHERE origin = 'pk'",
         [table],
         |r| r.get(0),
     )?;
-    conn.prepare(
-        "SELECT cid, coll FROM pragma_index_xinfo(?1, 'main') WHERE key = 1 ORDER BY seqno",
-    )?
-    .query_map([&index], |r| {
-        let name: String = r.get(1)?;
-        let builtin = Collation::from_name(&name).unwrap_or(Collation::Binary);
-        Ok((r.get::<_, i64>(0)? as usize, KeyCollation { builtin, name }))
-    })?
-    .collect()
+    let (mut pk, mut collations) = (Vec::new(), Vec::new());
+    let (mut found, mut misread) = (BTreeSet::new(), false);
+    let mut fields =
+        conn.prepare("SELECT cid, coll, key FROM pragma_index_xinfo(?1, 'main') ORDER BY seqno")?;
+    let mut fields = fields.query([&index])?;
+    let mut position = 0;
+    while let Some(field) = fields.next()? {
+        let cid = field.get::<_, i64>(0)? as usize;
+        // The hook looks for a column where the index first stores it.
+        misread |= found.insert(cid) && position > columns;
+        position += 1;
+        if field.get(2)? {
+            let name: String = field.get(1)?;
+            let builtin = Collation::from_name(&name).unwrap_or(Collation::Binary);
+            pk.push(cid);
+            collations.push(KeyCollation { builtin, name });
+        }
+    }
+    Ok((pk, collations, misread))
 }

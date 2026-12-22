@@ -230,7 +230,9 @@ memory, so its event names the table in `whole_tables` and lists none of the tab
 rows. `intersects` returns true for every read set that reads rows of a named table.
 If you build state from events, read a named table again in a snapshot, keep
 following the stream, and skip that table's rows in events at or below the
-snapshot's version. To list every row, set `table_changes` to `usize::MAX`.
+snapshot's version. To list every row, set `table_changes` to `usize::MAX`. An event
+still names a `WITHOUT ROWID` table whole when its key repeats a column under so many
+collations that SQLite reports the table's old values wrong.
 
 ## Many live queries
 
@@ -424,8 +426,7 @@ await db.write((tx) => tx.run('INSERT INTO todos (list_id, title) VALUES (?, ?)'
 ## Guarantees
 
 - **Complete:** every committed row change made through `write` appears in its
-  transaction's event, as a row or, once the transaction touches more than
-  `table_changes` rows of the table, under the table's name in `whole_tables`.
+  transaction's event, as a row or under the table's name in `whole_tables`.
   Versions have no gaps.
 - **Net:** each event lists one change per row: the first old value and the final new
   value.

@@ -45,10 +45,12 @@ pub enum Shape {
     /// `IN (...)` with parenthesized `COLLATE`, and single-quoted `ORDER BY`
     /// result aliases.
     InAndAlias,
+    /// An R-Tree, or a check of the tables behind it.
+    RTree,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 8] = [
+    pub const ALL: [Shape; 9] = [
         Shape::Qualified,
         Shape::BareNames,
         Shape::OrderByName,
@@ -57,6 +59,7 @@ impl Shape {
         Shape::EngineState,
         Shape::FullText,
         Shape::InAndAlias,
+        Shape::RTree,
     ];
 }
 
@@ -70,6 +73,7 @@ pub struct Shapes {
     engine_state: Prng,
     full_text: Prng,
     in_and_alias: Prng,
+    rtree: Prng,
     schema_names: Prng,
     nul: Prng,
 }
@@ -84,6 +88,7 @@ impl Shapes {
             engine_state: Prng::stream(seed, "live query engine state"),
             full_text: Prng::stream(seed, "live query full text"),
             in_and_alias: Prng::stream(seed, "live query in and alias"),
+            rtree: Prng::stream(seed, "live query rtree"),
             schema_names: Prng::stream(seed, "live query schema names"),
             nul: Prng::stream(seed, "live query nul"),
         }
@@ -116,6 +121,7 @@ impl Shapes {
             self.engine_state.chance(0.02),
             self.full_text.chance(0.15),
             self.in_and_alias.chance(0.05),
+            self.rtree.chance(0.1),
         ];
         match (chosen, &schema.full_text) {
             ([true, ..], _) => bare_names(&mut self.bare_names, schema),
@@ -123,10 +129,11 @@ impl Shapes {
             ([_, _, true, ..], _) => named_join(&mut self.named_joins, schema),
             ([_, _, _, true, ..], _) => nan(&mut self.nan, schema),
             ([_, _, _, _, true, ..], _) => engine_state(&mut self.engine_state),
-            ([_, _, _, _, _, true, _], Some(tables)) => {
+            ([_, _, _, _, _, true, ..], Some(tables)) => {
                 full_text(&mut self.full_text, schema, tables)
             }
-            ([.., true], _) => in_and_alias(&mut self.in_and_alias, schema),
+            ([_, _, _, _, _, _, true, _], _) => in_and_alias(&mut self.in_and_alias, schema),
+            ([.., true], _) if schema.boxes => rtree(&mut self.rtree),
             _ => query,
         }
     }
@@ -595,8 +602,10 @@ fn first_query(prng: &mut Prng, extra: &mut Prng, schema: &SchemaSpec) -> QueryS
             let right = &other.columns[prng.index(other.columns.len())].name;
             let join = *prng.pick(&["JOIN", "LEFT JOIN"]);
             let mut sql = format!(
-                "SELECT a.*, b.{right} AS b_{right} FROM {} AS a {join} {} AS b ON a.{left} = b.{right}",
-                table.name, other.name
+                "SELECT a.*, b.{right} AS b_{} FROM {} AS a {join} {} AS b ON a.{left} = b.{right}",
+                right.trim_matches(['[', ']']),
+                table.name,
+                other.name
             );
             let mut filters = Vec::new();
             if let Some(f) = filter(prng, Some(&mut *extra), table, "a", &mut params) {
@@ -724,6 +733,26 @@ fn full_text(prng: &mut Prng, schema: &SchemaSpec, tables: &FullText) -> QuerySp
         ordered,
         open: 0,
         shape: Shape::FullText,
+    }
+}
+
+/// A query of the R-Tree, or a check of it, which names no table to SQLite's
+/// authorizer.
+fn rtree(prng: &mut Prng) -> QuerySpec {
+    let (sql, params) = if prng.chance(0.5) {
+        ("SELECT rtreecheck('boxes')", Vec::new())
+    } else {
+        (
+            "SELECT id, low, high FROM boxes WHERE high >= ? ORDER BY id",
+            vec![Value::Integer(prng.below(8) as i64)],
+        )
+    };
+    QuerySpec {
+        sql: sql.to_owned(),
+        params,
+        ordered: true,
+        open: 0,
+        shape: Shape::RTree,
     }
 }
 

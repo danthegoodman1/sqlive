@@ -173,7 +173,10 @@ export declare class CommitEvent {
   readonly schemaChanged: boolean
   /** One entry per changed row, in the order the transaction first touched it. Converted on first access. */
   readonly changes: RowChange[]
-  /** Tables the transaction changed more than `tableChanges` rows of; `changes` lists none of their rows. */
+  /**
+   * Tables the transaction changed more than `tableChanges` rows of, or whose rows SQLite reports
+   * wrong to its change hook; `changes` lists none of their rows.
+   */
   readonly wholeTables: string[]
   toJSON(): { version: number; schemaChanged: boolean; changes: RowChange[]; wholeTables: string[] }
 }

@@ -147,6 +147,8 @@ pub struct SchemaSpec {
     pub join_views: Vec<String>,
     /// The full-text tables, in the schemas that have them.
     pub full_text: Option<FullText>,
+    /// Whether the schema has `boxes`, an R-Tree.
+    pub boxes: bool,
 }
 
 /// Full-text tables, which keep their rows in shadow tables or read them
@@ -197,6 +199,9 @@ impl SchemaSpec {
         ddl.extend(self.views.iter().cloned());
         ddl.extend(self.join_views.iter().cloned());
         ddl.extend(self.full_text.as_ref().map(FullText::ddl));
+        if self.boxes {
+            ddl.push("CREATE VIRTUAL TABLE boxes USING rtree (id, low, high);".to_owned());
+        }
         ddl.join("\n")
     }
 }
@@ -365,6 +370,7 @@ pub fn generate(prng: &mut Prng) -> SchemaSpec {
         views,
         join_views: Vec::new(),
         full_text: None,
+        boxes: false,
     }
 }
 
@@ -385,8 +391,25 @@ pub fn name_like_rowid(prng: &mut Prng, schema: &mut SchemaSpec) {
     }
 }
 
-/// Lists the first key column of one `WITHOUT ROWID` table in four a second
-/// time, under another collation.
+/// In one schema in five, gives each column `c2` an empty name.
+pub fn empty_name(prng: &mut Prng, schema: &mut SchemaSpec) {
+    if !prng.chance(0.2) {
+        return;
+    }
+    for column in schema.tables.iter_mut().flat_map(|t| &mut t.columns) {
+        if column.name == "c2" {
+            column.name = "[]".to_owned();
+        }
+    }
+    // Index names hold the column's name too, after an underscore.
+    for sql in schema.extra.iter_mut().chain(&mut schema.views) {
+        *sql = sql.replace("_c2", "_unnamed").replace("c2", "[]");
+    }
+}
+
+/// Lists the first key column of one `WITHOUT ROWID` table in four again,
+/// under one or both of the other collations. With both, the stored rows
+/// usually hold more fields than the preupdate hook reads.
 pub fn repeat_key_columns(prng: &mut Prng, schema: &mut SchemaSpec) {
     for table in &mut schema.tables {
         if table.kind == TableKind::WithoutRowid && prng.chance(0.25) {
@@ -396,8 +419,15 @@ pub fn repeat_key_columns(prng: &mut Prng, schema: &mut SchemaSpec) {
                 .unwrap_or("BINARY");
             let others = ["NOCASE", "BINARY", "RTRIM"].map(|c| (c != collation).then_some(c));
             let others: Vec<&'static str> = others.into_iter().flatten().collect();
-            table.key.push(first);
-            table.key_collations.push(Some(*prng.pick(&others)));
+            let kept = if prng.chance(0.5) {
+                others
+            } else {
+                vec![*prng.pick(&others)]
+            };
+            for collation in kept {
+                table.key.push(first);
+                table.key_collations.push(Some(collation));
+            }
         }
     }
 }

@@ -33,8 +33,8 @@ function publisher() {
   }
 
   function start() {
-    if (!queue.length) return
-    sending ??= run()
+    if (!queue.length || sending) return sending
+    sending = run()
     void sending.catch(() => {}) // drain owns the error, never the mutation response
     return sending
   }

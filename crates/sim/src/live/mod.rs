@@ -102,6 +102,10 @@ impl LiveOptions {
                     &mut Prng::stream(seed, "live schema rowid names"),
                     &mut schema,
                 );
+                schema::empty_name(
+                    &mut Prng::stream(seed, "live schema empty names"),
+                    &mut schema,
+                );
                 schema.join_views = schema::join_views(
                     &mut Prng::stream(seed, "live schema join views"),
                     &schema.tables,
@@ -110,6 +114,7 @@ impl LiveOptions {
                     &mut Prng::stream(seed, "live schema full text"),
                     &schema.tables,
                 );
+                schema.boxes = Prng::stream(seed, "live schema r-tree").chance(0.2);
                 schema::repeat_key_columns(
                     &mut Prng::stream(seed, "live schema repeated keys"),
                     &mut schema,
@@ -238,6 +243,7 @@ struct Live {
     nul: Prng,
     /// Defaults of the columns schema changes add.
     defaults: Prng,
+    rtree: Prng,
     /// Temp tables that share a table's name.
     shadows: Prng,
     /// Tables whose names a temp table on the writer connection may take.
@@ -295,6 +301,7 @@ pub fn run(seed: u64, verbose: bool) -> Result<LiveSummary, String> {
         undone: Prng::stream(seed, "live undone schema changes"),
         nul: Prng::stream(seed, "live nul text"),
         defaults: Prng::stream(seed, "live added defaults"),
+        rtree: Prng::stream(seed, "live rtree writes"),
         shadows: Prng::stream(seed, "live temp tables"),
         shadowed: BTreeSet::new(),
         trace: Trace::new(verbose),
@@ -432,13 +439,18 @@ impl Live {
             self.close()?;
         }
         self.open()?;
-        let integrity: String = self
+        let mut problems: Vec<String> = self
             .oracle()
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .prepare("PRAGMA integrity_check")
+            .and_then(|mut check| check.query_map([], |r| r.get(0))?.collect())
             .map_err(|e| format!("integrity check: {e}"))?;
-        if integrity != "ok" {
+        // `writes::rtree_statement` leaves stray rows behind the R-Tree.
+        let stray = "In RTree main.boxes:\nWrong number of entries in %_rowid table";
+        problems.retain(|p| p != "ok" && !(p.starts_with(stray) && p.lines().count() == 2));
+        if !problems.is_empty() {
             return Err(format!(
-                "restart (crash {crash}) left the database corrupt: {integrity}"
+                "restart (crash {crash}) left the database corrupt: {}",
+                problems.join("; ")
             ));
         }
         let recovered = self.db().version();
@@ -841,6 +853,10 @@ impl Live {
         if let Some((at, statements)) = &undone {
             self.trace
                 .record(format_args!("undone before statement {at}: {statements:?}"));
+        }
+        if self.schema.boxes && self.rtree.chance(0.3) {
+            txn.statements
+                .push(writes::rtree_statement(&mut self.rtree));
         }
         let shadowed = std::mem::take(&mut self.shadowed);
         let before = self.db().version();

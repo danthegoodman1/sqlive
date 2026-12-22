@@ -112,6 +112,33 @@ pub fn full_text_statement(prng: &mut Prng) -> Statement {
     }
 }
 
+/// A write to the R-Tree `boxes`, or one to a table behind it that makes
+/// `rtreecheck` report a stray row, or none again.
+pub fn rtree_statement(prng: &mut Prng) -> Statement {
+    let stray = Value::Integer(1000 + prng.below(2) as i64);
+    let low = prng.below(5) as i64;
+    let (sql, params) = match prng.below(6) {
+        0 | 1 => (
+            "INSERT OR REPLACE INTO boxes VALUES (?, ?, ?)",
+            vec![
+                key_value(prng),
+                Value::Integer(low),
+                Value::Integer(low + prng.below(5) as i64),
+            ],
+        ),
+        2 => ("DELETE FROM boxes WHERE id = ?", vec![key_value(prng)]),
+        3 | 4 => (
+            "INSERT OR IGNORE INTO boxes_rowid (rowid, nodeno) VALUES (?, 1)",
+            vec![stray],
+        ),
+        _ => ("DELETE FROM boxes_rowid WHERE rowid = ?", vec![stray]),
+    };
+    Statement {
+        sql: sql.to_owned(),
+        params,
+    }
+}
+
 fn key_value(prng: &mut Prng) -> Value {
     Value::Integer(prng.range(1..=10) as i64)
 }
@@ -226,6 +253,7 @@ pub fn undone_replacement(
         views: Vec::new(),
         join_views: Vec::new(),
         full_text: None,
+        boxes: false,
     };
     undone.extend((0..prng.range(1..=6)).map(|_| statement(prng, &only)));
     undone.push(Statement::plain("ROLLBACK TO undone"));

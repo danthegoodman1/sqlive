@@ -159,6 +159,94 @@ test('a run’s request carries its URL, method, headers and the properties its 
   assert.deepEqual(session, { roles: ['admin'] })
 })
 
+// Calls a query, twice, whose handler is `read`.
+function seen(t, request, read) {
+  const { db } = setup(t)
+  const app = defineApp({ db, mutations: {}, queries: { seen: query({ args: any, handler: ({ request }) => read(request) }) } })
+  app.evaluate('seen', {}, request)
+  return app.evaluate('seen', {}, request).data
+}
+
+test('a run’s request keeps hidden properties, symbols and references its host set', t => {
+  const user = { name: 'ann', roles: ['reader'] }
+  const principal = Symbol('principal')
+  const request = Object.assign(requestFor('ann'), { user, allowed: new Set([user]), [principal]: user })
+  Object.defineProperty(request, 'hidden', { value: user })
+  let reads = 0
+  Object.defineProperty(request, 'session', { get() { return { user, reads: ++reads } } })
+  Object.defineProperty(request, 'private', { get() { throw new Error('signed out') } })
+  assert.deepEqual(seen(t, request, own => {
+    own.user.roles.push('admin')
+    assert.throws(() => own.private, /signed out/)
+    return [own.allowed.has(own.user), own[principal] === own.user, own.hidden === own.user, own.session.user === own.user,
+      own.session === own.session, own.user.roles.length, Object.keys(own)]
+  }), [true, true, true, true, true, 2, ['user', 'allowed']])
+  assert.equal(reads, 2)
+  assert.deepEqual(user.roles, ['reader'])
+})
+
+test('a run’s request keeps what a class extending Request adds', t => {
+  class Authenticated extends Request {
+    #user = { roles: ['reader'] }
+    get user() { return this.#user }
+    allows(role) { return this.#user.roles.includes(role) }
+  }
+  const request = new Authenticated('http://localhost/', { headers: { 'x-id': '1' } })
+  assert.deepEqual(seen(t, request, own => {
+    own.user.roles.push('admin')
+    own.headers.set('x-id', own.headers.get('x-id') + '!')
+    return [own.user.roles, own.allows('reader'), own.allows('admin'), own.headers.get('x-id')]
+  }), [['reader', 'admin'], true, false, '1!'])
+})
+
+test('local mutations get their own request, and read its body', async t => {
+  const { db } = setup(t)
+  const app = defineApp({
+    db, queries: {},
+    mutations: {
+      visit: mutation({
+        args: any,
+        async handler({ request }) {
+          request.headers.set('x-visits', Number(request.headers.get('x-visits')) + 1)
+          request.session.visits++
+          return [request.headers.get('x-visits'), request.session.visits, request.body && await request.text()]
+        },
+      }),
+    },
+  })
+  const plain = Object.assign(requestFor('ann'), { session: { visits: 0 } })
+  for (let run = 0; run < 2; run++) assert.deepEqual((await app.mutate('visit', {}, plain)).data, ['1', 1, null])
+  const posted = Object.assign(new Request('http://localhost/', { method: 'POST', body: 'hello' }), { session: { visits: 0 } })
+  assert.deepEqual((await app.mutate('visit', {}, posted)).data, ['1', 1, 'hello'])
+  assert.equal(posted.bodyUsed, true)
+  assert.equal(posted.headers.get('x-visits'), null)
+  assert.deepEqual([plain.session, posted.session], [{ visits: 0 }, { visits: 0 }])
+})
+
+test('a query that fails runs again after a commit that changes only rows', async t => {
+  const { db } = setup(t)
+  // A table by this name hides the pragma function.
+  db.writeSync(tx => tx.exec("CREATE TABLE pragma_database_list(x); CREATE TABLE extra(j); INSERT INTO extra VALUES ('{')"))
+  const mended = defineApp({
+    db, mutations: {},
+    queries: {
+      parsed: query({
+        args: any,
+        handler({ db }) {
+          try { return db.query("SELECT j ->> 'a' AS a FROM extra") } catch { return 'malformed' }
+        },
+      }),
+    },
+  })
+  t.after(() => mended.close())
+  const socket = open(mended, requestFor('ann'))
+  socket.subscribe(1, 'parsed', {})
+  assert.equal(socket.last(1).data, 'malformed')
+  db.writeSync(tx => tx.exec(`UPDATE extra SET j = '{"a":1}'`))
+  await tick()
+  assert.deepEqual(socket.last(1).data, [{ a: 1 }])
+})
+
 test('a query that fails runs again after any commit', async t => {
   const { app, db } = setup(t)
   const socket = open(app, requestFor('ann'))
@@ -199,6 +287,18 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   made.map.get('k').push(2)
   made.date.setTime(6)
   assert.deepEqual([value.list[0].a, value.map.get('k'), value.date.getTime()], [1, [1], 5])
+  const match = /(?<word>b)c/.exec('abc')
+  const sparse = [1, , [3]]
+  sparse.note = sparse[2]
+  const list = [1]
+  const lazy = { list, get same() { return list } }
+  const copies = copy({ match, sparse, lazy })
+  assert.deepEqual([copies.match.groups.word, copies.match.index, copies.match.input], ['b', 1, 'abc'])
+  assert.deepEqual([copies.sparse.length, 1 in copies.sparse, copies.sparse.note === copies.sparse[2]], [3, false, true])
+  assert.equal(copies.lazy.same, copies.lazy.list)
+  copies.lazy.same.push(2)
+  copies.sparse[2].push(4)
+  assert.deepEqual([list, sparse[2]], [[1], [3]])
   let deep = []
   for (let depth = 0; depth < 100_000; depth++) deep = [deep]
   assert.ok(Array.isArray(copy(deep)))

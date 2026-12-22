@@ -101,6 +101,8 @@ const PURE_FUNCTIONS: [&str; 4] = ["json_each", "json_tree", "jsonb_each", "json
 /// - Every column counts for a table with a `VIRTUAL` column named like the
 ///   rowid. Events leave virtual columns out, and a missing `oid` otherwise
 ///   means the rowid, which no update changes.
+/// - Every column counts for a table with a column whose name is empty. The
+///   authorizer reports a table read without columns by the same name.
 pub(crate) fn resolve(
     conn: &Connection,
     sql: &str,
@@ -126,7 +128,7 @@ pub(crate) fn resolve(
     for read in reads.values_mut() {
         if schema
             .table(read.name())
-            .is_some_and(|table| table.hides_rowid_name())
+            .is_some_and(|table| table.has_ambiguous_name())
         {
             read.record_every_column();
         }
@@ -142,8 +144,8 @@ fn resolve_special(
     let mut kind = conn.prepare_cached(
         "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1 COLLATE NOCASE",
     )?;
-    let mut module = conn
-        .prepare_cached("SELECT count(*) FROM pragma_module_list WHERE name = ?1 COLLATE NOCASE")?;
+    // The statement, since a table can take the name of the function.
+    let mut modules = conn.prepare_cached("PRAGMA module_list")?;
     let mut shadows = conn.prepare_cached(
         "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
     )?;
@@ -201,7 +203,11 @@ fn resolve_special(
             // A table-valued function, which is a module, or a name the
             // statement defines itself, as for a common table expression.
             None => {
-                let is_function = module.query_row([&name], |r| r.get::<_, i64>(0))? > 0;
+                let mut modules = modules.query([])?;
+                let mut is_function = false;
+                while let Some(module) = modules.next()? {
+                    is_function |= module.get::<_, String>(0)?.eq_ignore_ascii_case(&name);
+                }
                 every_commit |= is_function && !PURE_FUNCTIONS.contains(&key.as_str());
             }
         }

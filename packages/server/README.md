@@ -50,6 +50,9 @@ for mutations and sharing a contract with the client.
   `request`, so a parser or handler may change them in place. A copy covers plain
   objects, arrays, `Map`, `Set` and `Date`. Every run shares class instances, such as
   a database handle or a session object on `request`, so leave those unchanged.
+- The copied `request` is a plain `Request`. It keeps every property its host set,
+  and the members of a class that extends `Request`, whose methods run on the
+  original. Copies share one body, which can be read once.
 - A handler that catches a failed query and returns a result runs again after any
   commit, since SQLite does not say which rows would mend the query.
 - Trusted workers can call the same typed operations locally.

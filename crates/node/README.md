@@ -167,7 +167,8 @@ ends when the database closes; `stream.tryNext()` returns the next event or
 An event has a `version`; `changes`, each `{ table, op, rowid, old, new }` with `op`
 one of `'insert'`, `'update'` and `'delete'`; `schemaChanged`, set by DDL and
 `VACUUM`, when `changes` is empty and you reload what you hold; and `wholeTables`,
-the tables the transaction changed more than `tableChanges` rows of. Events stay in
+the tables the transaction changed more than `tableChanges` rows of, or whose rows
+SQLite reports wrong to its change hook. Events stay in
 Rust until you read `changes`.
 
 ### Many live queries
