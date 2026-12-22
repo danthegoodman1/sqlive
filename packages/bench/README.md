@@ -30,6 +30,27 @@ latest 50 rows after each update. The times are medians of three runs.
 Worker reuse made this burst **13× faster**. An isolated request after
 the idle timeout still pays the startup cost.
 
+## Many viewers of one query
+
+The [fan-out benchmark](fanout.mjs) subscribes every viewer to the latest
+50 messages of one room, commits 101 messages and checks each update against
+a fresh query. Times run from the commit's return to the last viewer's update
+and are medians of three runs.
+
+```sh
+npm --prefix packages run bench:fanout
+```
+
+| Viewers | Handler ignores the request | Handler reads the request |
+| ---: | ---: | ---: |
+| 1 | 0.03 ms | 0.03 ms |
+| 100 | 0.08 ms | 1.86 ms |
+| 1,000 | 0.54 ms | 18.36 ms |
+| 5,000 | 2.89 ms | 94.85 ms |
+
+A handler that ignores the request runs once per commit for all its viewers.
+One that reads it, as a permission check does, runs for each viewer.
+
 ## Encrypted snapshots
 
 The [storage benchmark](gateway.mjs) verifies 101 round trips per page.
