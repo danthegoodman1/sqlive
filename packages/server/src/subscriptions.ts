@@ -110,10 +110,10 @@ export class Subscriptions {
       }
       for (const [i, set] of readSets.entries()) this.index.insert(watch.first + i, set)
       if (!this.stream) this.follow(this.db.changesSince(version))
-      if (watch.last !== serialized) {
-        watch.last = serialized
-        watch.send(version, serialized)
-      }
+      const changed = watch.last !== serialized
+      // Even when equal, so viewers of one result come to hold one string.
+      watch.last = serialized
+      if (changed) watch.send(version, serialized)
     } catch (error) {
       this.remove(watch)
       watch.fail(error)
