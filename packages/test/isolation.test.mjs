@@ -172,6 +172,7 @@ test('a run’s request keeps hidden properties, symbols and references its host
   const user = { name: 'ann', roles: ['reader'] }
   const principal = Symbol('principal')
   const request = Object.assign(requestFor('ann'), { user, allowed: new Set([user]), [principal]: user })
+  request.context = { request, headers: request.headers }
   Object.defineProperty(request, 'hidden', { value: user })
   Object.defineProperty(request, 'session', { get() { return { user, id: this.headers.get('x-user') } } })
   Object.defineProperty(request, 'private', { get() { throw new Error('signed out') } })
@@ -180,8 +181,11 @@ test('a run’s request keeps hidden properties, symbols and references its host
     own.headers.set('x-user', 'bo')
     assert.throws(() => own.private, /signed out/)
     return [own.allowed.has(own.user), own[principal] === own.user, own.hidden === own.user, own.session.user === own.user,
-      own.session.id, own.user.roles.length, Object.keys(own)]
-  }), [true, true, true, true, 'bo', 2, ['user', 'allowed']])
+      own.session.id, own.user.roles.length, own.context.request === own, own.context.headers === own.headers, Object.keys(own)]
+  }), [true, true, true, true, 'bo', 2, true, true, ['user', 'allowed', 'context']])
+  assert.equal(request.headers.get('x-user'), 'ann')
+  const quiet = new Request('http://localhost/', { mode: 'no-cors' })
+  assert.equal(seen(t, quiet, own => own.mode), 'no-cors')
   assert.deepEqual(user.roles, ['reader'])
 })
 
@@ -367,6 +371,10 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   const other = copy(derived)
   other.room = 2
   assert.deepEqual([other.key, other.next, other.key, derived.room, other.own === other.rooms], [2, 3, 3, 1, true])
+  const twice = copy(copy({ items: [], get alias() { return this.items }, get closed() { return list }, list }))
+  twice.alias.push(1)
+  twice.closed.push(3)
+  assert.deepEqual([twice.items, twice.closed === twice.list, list], [[1], true, [1]])
   const foreign = runInNewContext('({ roles: [], map: new Map([[1, []]]), set: new Set([[]]), date: new Date(5) })')
   const local = copy(foreign)
   local.roles.push('admin')

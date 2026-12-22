@@ -117,8 +117,17 @@ fn compare_text(a: &[u8], b: &[u8], collation: Collation) -> Ordering {
     match collation {
         Collation::Binary => a.cmp(b),
         Collation::NoCase => {
-            let lower = |text| before_nul(text).iter().map(u8::to_ascii_lowercase);
-            lower(a).cmp(lower(b)).then(a.len().cmp(&b.len()))
+            for (x, y) in a.iter().zip(b) {
+                let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+                if x != y {
+                    return x.cmp(&y);
+                }
+                // Past a NUL in both, only the lengths count.
+                if x == 0 {
+                    break;
+                }
+            }
+            a.len().cmp(&b.len())
         }
         Collation::Rtrim => trim_spaces(a).cmp(trim_spaces(b)),
     }

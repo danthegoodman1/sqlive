@@ -452,9 +452,24 @@ impl Live {
             .prepare("PRAGMA integrity_check")
             .and_then(|mut check| check.query_map([], |r| r.get(0))?.collect())
             .map_err(|e| format!("integrity check: {e}"))?;
-        // `writes::rtree_statement` leaves stray rows behind the R-Tree.
-        let stray = "In RTree main.boxes:\nWrong number of entries in %_rowid table";
-        problems.retain(|p| p != "ok" && !(p.starts_with(stray) && p.lines().count() == 2));
+        problems.retain(|problem| problem != "ok");
+        if self.options.schema.boxes {
+            // `writes::rtree_statement` leaves stray rows behind the R-Tree.
+            let (rows, stray): (i64, i64) = self
+                .oracle()
+                .query_row(
+                    "SELECT count(*), count(*) FILTER (WHERE rowid >= 1000) FROM boxes_rowid",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| format!("stray rows: {e}"))?;
+            let planted = format!(
+                "In RTree main.boxes:\nWrong number of entries in %_rowid table \
+                 - expected {}, actual {rows}",
+                rows - stray
+            );
+            problems.retain(|problem| *problem != planted);
+        }
         if !problems.is_empty() {
             return Err(format!(
                 "restart (crash {crash}) left the database corrupt: {}",

@@ -8,14 +8,19 @@ function isPlain(prototype: object | null) {
   return !prototype || !Object.getPrototypeOf(prototype)
 }
 
+let graphs = 0
+/** The number of the graph that made each copy. A later graph has a higher one. */
+const madeBy = new WeakMap<object, number>()
+
 /**
  * Copies values into one graph, so two that refer to the same object still do.
  * Copies plain objects, arrays, maps, sets and dates at any depth. Other values,
  * such as class instances, stay the same objects.
  */
 function graph() {
+  const id = ++graphs
   // Holds each object's copy, so repeated references and cycles keep their shape.
-  const copies = new Map<object, object>()
+  const copies = new WeakMap<object, object>()
   // An explicit stack, since JSON can nest deeper than the call stack allows.
   const pending: (() => void)[] = []
 
@@ -23,6 +28,8 @@ function graph() {
     if (item === null || typeof item !== 'object') return item
     const known = copies.get(item)
     if (known) return known
+    // A copy of a copy runs the first one's getters, which can return its parts.
+    if (madeBy.get(item)! > id) return item
     let made: object
     const prototype = Object.getPrototypeOf(item)
     if (isPlain(prototype)) made = Object.create(prototype)
@@ -39,9 +46,7 @@ function graph() {
     } else {
       return item
     }
-    copies.set(item, made)
-    // A getter can return part of the copy it runs on.
-    copies.set(made, made)
+    pair(item, made)
     pending.push(() => {
       for (const key of Reflect.ownKeys(item)) {
         if (key === 'length' && Array.isArray(item)) continue
@@ -49,6 +54,13 @@ function graph() {
       }
     })
     return made
+  }
+
+  /** Records that `made` is the copy of `item`. A getter can return part of the copy it runs on. */
+  function pair(item: object, made: object) {
+    copies.set(item, made)
+    copies.set(made, made)
+    madeBy.set(made, id)
   }
 
   /** Gives `made` a copy of a property. A getter runs on `made`, and returns copies. */
@@ -66,7 +78,7 @@ function graph() {
     fill()
     return made
   }
-  return { whole, property, fill }
+  return { whole, property, fill, pair }
 }
 
 export function copy<T>(value: T): T {
@@ -85,8 +97,8 @@ export function copyRequest(request: Request, signal?: AbortSignal): Request {
   const used = body && (bodyUsed || body.locked)
   const made = new Request(url, {
     method, headers, referrer, referrerPolicy, credentials, cache, redirect, integrity,
-    // Fetch refuses to construct a request in these modes, at least with a stream.
-    mode: mode === 'navigate' || mode === 'no-cors' ? undefined : mode,
+    // Fetch refuses to construct a request that navigates, or one in no-cors mode with a stream.
+    mode: mode === 'navigate' || (body && mode === 'no-cors') ? undefined : mode,
     signal: request.signal.aborted ? request.signal : signal,
     keepalive: request.keepalive && !body,
     body: used ? new ReadableStream() : body,
@@ -94,7 +106,10 @@ export function copyRequest(request: Request, signal?: AbortSignal): Request {
   } as RequestInit)
   // Reading a used body fails, on the copy too.
   if (used) void made.body!.cancel()
-  const { property, fill } = graph()
+  const { property, fill, pair } = graph()
+  pair(request, made)
+  pair(request.headers, made.headers)
+  pair(request.signal, made.signal)
   for (const key of Reflect.ownKeys(request)) {
     if (key === 'url' || key === 'method' || key === 'headers' || Object.hasOwn(made, key)) continue
     property(made, key, Object.getOwnPropertyDescriptor(request, key)!)

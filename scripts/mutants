@@ -728,7 +728,7 @@ MUTANTS = [
     # Review Phase 3
     (
         "NOCASE compare skips folding",
-        [(COMPARE, "before_nul(text).iter().map(u8::to_ascii_lowercase)", "before_nul(text).iter()")],
+        [(COMPARE, "let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());", "let (x, y) = (*x, *y);")],
     ),
     (
         "interval tree misses equal upper bound",
@@ -937,7 +937,16 @@ MUTANTS = [
     ),
     (
         "a getter runs on the object an SDK handler's copy came from",
-        [(ISOLATE, "return whole(get.call(this))", "return whole(get.call([...copies].find(([, copied]) => copied === made)?.[0] ?? this))")],
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!)",
+          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from)")],
+    ),
+    (
+        "a copy of a copy splits what its getter returns",
+        [(ISOLATE, "if (madeBy.get(item)! > id) return item", "")],
+    ),
+    (
+        "a request's properties lead back to the original",
+        [(ISOLATE, "pair(request, made)", ""), (ISOLATE, "pair(request.headers, made.headers)", "")],
     ),
     (
         "a getter hands an SDK handler the original value",
@@ -1053,6 +1062,10 @@ MUTANTS = [
         [(COMPARE, "text.iter().position(|&b| b == 0)", "text.iter().position(|_| false)")],
     ),
     (
+        "NOCASE orders texts by what follows a NUL",
+        [(COMPARE, "if x == 0 { break; }", "")],
+    ),
+    (
         "a table named pragma_module_list hides SQLite's own functions",
         [(DEPS, '"PRAGMA module_list"', '"SELECT name FROM pragma_module_list"')],
     ),
@@ -1084,7 +1097,15 @@ MUTANTS = [
     ),
     (
         "parameters without names bind NULL",
-        [(NODE_JS, "(!isPlain(params) && Object.keys(params).length === 0)", "false")],
+        [(NODE_JS, "(!isPlain(object) && Object.keys(object).length === 0)", "false")],
+    ),
+    (
+        "a map with a property binds NULL for its entries",
+        [(NODE_JS, "Symbol.iterator in object ||", "")],
+    ),
+    (
+        "a subscription's blobs share memory with its parameters",
+        [(NODE_JS, "const copy = Buffer.allocUnsafeSlow(bytes.byteLength)", "const copy = Buffer.allocUnsafe(bytes.byteLength)")],
     ),
     (
         "a query inside a getter replaces the outer rows",

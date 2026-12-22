@@ -24,14 +24,26 @@ function isPlain(object) {
   return prototype === null || Object.getPrototypeOf(prototype) === null
 }
 
+/**
+ * Whether an object holds its values some other way than under named properties, as a
+ * map, URLSearchParams, promise or date does. Every parameter would bind `NULL`.
+ */
+function isContainer(object) {
+  return (
+    Symbol.iterator in object ||
+    isThenable(object) ||
+    ArrayBuffer.isView(object) ||
+    types.isAnyArrayBuffer(object) ||
+    types.isDate(object) ||
+    types.isRegExp(object) ||
+    types.isBoxedPrimitive(object) ||
+    (!isPlain(object) && Object.keys(object).length === 0)
+  )
+}
+
 function checkParams(params) {
   if (params === undefined || params === null || Array.isArray(params)) return
-  if (
-    typeof params !== 'object' ||
-    ArrayBuffer.isView(params) ||
-    // A promise, map or URLSearchParams names no values, so each would bind `NULL`.
-    (!isPlain(params) && Object.keys(params).length === 0)
-  ) {
+  if (typeof params !== 'object' || isContainer(params)) {
     throw new TypeError('parameters must be an array of positional values or an object of named ones')
   }
 }
@@ -42,12 +54,19 @@ function copyBytes(bytes) {
   return new Uint8Array(bytes)
 }
 
+/** A copy with memory of its own. `Buffer.from` puts small copies side by side in one `ArrayBuffer`. */
+function copyBlob(bytes) {
+  const copy = Buffer.allocUnsafeSlow(bytes.byteLength)
+  copy.set(bytes)
+  return copy
+}
+
 function cloneParam(value) {
   if (ArrayBuffer.isView(value)) {
-    return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+    return copyBlob(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
   }
   if (types.isAnyArrayBuffer(value)) {
-    return Buffer.from(new Uint8Array(value))
+    return copyBlob(new Uint8Array(value))
   }
   return value
 }
@@ -691,7 +710,7 @@ function copyResult(result) {
     const copy = { ...row }
     for (const key in copy) {
       const value = copy[key]
-      if (typeof value === 'object' && value !== null) copy[key] = Buffer.from(value)
+      if (typeof value === 'object' && value !== null) copy[key] = copyBlob(value)
     }
     return copy
   })

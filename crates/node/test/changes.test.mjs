@@ -190,6 +190,8 @@ test('nothing a caller does to a subscription changes what it reads', async (t) 
   value.rows[0].blob[0] = 0
   value.rows.reverse().pop()
   assert.deepEqual(subscription.result.rows, [{ title: 'mine', blob: Buffer.from([7]) }])
+  // Small buffers from `Buffer.from` would share the memory behind them.
+  for (const { blob } of [subscription.params, subscription.result.rows[0]]) new Uint8Array(blob.buffer).fill(0)
   db.writeSync((tx) => tx.run("INSERT INTO todos (list_id, title) VALUES (5, 'second')"))
   const expected = [{ title: 'mine', blob: Buffer.from([7]) }, { title: 'second', blob: Buffer.from([7]) }]
   const second = (await subscription.next()).value

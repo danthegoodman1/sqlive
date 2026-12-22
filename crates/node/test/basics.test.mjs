@@ -88,7 +88,8 @@ test('objects that name no values are rejected as parameter containers', async (
   for (const bad of [
     new Uint8Array([1]), new ArrayBuffer(4), new Date(), new Map([['x', 1]]), new Set(), /x/,
     Promise.resolve({ x: 1 }), new URLSearchParams('x=1'), new (class { #x = 1; get x() { return this.#x } })(),
-    runInNewContext('new Map([["x", 1]])'),
+    runInNewContext('new Map([["x", 1]])'), new Number(1),
+    ...[new Map([['x', 1]]), new Date(), new ArrayBuffer(4), new URLSearchParams('x=1'), Promise.resolve()].map((bad) => Object.assign(bad, { y: 1 })),
   ]) {
     assert.throws(() => db.query(sql, bad), { name: 'TypeError' })
     assert.throws(() => db.subscribe(sql, bad), { name: 'TypeError' })
