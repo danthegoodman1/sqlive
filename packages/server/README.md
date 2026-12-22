@@ -51,7 +51,8 @@ for mutations and sharing a contract with the client.
   objects, arrays, `Map`, `Set` and `Date`. Every run shares class instances, such as
   a database handle or a session object on `request`, so leave those unchanged.
 - A getter on a copy runs on that copy and returns copies too, so change an object
-  through the property that holds it.
+  through the property that holds it. A getter that caches may keep values it loads,
+  such as a session, but a part of `this` belongs to one run.
 - The copied `request` is a plain `Request`, whose `json()` and other standard members
   are `Request`'s own. It keeps every property its host set, and what a class that
   extends `Request` adds, whose methods run on the original. Assigning to one of

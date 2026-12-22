@@ -974,8 +974,8 @@ MUTANTS = [
           "void [failed, everyCommit]")],
     ),
     (
-        "a table named like a pragma function hides the commits that mend a query",
-        [("packages/server/src/index.ts", "main._sqlive_meta", "pragma_database_list")],
+        "a failed query's read set names no table",
+        [("packages/server/src/index.ts", "SELECT 1 FROM main._sqlive_meta", "SELECT 1")],
     ),
     (
         "app.evaluate parses the caller's own arguments",

@@ -104,6 +104,10 @@ test('objects that name no values are rejected as parameter containers', async (
   for (const read of [(sql, params) => db.query(sql, params).rows, (sql, params) => db.subscribe(sql, params).result.rows]) {
     reads = 0
     assert.deepEqual(read('SELECT :then AS "then"', new Counted()), [{ then: 1 }])
+    for (const bytes of [
+      new Uint8Array([0, 7]).subarray(1), new DataView(Uint8Array.of(0, 7).buffer, 1), Object.setPrototypeOf(Uint8Array.of(7), null),
+      Object.setPrototypeOf(new DataView(Uint8Array.of(7).buffer), null), Object.defineProperty(Uint8Array.of(7), 'byteLength', { value: 0 }),
+    ]) assert.deepEqual(read('SELECT hex(?) AS x', [bytes]), [{ x: '07' }])
     for (const bytes of [new DataView(new ArrayBuffer(1)), new ArrayBuffer(1)]) {
       assert.throws(() => read(sql, Object.setPrototypeOf(bytes, null)), { name: 'TypeError' })
     }

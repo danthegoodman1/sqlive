@@ -64,9 +64,16 @@ function copyBlob(bytes) {
   return copy
 }
 
+// Rust reads a view's own bytes, whatever its prototype or added properties say.
+const accessors = (prototype) =>
+  ['buffer', 'byteOffset', 'byteLength'].map((name) => Object.getOwnPropertyDescriptor(prototype, name).get)
+const ofDataView = accessors(DataView.prototype)
+const ofTypedArray = accessors(Object.getPrototypeOf(Uint8Array.prototype))
+
 function cloneParam(value) {
   if (ArrayBuffer.isView(value)) {
-    return copyBlob(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+    const [buffer, offset, length] = types.isDataView(value) ? ofDataView : ofTypedArray
+    return copyBlob(new Uint8Array(buffer.call(value), offset.call(value), length.call(value)))
   }
   if (types.isArrayBuffer(value)) {
     return copyBlob(new Uint8Array(value))
