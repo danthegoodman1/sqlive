@@ -871,7 +871,16 @@ MUTANTS = [
     ),
     (
         "an SDK run finds what the last one left on its arguments",
-        [("packages/server/src/index.ts", "key === undefined ? args : JSON.parse(key)[1]", "args")],
+        [("packages/server/src/index.ts", "(JSON.parse(text) as Call).args", "command.args")],
+    ),
+    (
+        "only short SDK subscriptions get fresh arguments",
+        [("packages/server/src/index.ts", "(JSON.parse(text) as Call).args",
+          "key === undefined ? command.args : JSON.parse(key)[1]")],
+    ),
+    (
+        "SDK subscriptions of any length are kept",
+        [("packages/server/src/index.ts", "text.length > maxSubscribe", "text.length < 0")],
     ),
     (
         "an SDK sharing key merges 0 and -0",

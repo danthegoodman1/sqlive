@@ -46,12 +46,15 @@ for mutations and sharing a contract with the client.
   check does, runs for each subscription. Take everything that varies by caller
   from `request` or the arguments. Subscribe messages over 1,024 characters
   each run alone.
+- Each run of a subscription parses its own copy of the arguments, so a parser
+  or handler may change them in place.
 - Trusted workers can call the same typed operations locally.
   `app.evaluate(name, args, request)` returns `{ data, version, readSets }`
   synchronously. Keep these native read sets private as they can contain bound
   parameters. `await app.mutate(name, args, request)` returns `{ data, version }`
   after commit. Both run the usual parsers and handlers and propagate errors
   to the caller. Supply the authenticated request and keep private errors local.
+  Both hand `args` to the parser as is, so pass a copy if yours changes its input.
 - The app owns its subscriptions. Call `app.close()` on shutdown and close the
   HTTP server and database separately.
 
@@ -68,8 +71,8 @@ The Node adapter handles WebSocket upgrades and checks browser origins.
 Set `createServer(app, { origin: 'https://chat.example.com' })` behind a TLS proxy.
 A custom host must authenticate upgrades, check origins, and pass text messages
 and disconnects to the peer returned by `app.openSocket(request, { send, close })`.
-The Node adapter limits inbound calls and messages to 1 MiB and the app limits
-each socket to 256 active subscriptions.
+The Node adapter limits inbound calls and messages to 1 MiB. The app limits each
+subscribe message to 65,536 characters and each socket to 256 active subscriptions.
 
 This runtime keeps subscriptions in the process hosting the database. Restarted
 clients resubscribe for a fresh result. Durable cache publication and tenant

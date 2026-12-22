@@ -89,6 +89,14 @@ function setup(t, settings = {}) {
           return [child.request.headers.get('x-user'), context.request.headers.get('x-user'), body]
         },
       }),
+      // Its parser changes the arguments in place, and again each time it sees them.
+      following: query({
+        args(input) {
+          input.room += 1
+          return input
+        },
+        handler: ({ db }, { room }) => db.query('SELECT body FROM messages WHERE id = ?', [room])[0]?.body ?? null,
+      }),
       // Its parser changes the arguments in place, to a Set that JSON writes as {}.
       ids: query({
         args(input) {
@@ -368,10 +376,36 @@ test('subscriptions share runs only for messages up to 1,024 characters', async 
   }
 })
 
+test('a parser that changes its input reads the same row after every commit', async t => {
+  const { app, db } = setup(t)
+  const viewers = [0, 2_000, 65_000].map(length => subscribe(app, 'following', { room: 0, pad: 'p'.repeat(length) }))
+  for (const body of ['a', 'b', 'c']) {
+    db.writeSync(tx => tx.run('UPDATE messages SET body = ? || id', [body]))
+    await tick()
+  }
+  for (const { updates } of viewers) assert.deepEqual(updates.map(x => x.data), ['same', 'a1', 'b1', 'c1'])
+})
+
+test('a subscribe message over 65,536 characters fails alone', async t => {
+  const { app, db } = setup(t)
+  const updates = []
+  const peer = app.openSocket(new Request('http://localhost/_sqlive/subscribe'), {
+    send: text => updates.push(JSON.parse(text)), close: () => {},
+  })
+  const command = (id, pad) => JSON.stringify({ type: 'subscribe', id, name: 'message', args: { room: 1, pad } })
+  const spare = 65_536 - command(1, '').length
+  peer.message(command(1, 'p'.repeat(spare)))
+  peer.message(command(2, 'p'.repeat(spare + 1)))
+  assert.deepEqual(updates.map(x => [x.id, x.data ?? x.error.code]), [[1, 'same'], [2, 'too_large']])
+  db.writeSync(tx => tx.exec("UPDATE messages SET body = 'next'"))
+  await tick()
+  assert.deepEqual(updates.slice(2).map(x => [x.id, x.data]), [[1, 'next']])
+})
+
 test('deeply nested arguments subscribe', async t => {
   const { app, db } = setup(t)
   const updates = []
-  const depth = 100_000
+  const depth = 30_000
   for (const id of [1, 2]) {
     app.openSocket(new Request('http://localhost/_sqlive/subscribe'), {
       send: text => updates.push(JSON.parse(text)), close: () => {},
@@ -420,9 +454,10 @@ test('seeded viewers who come and go each hold what fresh SQL returns', async t 
   const viewers = []
   for (let step = 0; step < 300; step++) {
     if (viewers.length < 12 && random(3) === 0) {
-      const name = random(2) ? 'message' : 'mine'
+      const name = ['message', 'mine', 'following'][random(3)]
       const [room, user] = [1 + random(2), 'user' + random(3)]
-      viewers.push({ name, room, user, ...subscribe(app, name, { room }, step, { 'x-user': user }) })
+      const args = { room: name === 'following' ? room - 1 : room, pad: 'p'.repeat(2_000 * random(2)) }
+      viewers.push({ name, room, user, ...subscribe(app, name, args, step, { 'x-user': user }) })
     } else if (viewers.length && random(8) === 0) {
       viewers.splice(random(viewers.length), 1)[0].peer.close()
     }

@@ -88,11 +88,13 @@ function sharingKey(name: string, args: unknown): string | undefined {
 }
 
 /**
- * The longest subscribe message, in characters, whose runs are shared. Sharing
- * copies the arguments for each run, and V8 hashes strings over about 16,000
- * characters by length alone, so long keys would collide.
+ * The longest subscribe message, in characters, whose runs are shared. V8 hashes
+ * strings over about 16,000 characters by length alone, so long keys would collide.
  */
 const maxShared = 1024
+
+/** The longest subscribe message, in characters. Each run parses it again. */
+const maxSubscribe = 64 * 1024
 
 const maxBytes = 1024 * 1024
 
@@ -236,19 +238,23 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       active.get(id)?.()
       active.delete(id)
       if (command.type === 'unsubscribe') return
+      if (text.length > maxSubscribe) {
+        fail(id, { error: { code: 'too_large', message: 'Subscription exceeds 65,536 characters' } })
+        return
+      }
       if (active.size >= 256) {
         fail(id, { error: { code: 'limit', message: 'Too many subscriptions' } })
         return
       }
-      const { name, args } = command
-      const key = text.length <= maxShared ? sharingKey(name, args) : undefined
+      const { name } = command
+      const key = text.length <= maxShared ? sharingKey(name, command.args) : undefined
       // The first callback runs synchronously and may fail or close the socket.
       active.set(id, () => {})
       const stop = subscriptions.subscribe({
         key,
-        // Runs that may be shared each get a copy of the arguments, so nothing one
-        // leaves on them, such as the caller's name, reaches a later run.
-        run: () => run(name, key === undefined ? args : JSON.parse(key)[1], request),
+        // Each run gets its own copy of the arguments, so nothing a parser or
+        // handler changes on them reaches a later run.
+        run: () => run(name, (JSON.parse(text) as Call).args, request),
         // Every viewer of a result shares its JSON.
         send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
         fail: error => { active.delete(id); fail(id, failure(error)) },
