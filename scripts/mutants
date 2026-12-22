@@ -949,11 +949,15 @@ MUTANTS = [
     ),
     (
         "a getter hands an SDK handler the original value",
-        [(ISOLATE, "return whole(read(this, item => copies.get(item) === item))", "return read(this, item => copies.get(item) === item)")],
+        [(ISOLATE, "return run(this, none)", "return get.call(this as object)")],
     ),
     (
         "a copy of a copy splits a value its getter shares with a property",
-        [(ISOLATE, "readers.set(own, (self, theirs) => whole(read(self, theirs), theirs))", "readers.set(own, read)")],
+        [(ISOLATE, "readers.set(own, run)", "readers.set(own, read)")],
+    ),
+    (
+        "a copy of a copy splits a value its getter kept from an earlier one",
+        [(ISOLATE, "item => copies.get(item) === item || theirs(item)", "theirs === none ? item => copies.get(item) === item : theirs")],
     ),
     (
         "a copy of a copy splits a value nested in what its getter returns",

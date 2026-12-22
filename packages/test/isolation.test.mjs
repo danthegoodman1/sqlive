@@ -463,6 +463,7 @@ test('seeded copies, and copies of those, keep every shared reference and share 
       kept => ({ get: () => ({ get inner() { return [kept] } }) }),
       () => ({ get() { return this.k0 } }),
       kept => ({ get() { return [this.k0, kept] } }),
+      kept => ({ get() { const { k0 } = this; return { kept, get inner() { return [k0, kept] } } } }),
     ]
     for (const item of pool) {
       if (item instanceof Instance) continue
@@ -490,6 +491,15 @@ test('seeded copies, and copies of those, keep every shared reference and share 
     const pairs = copy(pair)
     change(outline(pairs[0]).objects)
     assert.equal(outline(pairs[1]).shape, outline(pair[1]).shape, `seed ${seed}, pair`)
+    // A result can go into other arguments, with parts of it in new places.
+    let parts = outline(pool[0]).objects
+    for (let depth = 0; depth < 3; depth++) {
+      const chosen = parts.filter(() => !random(3))
+      const made = copy(chosen)
+      assert.equal(outline(made).shape, outline(chosen).shape, `seed ${seed}, parts ${depth}`)
+      parts = outline(made).objects
+      change(parts)
+    }
     let from = pool[0]
     for (let depth = 0; depth < 3; depth++) {
       const before = outline(from)

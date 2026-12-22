@@ -10,7 +10,7 @@ function isPlain(prototype: object | null) {
 
 type Test = (item: object) => boolean
 const none: Test = () => false
-/** What a copied getter returns when it runs on a later copy, whose own objects `theirs` picks out. */
+/** What a copied getter returns when a later copy runs it. `theirs` picks out the parts of later copies. */
 const readers = new WeakMap<Function, (self: unknown, theirs: Test) => unknown>()
 
 /**
@@ -62,12 +62,14 @@ function graph() {
 
   /**
    * A getter for a copy, which returns copies. When `get` comes from an earlier copy,
-   * that one copies what it returns first, except the parts of the copy it runs on.
+   * that one copies what it returns first, except the parts of any later copy.
    */
   function getter(get: () => unknown) {
     const read = readers.get(get) ?? (self => get.call(self))
-    const own = function (this: unknown) { return whole(read(this, item => copies.get(item) === item)) }
-    readers.set(own, (self, theirs) => whole(read(self, theirs), theirs))
+    const run = (self: unknown, theirs: Test) =>
+      whole(read(self, item => copies.get(item) === item || theirs(item)), theirs)
+    const own = function (this: unknown) { return run(this, none) }
+    readers.set(own, run)
     return own
   }
 
