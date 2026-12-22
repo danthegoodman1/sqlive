@@ -1,6 +1,6 @@
 {
   "name": "@danthegoodman/sqlive",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Live queries for SQLite: each query returns its rows and a read set, and each commit an event that says which queries to re-run",
   "keywords": [
     "sqlite",
