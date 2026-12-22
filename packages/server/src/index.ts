@@ -145,8 +145,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     return { error: { code: 'internal', message: 'Operation failed' } }
   }
 
-  /** Runs a query on the request that `requested` returns, which it calls if the handler reads it. */
-  function run(name: string, input: unknown, requested: () => Request): Run {
+  function run(name: string, input: unknown, request: Request): Run {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.queries, name)
     const args = parse(operation.args, input)
@@ -170,7 +169,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
       get request() {
         personal = true
-        return own ??= requested()
+        return own ??= copyRequest(request)
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
       set request(value) {
@@ -188,16 +187,25 @@ export function defineApp<Q extends Queries, M extends Mutations>(
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {
-    const { data, version, readSets } = run(name, copy(input), () => copyRequest(request))
+    const { data, version, readSets } = run(name, copy(input), request)
     return { data, version, readSets }
   }
 
-  function commit(name: string, args: unknown, request: Request) {
+  async function commit(name: string, args: unknown, request: Request) {
     if (closed) throw new PublicError('closed', 'Unavailable', 503)
     const operation = lookup(options.mutations, name)
     const input = parse(operation.args, args)
-    // Serialization is part of the transaction. A bad result must roll back.
-    return db.write(async tx => encode(await operation.handler({ tx, request }, input)))
+    const controller = new AbortController()
+    const abort = () => controller.abort(request.signal.reason)
+    request.signal.addEventListener('abort', abort)
+    try {
+      const own = copyRequest(request, controller.signal)
+      // Serialization is part of the transaction. A bad result must roll back.
+      return await db.write(async tx => encode(await operation.handler({ tx, request: own }, input)))
+    } finally {
+      // A host can use one request for many calls.
+      request.signal.removeEventListener('abort', abort)
+    }
   }
 
   async function fetch(request: Request): Promise<Response> {
@@ -208,7 +216,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       if (pathname !== paths.query && pathname !== paths.mutate) throw new PublicError('not_found', 'Unknown route', 404)
       const { name, args } = await readCall(request)
       if (pathname === paths.query) {
-        const { data, version } = run(name, args, () => request)
+        const { data, version } = run(name, args, request)
         return new Response(encode({ data, version }), { headers })
       }
       const { value, version } = await commit(name, args, request)
@@ -267,9 +275,9 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       active.set(id, () => {})
       const stop = subscriptions.subscribe({
         key,
-        // Each run gets its own copy of the arguments and request, so nothing a
-        // parser or handler changes on them reaches a later run.
-        run: () => run(name, (JSON.parse(text) as Call).args, () => copyRequest(request)),
+        // Each run gets its own copy of the arguments, so nothing a parser or
+        // handler changes on them reaches a later run.
+        run: () => run(name, (JSON.parse(text) as Call).args, request),
         // Every viewer of a result shares its JSON.
         send: (version, serialized) => send(() => `{"id":${id},"version":${version},"data":${serialized}}`),
         fail: error => { active.delete(id); fail(id, failure(error)) },
@@ -284,7 +292,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     fetch, openSocket,
     evaluate: evaluate as Application<Contract<Q, M>>['evaluate'],
     async mutate(name, args, request) {
-      const { value, version } = await commit(name, copy(args), copyRequest(request))
+      const { value, version } = await commit(name, copy(args), request)
       return { data: JSON.parse(value), version }
     },
     close() {

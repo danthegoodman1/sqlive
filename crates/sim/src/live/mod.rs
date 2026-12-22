@@ -115,6 +115,12 @@ impl LiveOptions {
                     &schema.tables,
                 );
                 schema.boxes = Prng::stream(seed, "live schema r-tree").chance(0.2);
+                // Its name hides the function that lists SQLite's own modules.
+                if Prng::stream(seed, "live schema pragma name").chance(0.1) {
+                    schema
+                        .extra
+                        .push("CREATE TABLE pragma_module_list (name);".to_owned());
+                }
                 schema::repeat_key_columns(
                     &mut Prng::stream(seed, "live schema repeated keys"),
                     &mut schema,
@@ -244,6 +250,7 @@ struct Live {
     /// Defaults of the columns schema changes add.
     defaults: Prng,
     rtree: Prng,
+    user_version: Prng,
     /// Temp tables that share a table's name.
     shadows: Prng,
     /// Tables whose names a temp table on the writer connection may take.
@@ -302,6 +309,7 @@ pub fn run(seed: u64, verbose: bool) -> Result<LiveSummary, String> {
         nul: Prng::stream(seed, "live nul text"),
         defaults: Prng::stream(seed, "live added defaults"),
         rtree: Prng::stream(seed, "live rtree writes"),
+        user_version: Prng::stream(seed, "live user version writes"),
         shadows: Prng::stream(seed, "live temp tables"),
         shadowed: BTreeSet::new(),
         trace: Trace::new(verbose),
@@ -857,6 +865,14 @@ impl Live {
         if self.schema.boxes && self.rtree.chance(0.3) {
             txn.statements
                 .push(writes::rtree_statement(&mut self.rtree));
+        }
+        // No row changes, yet a query of the pragma function shows it.
+        if self.user_version.chance(0.1) {
+            let version = self.user_version.below(5);
+            txn.statements.push(writes::Statement {
+                sql: format!("PRAGMA user_version = {version}"),
+                params: Vec::new(),
+            });
         }
         let shadowed = std::mem::take(&mut self.shadowed);
         let before = self.db().version();

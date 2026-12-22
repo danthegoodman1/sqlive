@@ -144,8 +144,6 @@ fn resolve_special(
     let mut kind = conn.prepare_cached(
         "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1 COLLATE NOCASE",
     )?;
-    // The statement, since a table can take the name of the function.
-    let mut modules = conn.prepare_cached("PRAGMA module_list")?;
     let mut shadows = conn.prepare_cached(
         "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
     )?;
@@ -203,6 +201,9 @@ fn resolve_special(
             // A table-valued function, which is a module, or a name the
             // statement defines itself, as for a common table expression.
             None => {
+                // The statement, since a table can take the function's name.
+                // SQLite fixes its rows as it prepares it, so prepare anew.
+                let mut modules = conn.prepare("PRAGMA module_list")?;
                 let mut modules = modules.query([])?;
                 let mut is_function = false;
                 while let Some(module) = modules.next()? {

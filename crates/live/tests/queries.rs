@@ -667,6 +667,26 @@ fn reads_of_the_databases_own_state_see_every_commit() {
     }
 }
 
+/// SQLite adds the module behind a pragma function when a statement first
+/// names it.
+#[test]
+fn a_pragma_function_first_named_after_a_view_sees_every_commit() {
+    let db = open(
+        "late-module",
+        "CREATE TABLE t (a); CREATE VIEW v AS SELECT a FROM t;",
+    );
+    let snapshot = db.snapshot().unwrap();
+    for (sql, every_commit) in [
+        ("SELECT a FROM v", false),
+        ("WITH q AS (SELECT a FROM t) SELECT * FROM q", false),
+        ("SELECT page_count FROM pragma_page_count", true),
+        ("SELECT freelist_count FROM pragma_freelist_count", true),
+    ] {
+        let read_set = snapshot.query(sql, (), values).unwrap().read_set;
+        assert_eq!(read_set.every_commit(), every_commit, "{sql}: {read_set}");
+    }
+}
+
 #[test]
 fn a_json_list_and_the_schema_table_keep_row_level_read_sets() {
     let db = open(

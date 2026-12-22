@@ -896,13 +896,19 @@ MUTANTS = [
     ),
     (
         "an SDK handler keeps its changes to the request",
-        [("packages/server/src/index.ts", "(JSON.parse(text) as Call).args, () => copyRequest(request))",
-          "(JSON.parse(text) as Call).args, () => request)")],
+        [("packages/server/src/index.ts", "own ??= copyRequest(request)", "own ??= request")],
     ),
     (
-        "a local SDK mutation keeps its changes to the request",
-        [("packages/server/src/index.ts", "commit(name, copy(args), copyRequest(request))",
-          "commit(name, copy(args), request)")],
+        "an SDK mutation keeps its changes to the request",
+        [("packages/server/src/index.ts", "const own = copyRequest(request, controller.signal)", "const own = request")],
+    ),
+    (
+        "an SDK mutation outlives its aborted request",
+        [("packages/server/src/index.ts", "copyRequest(request, controller.signal)", "copyRequest(request)")],
+    ),
+    (
+        "an SDK mutation leaves a listener on its request",
+        [("packages/server/src/index.ts", "request.signal.removeEventListener('abort', abort)", "void abort")],
     ),
     (
         "an SDK run loses hidden and symbol properties of its request",
@@ -910,8 +916,8 @@ MUTANTS = [
     ),
     (
         "an SDK run's request splits a value two properties share",
-        [(ISOLATE, "property(made, key, request, Object.getOwnPropertyDescriptor(request, key)!)",
-          "graph().property(made, key, request, Object.getOwnPropertyDescriptor(request, key)!)")],
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(request, key)!)",
+          "graph().property(made, key, Object.getOwnPropertyDescriptor(request, key)!)")],
     ),
     (
         "an SDK run's request loses what its class adds",
@@ -919,11 +925,23 @@ MUTANTS = [
     ),
     (
         "an SDK mutation cannot read its request's body",
-        [(ISOLATE, "request.method !== 'HEAD' && request.body", "request.method !== 'HEAD' && request.body === null")],
+        [(ISOLATE, "body: used ? new ReadableStream() : body", "body: used ? new ReadableStream() : null")],
+    ),
+    (
+        "an SDK run reads a used body as empty",
+        [(ISOLATE, "if (used) void made.body!.cancel()", "")],
+    ),
+    (
+        "an SDK run changes an object from another realm",
+        [(ISOLATE, "return !prototype || !Object.getPrototypeOf(prototype)", "return !prototype || prototype === Object.prototype")],
+    ),
+    (
+        "a getter runs on the object an SDK handler's copy came from",
+        [(ISOLATE, "return whole(get.call(this))", "return whole(get.call([...copies].find(([, copied]) => copied === made)?.[0] ?? this))")],
     ),
     (
         "a getter hands an SDK handler the original value",
-        [(ISOLATE, "const value = whole(Reflect.get(source, key))", "const value = Reflect.get(source, key)")],
+        [(ISOLATE, "return whole(get.call(this))", "return get.call(this)")],
     ),
     (
         "an SDK handler changes a default its parser keeps",
@@ -978,8 +996,8 @@ MUTANTS = [
     ),
     (
         "local mutation ignores the supplied arguments",
-        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, copy(args), copyRequest(request))",
-          "async mutate(name, args, request) { const { value, version } = await commit(name, {}, copyRequest(request))")],
+        [("packages/server/src/index.ts", "async mutate(name, args, request) { const { value, version } = await commit(name, copy(args), request)",
+          "async mutate(name, args, request) { const { value, version } = await commit(name, {}, request)")],
     ),
     (
         "SDK clients require parsed query arguments",
@@ -1037,6 +1055,12 @@ MUTANTS = [
     (
         "a table named pragma_module_list hides SQLite's own functions",
         [(DEPS, '"PRAGMA module_list"', '"SELECT name FROM pragma_module_list"')],
+    ),
+    (
+        "a module list outlives the modules SQLite adds",
+        [(DEPS, "let mut every_commit = false; for name in names {",
+          'drop(conn.prepare_cached("PRAGMA module_list")?); let mut every_commit = false; for name in names {'),
+         (DEPS, 'conn.prepare("PRAGMA module_list")', 'conn.prepare_cached("PRAGMA module_list")')],
     ),
     (
         "rtreecheck reads nothing",

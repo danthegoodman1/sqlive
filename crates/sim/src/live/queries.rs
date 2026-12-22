@@ -577,6 +577,8 @@ fn engine_state(prng: &mut Prng) -> QuerySpec {
         "SELECT sum(ncell) AS cells FROM dbstat WHERE pagetype = 'leaf'",
         "SELECT page_count FROM pragma_page_count",
         "SELECT freelist_count FROM pragma_freelist_count",
+        "SELECT user_version FROM pragma_user_version",
+        "SELECT user_version FROM pragma_user_version",
     ]);
     QuerySpec {
         sql: sql.to_owned(),

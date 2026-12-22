@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { LiveDb } from '@danthegoodman/sqlive'
 import { defineApp, mutation, PublicError, query } from '@danthegoodman/sqlive-server'
 import { z } from 'zod'
@@ -172,16 +173,15 @@ test('a run’s request keeps hidden properties, symbols and references its host
   const principal = Symbol('principal')
   const request = Object.assign(requestFor('ann'), { user, allowed: new Set([user]), [principal]: user })
   Object.defineProperty(request, 'hidden', { value: user })
-  let reads = 0
-  Object.defineProperty(request, 'session', { get() { return { user, reads: ++reads } } })
+  Object.defineProperty(request, 'session', { get() { return { user, id: this.headers.get('x-user') } } })
   Object.defineProperty(request, 'private', { get() { throw new Error('signed out') } })
   assert.deepEqual(seen(t, request, own => {
     own.user.roles.push('admin')
+    own.headers.set('x-user', 'bo')
     assert.throws(() => own.private, /signed out/)
     return [own.allowed.has(own.user), own[principal] === own.user, own.hidden === own.user, own.session.user === own.user,
-      own.session === own.session, own.user.roles.length, Object.keys(own)]
-  }), [true, true, true, true, true, 2, ['user', 'allowed']])
-  assert.equal(reads, 2)
+      own.session.id, own.user.roles.length, Object.keys(own)]
+  }), [true, true, true, true, 'bo', 2, ['user', 'allowed']])
   assert.deepEqual(user.roles, ['reader'])
 })
 
@@ -197,6 +197,73 @@ test('a run’s request keeps what a class extending Request adds', t => {
     own.headers.set('x-id', own.headers.get('x-id') + '!')
     return [own.user.roles, own.allows('reader'), own.allows('admin'), own.headers.get('x-id')]
   }), [['reader', 'admin'], true, false, '1!'])
+})
+
+test('requests that share a session object keep their HTTP calls apart', async t => {
+  const { db } = setup(t)
+  const visit = ({ request }) => [request.session.visits.push(1), request.bodyUsed]
+  const app = defineApp({
+    db,
+    queries: { visit: query({ args: any, handler: visit }) },
+    mutations: { visit: mutation({ args: any, handler: visit }) },
+  })
+  const session = { visits: [] }
+  for (const path of ['query', 'mutate', 'query', 'mutate']) {
+    const request = new Request('http://localhost/_sqlive/' + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'visit', args: {} }),
+    })
+    const response = await app.fetch(Object.assign(request, { session }))
+    assert.deepEqual((await response.json()).data, [1, true])
+  }
+  assert.deepEqual(session, { visits: [] })
+})
+
+test('a copied request forwards, clones and aborts like the original', async t => {
+  const { db } = setup(t)
+  const abort = new AbortController()
+  let listeners = 0
+  const { addEventListener, removeEventListener } = EventTarget.prototype
+  const app = defineApp({
+    db,
+    queries: { aborted: query({ args: any, handler: ({ request }) => request.signal.aborted }) },
+    mutations: {
+      forward: mutation({
+        args: any,
+        async handler({ request }) {
+          request.headers.delete('authorization')
+          const clone = request.clone()
+          const sent = new Request(request)
+          return [sent.redirect, sent.credentials, sent.headers.get('authorization'), await sent.text(),
+            clone.headers.get('authorization'), await clone.text()]
+        },
+      }),
+      reread: mutation({ args: any, handler: ({ request }) => request.text().catch(error => error.name) }),
+      wait: mutation({
+        args: any,
+        async handler({ tx, request }) {
+          tx.exec('DELETE FROM messages')
+          abort.abort(new Error('gone'))
+          request.signal.throwIfAborted()
+          return null
+        },
+      }),
+    },
+  })
+  const post = (body = 'hello') => new Request('http://localhost/', {
+    method: 'POST', body, headers: { authorization: 'token' }, redirect: 'manual', credentials: 'include', signal: abort.signal,
+  })
+  assert.deepEqual((await app.mutate('forward', {}, post())).data, ['manual', 'include', null, 'hello', null, 'hello'])
+  const used = post()
+  await used.text()
+  assert.equal((await app.mutate('reread', {}, used)).data, 'TypeError')
+  const request = post()
+  t.mock.method(request.signal, 'addEventListener', function (...args) { listeners++; return addEventListener.apply(this, args) })
+  t.mock.method(request.signal, 'removeEventListener', function (...args) { listeners--; return removeEventListener.apply(this, args) })
+  assert.equal(app.evaluate('aborted', {}, request).data, false)
+  await assert.rejects(app.mutate('wait', {}, request), /gone/)
+  assert.equal(listeners, 0)
+  assert.equal(app.evaluate('aborted', {}, request).data, true)
+  assert.equal(db.query('SELECT count(*) n FROM messages').rows[0].n, 3)
 })
 
 test('local mutations get their own request, and read its body', async t => {
@@ -296,6 +363,20 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   assert.deepEqual([copies.match.groups.word, copies.match.index, copies.match.input], ['b', 1, 'abc'])
   assert.deepEqual([copies.sparse.length, 1 in copies.sparse, copies.sparse.note === copies.sparse[2]], [3, false, true])
   assert.equal(copies.lazy.same, copies.lazy.list)
+  const derived = { room: 1, get key() { return this.room }, get own() { return this.rooms }, rooms: [1], get next() { return ++this.room } }
+  const other = copy(derived)
+  other.room = 2
+  assert.deepEqual([other.key, other.next, other.key, derived.room, other.own === other.rooms], [2, 3, 3, 1, true])
+  const foreign = runInNewContext('({ roles: [], map: new Map([[1, []]]), set: new Set([[]]), date: new Date(5) })')
+  const local = copy(foreign)
+  local.roles.push('admin')
+  local.map.get(1).push(1)
+  local.set.add(1)
+  local.date.setTime(6)
+  assert.deepEqual([foreign.roles.length, foreign.map.get(1).length, foreign.set.size, foreign.date.getTime()], [0, 0, 1, 5])
+  class Tagged extends Map {}
+  const tagged = new Tagged()
+  assert.equal(copy({ tagged }).tagged, tagged)
   copies.lazy.same.push(2)
   copies.sparse[2].push(4)
   assert.deepEqual([list, sparse[2]], [[1], [3]])
