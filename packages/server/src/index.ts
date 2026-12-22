@@ -1,7 +1,7 @@
 import type { LiveDb, Params, ReadSet } from '@danthegoodman/sqlive'
 import { encode, isCall, isCommand, paths, type Api, type Call, type Failure, type Result, type Update } from '@danthegoodman/sqlive-protocol'
 import type { Contract, Mutations, Parser, Queries, QueryContext } from './operations.js'
-import { copy, remember } from './isolate.js'
+import { copy, remember, unspoiled } from './isolate.js'
 import { Subscriptions, type Evaluation, type Run } from './subscriptions.js'
 
 export * from './operations.js'
@@ -155,7 +155,8 @@ export function defineApp<Q extends Queries, M extends Mutations>(
     let personal = false
     let failed = false
     let running = true
-    let restore: (() => void) | undefined
+    let result: Run<T>
+    let undo: (() => void) | undefined
     const context: QueryContext = {
       db: {
         query<R>(sql: string, params?: Params): R[] {
@@ -171,7 +172,7 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       },
       get request() {
         personal = true
-        if (running) restore ??= remember(request)
+        if (running) undo ??= remember(request)
         return request
       },
       // Replaces it on the object assigned to, which may only inherit from this one.
@@ -183,12 +184,14 @@ export function defineApp<Q extends Queries, M extends Mutations>(
       const data = finish(synchronous(operation.handler(context, args)))
       // The handler caught the error, and any commit might make the query succeed.
       if (failed) readSets.push(snapshot.query(everyCommit).readSet)
-      return { data, version: snapshot.version, readSets, personal }
+      result = { data, version: snapshot.version, readSets, personal }
     } finally {
       running = false
       snapshot.close()
-      restore?.()
+      undo?.()
     }
+    if (undo) unspoiled(request)
+    return result
   }
 
   function evaluate(name: string, input: unknown, request: Request): Evaluation {

@@ -265,39 +265,44 @@ test('a result’s getters see what the handler assigned, and leave nothing behi
   }
 })
 
-test('a query’s assignments go no further than its request, whatever accessors its host defined', t => {
+test('a request class keeps its own accessors, private fields and methods during a query', async t => {
   const { db } = setup(t)
-  const roles = new WeakMap()
   class Hosted extends Request {
     #user
-    loads = 0
+    #roles = new Set()
     get user() { return this.#user }
     set user(value) { this.#user = value }
+    get roles() { return this.#roles }
+    set roles(values) { this.#roles = new Set(values) }
+    get restricted() { return this.#user !== 'ann' }
+    may(role) { return this.#roles.has(role) }
     get lazy() {
       const value = this.headers.get('x-user')
-      Object.defineProperty(this, 'lazy', { value })
+      Object.defineProperty(this, 'lazy', { value, configurable: true })
       return value
     }
   }
   const app = defineApp({
     db, mutations: {},
     queries: {
-      load: query({
+      check: query({
         args: any,
-        handler({ request }, next) {
-          request.user ??= next
-          request.role ??= next
-          return [request.user, request.role, request.lazy]
+        handler({ request }) {
+          request.user = request.headers.get('x-user')
+          request.roles = ['reader']
+          return [request.user, request.restricted, request.may('reader'), request.roles.has('reader'), request.lazy]
         },
       }),
     },
   })
+  t.after(() => app.close())
   const request = new Hosted('http://localhost/', { headers: { 'x-user': 'ann' } })
-  Object.defineProperty(request, 'role', { configurable: true, get() { return roles.get(this) }, set(value) { roles.set(this, value) } })
-  for (const next of ['reader', 'admin']) assert.deepEqual(app.evaluate('load', next, request).data, [next, next, 'ann'])
-  assert.deepEqual([request.user, roles.has(request), Object.hasOwn(request, 'lazy')], [undefined, false, false])
-  request.user = 'host'
-  assert.equal(app.evaluate('load', 'admin', request).data[0], 'host')
+  const expected = ['ann', false, true, true, 'ann']
+  const socket = open(app, request)
+  socket.subscribe(1, 'check', {})
+  assert.deepEqual(socket.last(1).data, expected)
+  assert.deepEqual(app.evaluate('check', {}, request).data, expected)
+  assert.deepEqual(Object.getOwnPropertyNames(request), [])
 })
 
 test('a query whose request cannot be put back fails, and so do those after it', t => {
@@ -309,6 +314,13 @@ test('a query whose request cannot be put back fails, and so do those after it',
     queries: {
       keep: query({ args: any, handler({ request }) { Object.defineProperty(request, 'role', { value: 'reader' }); return request.role } }),
       role: query({ args: any, handler: ({ request }) => request.role }),
+      deny: query({
+        args: any,
+        handler({ request }) {
+          Object.defineProperty(request, 'role', { value: 'reader' })
+          throw new PublicError('denied', 'Denied')
+        },
+      }),
       public: query({ args: any, handler: () => 'public' }),
     },
   })
@@ -318,6 +330,17 @@ test('a query whose request cannot be put back fails, and so do those after it',
   assert.deepEqual([0, 1, 2].map(id => socket.last(id).error?.code ?? socket.last(id).data), ['internal', 'internal', 'public'])
   assert.equal(errors.length, 2)
   for (const message of errors) assert.match(message, /configurable: true/)
+  // The handler's own error says more than the failed undo.
+  const other = requestFor('ann')
+  const denied = open(app, other)
+  denied.subscribe(1, 'deny', {})
+  denied.subscribe(2, 'role', {})
+  assert.deepEqual([1, 2].map(id => denied.last(id).error.code), ['denied', 'internal'])
+  const wrapped = Object.assign(Object.create(requestFor('ann')), { role: 'wrapped' })
+  assert.equal(app.evaluate('role', {}, wrapped).data, 'wrapped')
+  // The host's own properties are its to define.
+  const defined = Object.defineProperty(requestFor('ann'), 'role', { value: 'host' })
+  assert.deepEqual([1, 2].map(() => app.evaluate('role', {}, defined).data), ['host', 'host'])
 })
 
 test('what a mutation changes on its request stays, so a session can be saved', async t => {

@@ -24,7 +24,7 @@ function isPlain(object) {
   return prototype === null || Object.getPrototypeOf(prototype) === null
 }
 
-const COLLECTIONS = new Set(['[object Map]', '[object Set]', '[object URLSearchParams]', '[object Headers]', '[object FormData]'])
+const WEB_COLLECTIONS = new Set(['[object URLSearchParams]', '[object Headers]', '[object FormData]'])
 
 /**
  * Whether an object holds its values some other way than under named properties, as a
@@ -35,7 +35,9 @@ function isContainer(object) {
     ArrayBuffer.isView(object) ||
     types.isAnyArrayBuffer(object) ||
     (!isPlain(object) && (
-      COLLECTIONS.has(Object.prototype.toString.call(object)) ||
+      types.isMap(object) ||
+      types.isSet(object) ||
+      WEB_COLLECTIONS.has(Object.prototype.toString.call(object)) ||
       types.isPromise(object) ||
       types.isDate(object) ||
       types.isRegExp(object) ||

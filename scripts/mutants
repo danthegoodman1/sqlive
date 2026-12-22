@@ -866,7 +866,7 @@ MUTANTS = [
     (
         "an SDK result reads the request unnoticed while it is encoded",
         [("packages/server/src/index.ts", "const data = finish(synchronous(operation.handler(context, args)))",
-          "const result = synchronous(operation.handler(context, args)); const early = personal; const data = finish(result); personal = early")],
+          "const raw = synchronous(operation.handler(context, args)); const early = personal; const data = finish(raw); personal = early")],
     ),
     (
         "an SDK run finds what the last one left on its arguments",
@@ -896,7 +896,7 @@ MUTANTS = [
     ),
     (
         "an SDK query keeps what it stored on its request",
-        [("packages/server/src/index.ts", "restore?.()", "void restore")],
+        [("packages/server/src/index.ts", "undo?.()", "void undo")],
     ),
     (
         "an SDK query keeps properties it adds to its request",
@@ -914,11 +914,18 @@ MUTANTS = [
     (
         "an SDK query's request is put back before its result is encoded",
         [("packages/server/src/index.ts", "const data = finish(synchronous(operation.handler(context, args)))",
-          "const result = synchronous(operation.handler(context, args)); restore?.(); const data = finish(result)")],
+          "const raw = synchronous(operation.handler(context, args)); undo?.(); const data = finish(raw)")],
     ),
     (
-        "an SDK query assigns through its host's setter",
-        [(ISOLATE, "if (get || set) Reflect.defineProperty(request, name, {", "if (get || set) Reflect.defineProperty({}, name, {")],
+        "an SDK query hides what it assigns from its host's setter",
+        [(ISOLATE, "const names = Object.getOwnPropertyNames(request)",
+          "const names = Object.getOwnPropertyNames(request); "
+          "for (const [name, { set }] of Object.entries(Object.getOwnPropertyDescriptors(Object.getPrototypeOf(request) as object))) "
+          "if (set && !(name in Request.prototype)) Object.defineProperty(request, name, { value: undefined, writable: true, configurable: true })")],
+    ),
+    (
+        "an SDK query's failed undo hides its handler's error",
+        [("packages/server/src/index.ts", "undo?.()", "undo?.(); if (undo) unspoiled(request)")],
     ),
     (
         "an SDK query keeps a property it cannot undo",
@@ -930,8 +937,8 @@ MUTANTS = [
     ),
     (
         "an SDK handler gets another object for its request",
-        [("packages/server/src/index.ts", "if (running) restore ??= remember(request) return request",
-          "if (running) restore ??= remember(request); return new Request(request)")],
+        [("packages/server/src/index.ts", "if (running) undo ??= remember(request) return request",
+          "if (running) undo ??= remember(request); return new Request(request)")],
     ),
     (
         "an SDK mutation gets another object for its request",
@@ -1112,7 +1119,11 @@ MUTANTS = [
     ),
     (
         "a map with a property binds NULL for its entries",
-        [(NODE_JS, "COLLECTIONS.has(Object.prototype.toString.call(object)) ||", "")],
+        [(NODE_JS, "types.isMap(object) || types.isSet(object) ||", "")],
+    ),
+    (
+        "URL parameters with a property bind NULL for their entries",
+        [(NODE_JS, "WEB_COLLECTIONS.has(Object.prototype.toString.call(object)) ||", "")],
     ),
     (
         "checking parameters runs their getters",
