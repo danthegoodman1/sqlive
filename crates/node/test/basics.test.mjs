@@ -100,7 +100,14 @@ test('objects that name no values are rejected as parameter containers', async (
   }
   for (const empty of [{}, Object.create(null), runInNewContext('({})')]) assert.equal(db.query(sql, empty).rows.length, 1)
   let reads = 0
-  assert.deepEqual(db.query('SELECT :then AS "then"', { get then() { return ++reads } }).rows, [{ then: 1 }])
+  class Counted { constructor() { Object.defineProperty(this, 'then', { get: () => ++reads, enumerable: true }) } }
+  for (const read of [(sql, params) => db.query(sql, params).rows, (sql, params) => db.subscribe(sql, params).result.rows]) {
+    reads = 0
+    assert.deepEqual(read('SELECT :then AS "then"', new Counted()), [{ then: 1 }])
+    for (const bytes of [new DataView(new ArrayBuffer(1)), new ArrayBuffer(1)]) {
+      assert.throws(() => read(sql, Object.setPrototypeOf(bytes, null)), { name: 'TypeError' })
+    }
+  }
   for (const read of ['query', 'subscribe']) assert.throws(() => db[read]('SELECT ?', [new SharedArrayBuffer(1)]), { name: 'TypeError' })
 })
 

@@ -936,12 +936,12 @@ MUTANTS = [
     ),
     (
         "a getter runs on the object an SDK handler's copy came from",
-        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!)",
-          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from)")],
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, earlier)",
+          "const from = Object.getOwnPropertyDescriptor(item, key)!; property(made, key, from.get ? { ...from, get: from.get.bind(item) } : from, earlier)")],
     ),
     (
         "a copy of a copy splits what its getter returns",
-        [(ISOLATE, "readers.get(get) ?? (self => get.call(self))", "(self: unknown) => get.call(self)")],
+        [(ISOLATE, "sources.get(get) ?? { get, earlier }", "{ get, earlier }")],
     ),
     (
         "a request's properties lead back to the original",
@@ -949,11 +949,16 @@ MUTANTS = [
     ),
     (
         "a getter hands an SDK handler the original value",
-        [(ISOLATE, "return whole(read(this))", "return read(this)")],
+        [(ISOLATE, "return whole(source.get.call(this), source.earlier)", "return source.get.call(this)")],
     ),
     (
         "a copy of a copy splits a value its getter shares with a property",
-        [(ISOLATE, "return copies.get(value as object) ?? value", "return value")],
+        [(ISOLATE, "return copies.get(item) ?? item", "return item")],
+    ),
+    (
+        "a copy of a copy splits a value nested in what its getter returns",
+        [(ISOLATE, "property(made, key, Object.getOwnPropertyDescriptor(item, key)!, earlier)",
+          "property(made, key, Object.getOwnPropertyDescriptor(item, key)!)")],
     ),
     (
         "an SDK run replaces its host's session through a setter",
@@ -1107,6 +1112,14 @@ MUTANTS = [
     (
         "a map with a property binds NULL for its entries",
         [(NODE_JS, "Symbol.iterator in object ||", "")],
+    ),
+    (
+        "checking parameters runs their getters",
+        [(NODE_JS, "types.isPromise(object)", "isThenable(object)")],
+    ),
+    (
+        "a view without a prototype binds NULL",
+        [(NODE_JS, "ArrayBuffer.isView(object) || types.isAnyArrayBuffer(object) ||", "")],
     ),
     (
         "a subscription's blobs share memory with its parameters",

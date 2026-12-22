@@ -402,6 +402,11 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   twice.alias.push(1)
   twice.closed.push(3)
   assert.deepEqual([twice.items, twice.closed === twice.list, list], [[1], true, [1]])
+  const user = { name: 'ann' }
+  const parsed = copy({ user, get session() { return { user, get again() { return { user } } } } })
+  parsed.user.name = 'bo'
+  const { session, user: renamed } = copy(copy(parsed))
+  assert.deepEqual([session.user === renamed, session.again.user === renamed, renamed.name, user.name], [true, true, 'bo', 'ann'])
   let cached
   const lazily = { get user() { return cached ??= copy({ roles: [] }) } }
   for (let run = 0; run < 3; run++) assert.equal(copy(copy(lazily)).user.roles.push('admin'), 1)
@@ -421,6 +426,67 @@ test('copies are deep, keep cycles and leave class instances alone', () => {
   let deep = []
   for (let depth = 0; depth < 100_000; depth++) deep = [deep]
   assert.ok(Array.isArray(copy(deep)))
+})
+
+// Every object reachable from `root`, through getters too, and a string of how they connect.
+function outline(root) {
+  const ids = new Map()
+  const shape = []
+  const walk = value => {
+    if (value === null || typeof value !== 'object') return String(value)
+    if (ids.has(value)) return '#' + ids.get(value)
+    const id = ids.size
+    ids.set(value, id)
+    const inner = value instanceof Map ? [...value].flat() : value instanceof Set ? [...value] : value instanceof Date ? [+value] : []
+    const parts = [...inner.map(walk), ...Object.keys(value).map(key => key + ':' + walk(value[key]))]
+    shape[id] = value.constructor.name + '(' + parts.join() + ')'
+    return '#' + id
+  }
+  walk(root)
+  return { shape: shape.join(' '), objects: [...ids.keys()] }
+}
+
+test('seeded copies, and copies of those, keep every shared reference and share nothing', () => {
+  class Instance { x = 1 }
+  for (let seed = 0; seed < 2_000; seed++) {
+    let state = seed * 7919 + 1
+    const random = n => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+      return (state >>> 16) % n
+    }
+    const make = [() => ({}), () => ({}), () => ({}), () => [], () => new Map(), () => new Set(), () => new Date(random(9)), () => new Instance()]
+    const pool = Array.from({ length: 2 + random(6) }, (_, i) => i ? make[random(make.length)]() : {})
+    const any = () => random(4) ? pool[random(pool.length)] : random(9)
+    const getters = [
+      kept => ({ get: () => kept }),
+      kept => ({ get: () => ({ kept, again: [kept] }) }),
+      kept => ({ get: () => ({ get inner() { return [kept] } }) }),
+      () => ({ get() { return this.k0 } }),
+      kept => ({ get() { return [this.k0, kept] } }),
+    ]
+    for (const item of pool) {
+      if (item instanceof Instance) continue
+      for (let i = random(4); i >= 0; i--) {
+        if (item instanceof Map) item.set(any(), any())
+        else if (item instanceof Set) item.add(any())
+        else if (Array.isArray(item)) item.push(any())
+        else if (random(3)) item['k' + i] = any()
+        else Object.defineProperty(item, 'g' + i, { ...getters[random(getters.length)](any()), enumerable: true, configurable: true })
+      }
+    }
+    let from = pool[0]
+    for (let depth = 0; depth < 3; depth++) {
+      const before = outline(from)
+      const made = copy(from)
+      const after = outline(made)
+      assert.equal(after.shape, before.shape, `seed ${seed}, copy ${depth}`)
+      const shared = after.objects.filter(item => before.objects.includes(item) && !(item instanceof Instance))
+      assert.deepEqual(shared, [], `seed ${seed}, copy ${depth}`)
+      for (const item of after.objects) if (!(item instanceof Instance) && !random(3)) item.changed = random(9)
+      assert.equal(outline(from).shape, before.shape, `seed ${seed}, copy ${depth} changed`)
+      from = made
+    }
+  }
 })
 
 test('seeded viewers of handlers that change what they are given each hold what a fresh run returns', async t => {

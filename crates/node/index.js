@@ -30,15 +30,16 @@ function isPlain(object) {
  */
 function isContainer(object) {
   return (
-    !isPlain(object) &&
-    (Symbol.iterator in object ||
-      isThenable(object) ||
-      ArrayBuffer.isView(object) ||
-      types.isAnyArrayBuffer(object) ||
+    ArrayBuffer.isView(object) ||
+    types.isAnyArrayBuffer(object) ||
+    (!isPlain(object) && (
+      Symbol.iterator in object ||
+      types.isPromise(object) ||
       types.isDate(object) ||
       types.isRegExp(object) ||
       types.isBoxedPrimitive(object) ||
-      Object.keys(object).length === 0)
+      Object.keys(object).length === 0
+    ))
   )
 }
 
